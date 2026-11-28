@@ -37,13 +37,13 @@ def _claude_dirs():
     return [d for d in dirs if os.path.isdir(os.path.join(d, "projects"))] or dirs[-1:]
 
 
-def _windows_dirs_from_wsl(root="/mnt"):
-    """Inside WSL, Claude Code may also run on the Windows side (C:\\Users\\<you>\\.claude, seen as
-    /mnt/c/Users/<you>/.claude). Only taken when exactly one Windows user has it, so a shared PC never mixes
-    someone else's usage in; otherwise CLAUDE_CONFIG_DIR says which one."""
+def _windows_dirs_from_wsl(root="/mnt", name=".claude", sub="projects"):
+    """Inside WSL, Claude Code (or Codex, name=".codex") may also run on the Windows side (C:\\Users\\<you>\\.claude,
+    seen as /mnt/c/Users/<you>/.claude). Only taken when exactly one Windows user has it, so a shared PC never mixes
+    someone else's usage in; otherwise CLAUDE_CONFIG_DIR (or CODEX_HOME) says which one."""
     if not (os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")):
         return []
-    found = glob.glob(os.path.join(root, "*", "Users", "*", ".claude", "projects"))
+    found = glob.glob(os.path.join(root, "*", "Users", "*", name, sub))
     return [os.path.dirname(found[0])] if len(found) == 1 else []
 
 
@@ -52,6 +52,13 @@ CLAUDE_DIRS = _claude_dirs()
 CLAUDE_HOME = next((d for d in CLAUDE_DIRS if os.path.isfile(os.path.join(d, "settings.json"))), CLAUDE_DIRS[0])
 PROJECTS_DIRS = [os.path.join(d, "projects") for d in CLAUDE_DIRS]
 PROJECTS = PROJECTS_DIRS[0]
+# Codex's folder: CODEX_HOME, like Codex itself, or ~/.codex plus the Windows one when running inside WSL
+CODEX_HOMES = [os.path.expanduser(os.environ["CODEX_HOME"])] if os.environ.get("CODEX_HOME") else \
+    [os.path.join(HOME, ".codex")] + _windows_dirs_from_wsl(name=".codex", sub="sessions")
+CODEX_HOME = CODEX_HOMES[0]
+CODEX_DIRS = [os.path.join(h, d) for h in CODEX_HOMES for d in ("sessions", "archived_sessions")]
+CODEX_INDEXES = [os.path.join(h, "session_index.jsonl") for h in CODEX_HOMES]  # thread id -> the title the app gave it
+SOURCES = ("claude", "codex")
 DB = os.path.join(BASE, "usage.db")
 PRICES = os.path.join(BASE, "prices.json")
 CONTROL = os.path.join(BASE, ".control")  # port, pid and the token that lets the installer stop this server
@@ -226,6 +233,11 @@ def connect():
         con.execute("ALTER TABLE msgs ADD COLUMN miss TEXT")  # message.diagnostics.cache_miss_reason.type
         con.execute("UPDATE files SET offset=0")  # read the history again to fill it
         con.commit()
+    for tb in ("msgs", "tools", "prompts"):
+        if "src" not in [r[1] for r in con.execute(f"PRAGMA table_info({tb})")]:
+            con.execute(f"ALTER TABLE {tb} ADD COLUMN src TEXT NOT NULL DEFAULT 'claude'")  # which agent wrote it
+    con.execute("CREATE INDEX IF NOT EXISTS i_msgs_src ON msgs(src)")
+    con.execute("CREATE TABLE IF NOT EXISTS codex_files(path TEXT PRIMARY KEY, state TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY, at TEXT, day TEXT, prev TEXT, backup TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, day TEXT, impact REAL)")
@@ -380,7 +392,7 @@ def _handle(con, d, sub=False):
                 text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             s = text.lstrip()
             if s and not s.startswith(("<command-", "<local-command", "<system-reminder", "<task-notification", "Caveat:")):
-                con.execute("INSERT OR IGNORE INTO prompts VALUES(?,?,?,?,?)", (d.get("uuid"), day, session, cl, len(text)))
+                con.execute("INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars) VALUES(?,?,?,?,?)", (d.get("uuid"), day, session, cl, len(text)))
 
 
 HEAD_BYTES = 256
@@ -427,30 +439,199 @@ def _ingest_file(con, path, off, size, head):
     return n
 
 
+_CODEX_WANTED = re.compile(rb'"type"\s*:\s*"(?:session_meta|turn_context|token_usage_record|token_count|compacted|message|'
+                           rb'custom_tool_call|custom_tool_call_output|function_call|function_call_output)"')
+
+
+def _codex_text(v):
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return "".join(_codex_text(x) for x in v)
+    if isinstance(v, dict):
+        return v.get("text") if isinstance(v.get("text"), str) else ""
+    return ""
+
+
+def _codex_usage(con, st, mid, ts, u):
+    lt = local(ts or "")
+    if lt is None or not isinstance(u, dict):
+        return
+    # OpenAI counts cached (and cache-written) tokens inside input_tokens and reasoning inside output_tokens
+    cr = u.get("cached_input_tokens") or 0
+    cw = u.get("cache_write_input_tokens") or 0
+    inp = max(0, (u.get("input_tokens") or 0) - cr - cw)
+    sub = 1 if st.get("sub") else 0
+    before = con.total_changes
+    con.execute(
+        "INSERT OR IGNORE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent,"
+        " inp, cw5, cw1h, cr, out, think, web, branch, miss, src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,0,?,NULL,'codex')",
+        (mid, ts, lt.strftime("%Y-%m-%d"), lt.hour, st.get("session"), st.get("cwd") or "", client_of(st.get("cwd") or ""),
+         st.get("model") or "?", sub, st.get("thread") if sub else None, inp, cw, cr, u.get("output_tokens") or 0,
+         u.get("reasoning_output_tokens") or 0, st.get("branch")))
+    if st.get("calls"):
+        if con.total_changes != before:
+            ph = ",".join("?" * len(st["calls"]))
+            con.execute(f"UPDATE tools SET msg_id=? WHERE id IN ({ph})", [mid] + st["calls"])
+        st["calls"] = []
+
+
+def _codex_handle(con, d, st):
+    """One line of a Codex rollout. st carries what earlier lines said (thread, model, cwd) across reads.
+    Newer versions write a token_usage_record per response; older ones only the running token_count."""
+    t, p, ts = d.get("type"), d.get("payload"), d.get("timestamp") or ""
+    if not isinstance(p, dict):
+        return
+    if t == "session_meta":
+        st["thread"] = p.get("id") or st.get("thread")
+        # a subagent (an automatic review, a fork) points at the session it belongs to: its cost goes there
+        st["session"] = p.get("session_id") or p.get("parent_thread_id") or st["thread"]
+        st["sub"] = bool(st["session"] and st["session"] != st["thread"])
+        st["forked"] = bool(p.get("parent_thread_id") or p.get("forked_from_id"))
+        st["cwd"] = p.get("cwd") or st.get("cwd")
+        st["branch"] = (p.get("git") or {}).get("branch") or st.get("branch")
+    elif t == "turn_context":
+        st["model"] = p.get("model") or st.get("model")
+        st["cwd"] = p.get("cwd") or st.get("cwd")
+    elif t == "token_usage_record":
+        if st.get("mode") != "rec":
+            st["mode"] = "rec"  # what token_count put in before the first record is counted again here
+            con.execute("DELETE FROM msgs WHERE id LIKE ? AND src='codex'", (f"codex:{st.get('thread')}:%",))
+        u = p.get("usage") or p.get("turn_token_usage")
+        _codex_usage(con, st, p.get("response_id") or f"codex:{st.get('thread')}:r:{ts}", ts, u)
+    elif t == "event_msg" and p.get("type") == "token_count":
+        info = p.get("info") or {}
+        total = (info.get("total_token_usage") or {}).get("total_tokens")
+        if st.get("mode") == "rec" or not total or total == st.get("total"):
+            return  # the same count is repeated after some events
+        first, st["total"] = st.get("total") is None, total
+        if first and st.get("forked"):
+            return  # a fork starts by repeating its parent's last call
+        _codex_usage(con, st, f"codex:{st.get('thread')}:{total}", ts, info.get("last_token_usage"))
+    elif t == "compacted" and not st.get("sub"):
+        lt = local(ts)
+        if lt:
+            con.execute("INSERT OR IGNORE INTO compacts VALUES(?,?,?)", (f"codex:{st.get('thread')}:{ts}", lt.strftime("%Y-%m-%d"), st.get("session")))
+    elif t == "response_item":
+        kind, lt = p.get("type"), local(ts)
+        if lt is None:
+            return
+        day = lt.strftime("%Y-%m-%d")
+        cl = client_of(st.get("cwd") or "")
+        if kind == "message" and p.get("role") == "user" and not st.get("sub"):
+            texts = [_codex_text(c) for c in p.get("content") or [] if isinstance(c, dict) and c.get("type") == "input_text"]
+            # context the app injects (<environment_context>…) comes as a user message too
+            if any(x.strip() and not x.lstrip().startswith("<") for x in texts):
+                con.execute("INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars, src) VALUES(?,?,?,?,?,'codex')",
+                            (f"codex:{st.get('thread')}:{ts}", day, st.get("session"), cl, sum(len(x) for x in texts)))
+        elif kind in ("custom_tool_call", "function_call") and p.get("call_id"):
+            name = p.get("name") or "?"
+            arg = p.get("input") if kind == "custom_tool_call" else p.get("arguments")
+            try:
+                arg = json.loads(arg) if kind == "function_call" else {"command": arg}
+            except (TypeError, ValueError):
+                arg = {"command": arg}
+            if isinstance(arg, dict) and isinstance(arg.get("command"), list):  # older shell calls: ["bash", "-lc", "..."]
+                arg = dict(arg, command=" ".join(str(x) for x in arg["command"]))
+            con.execute("INSERT OR IGNORE INTO tools(id,msg_id,day,session,client,name,sidechain,input_head,src)"
+                        " VALUES(?,NULL,?,?,?,?,?,?,'codex')",
+                        (p["call_id"], day, st.get("session"), cl, name, 1 if st.get("sub") else 0, input_head(name, arg)))
+            st.setdefault("calls", []).append(p["call_id"])
+        elif kind in ("custom_tool_call_output", "function_call_output") and p.get("call_id"):
+            con.execute("UPDATE tools SET result_chars=? WHERE id=? AND src='codex'", (len(_codex_text(p.get("output"))), p["call_id"]))
+
+
+def _ingest_codex_file(con, path, off, size, head):
+    n = 0
+    row = con.execute("SELECT state FROM codex_files WHERE path=?", (path,)).fetchone()
+    st = json.loads(row[0]) if row and off else {}
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            pending = 0
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break
+                off += len(line)
+                if not _CODEX_WANTED.search(line[:400]):
+                    continue
+                try:
+                    _codex_handle(con, json.loads(line), st)
+                    n += 1
+                    pending += 1
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    pass
+                if pending >= BATCH_LINES:
+                    con.execute("INSERT OR REPLACE INTO codex_files VALUES(?,?)", (path, json.dumps(st)))
+                    con.execute("INSERT OR REPLACE INTO files(path, offset, size, head) VALUES(?,?,?,?)", (path, off, size, head))
+                    con.commit()
+                    pending = 0
+        con.execute("INSERT OR REPLACE INTO codex_files VALUES(?,?)", (path, json.dumps(st)))
+        con.execute("INSERT OR REPLACE INTO files(path, offset, size, head) VALUES(?,?,?,?)", (path, off, size, head))
+        con.commit()
+    except sqlite3.Error:
+        con.rollback()
+    except OSError:
+        pass
+    return n
+
+
+def _codex_titles(con, known):
+    for index in CODEX_INDEXES:
+        _codex_index(con, known, index)
+
+
+def _codex_index(con, known, index):
+    try:
+        size = os.path.getsize(index)
+    except OSError:
+        return
+    if known.get(index, (None,))[0] == size:
+        return
+    try:
+        with open(index, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("id") and d.get("thread_name"):
+                    con.execute("INSERT OR REPLACE INTO titles VALUES(?,?)", (d["id"], d["thread_name"]))
+        con.execute("INSERT OR REPLACE INTO files(path, offset, size, head) VALUES(?,?,?,NULL)", (index, size, size))
+        con.commit()
+    except (OSError, sqlite3.Error):
+        con.rollback()
+
+
+def _jsonl(dirs):
+    for root, _dirs, files in (w for d in dirs for w in os.walk(d)):
+        for fn in files:
+            if fn.endswith(".jsonl"):
+                yield os.path.join(root, fn)
+
+
 def ingest():
     global _last_ingest
     with _lock:
         con = connect()
         known = {p: (o, h) for p, o, h in con.execute("SELECT path, offset, head FROM files")}
         n_lines = 0
-        for root, _dirs, files in (w for d in PROJECTS_DIRS for w in os.walk(d)):
-            for fn in files:
-                if not fn.endswith(".jsonl"):
+        codex = set(_jsonl(CODEX_DIRS))
+        for path in [*_jsonl(PROJECTS_DIRS), *sorted(codex)]:
+            off, old_head = known.get(path, (0, None))
+            try:
+                size = os.path.getsize(path)
+                if size == off:
                     continue
-                path = os.path.join(root, fn)
-                off, old_head = known.get(path, (0, None))
-                try:
-                    size = os.path.getsize(path)
-                    if size == off:
-                        continue
-                    with open(path, "rb") as f:
-                        head = f.read(HEAD_BYTES)
-                except OSError:
-                    continue
-                # transcripts only grow; if it shrank or its start changed, it was rewritten: read it again
-                if size < off or (old_head and head[: len(old_head)] != bytes(old_head)):
-                    off = 0
-                n_lines += _ingest_file(con, path, off, size, head)
+                with open(path, "rb") as f:
+                    head = f.read(HEAD_BYTES)
+            except OSError:
+                continue
+            # transcripts only grow; if it shrank or its start changed, it was rewritten: read it again
+            if size < off or (old_head and head[: len(old_head)] != bytes(old_head)):
+                off = 0
+            n_lines += (_ingest_codex_file if path in codex else _ingest_file)(con, path, off, size, head)
+        _codex_titles(con, known)
         if n_lines or not _last_ingest:
             reclassify(con)
         con.close()
@@ -517,25 +698,28 @@ def _valid_prices(models):
     """Only names and numbers that are safe to put in the cost SQL: these come from a downloaded file."""
     out = {}
     for k, v in (models or {}).items() if isinstance(models, dict) else ():
-        if isinstance(k, str) and re.fullmatch(r"claude-[a-z0-9-]{1,60}", k) and isinstance(v, dict) and all(
+        if isinstance(k, str) and re.fullmatch(r"(?:claude-|gpt-|codex-|o[0-9])[a-z0-9.-]{0,60}", k) and isinstance(v, dict) and all(
                 isinstance(v.get(f), (int, float)) and not isinstance(v.get(f), bool) and 0 <= v[f] < 10000 for f in _PRICE_FIELDS):
             out[k] = {f: float(v[f]) for f in _PRICE_FIELDS}
     return out
 
 
 def _from_litellm(raw):
-    """LiteLLM's Anthropic entries in our units (USD per million tokens). Missing cache prices follow Anthropic's rule:
-    read 0.1x, 5-minute write 1.25x and 1-hour write 2x of input."""
+    """LiteLLM's Anthropic and OpenAI entries in our units (USD per million tokens). Missing cache prices follow each
+    provider's rule: Anthropic reads at 0.1x, writes 5 minutes at 1.25x and 1 hour at 2x of input; OpenAI reads at
+    0.1x and charges nothing extra for writing."""
     out = {}
     for k, v in (raw or {}).items():
-        if not isinstance(v, dict) or v.get("litellm_provider") != "anthropic":
+        if not isinstance(v, dict) or v.get("litellm_provider") not in ("anthropic", "openai"):
             continue
+        num = lambda f, d: float(v[f] if v.get(f) is not None else d) * 1e6
         try:
             inp = float(v["input_cost_per_token"]) * 1e6
+            w5, w1 = (1.25, 2) if v["litellm_provider"] == "anthropic" else (1, 1)
             out[k] = {"input": inp, "output": float(v["output_cost_per_token"]) * 1e6,
-                      "cache_read": float(v.get("cache_read_input_token_cost", inp / 1e7)) * 1e6,
-                      "cache_write_5m": float(v.get("cache_creation_input_token_cost", inp * 1.25 / 1e6)) * 1e6,
-                      "cache_write_1h": float(v.get("cache_creation_input_token_cost_above_1hr", inp * 2 / 1e6)) * 1e6}
+                      "cache_read": num("cache_read_input_token_cost", inp / 1e7),
+                      "cache_write_5m": num("cache_creation_input_token_cost", inp * w5 / 1e6),
+                      "cache_write_1h": num("cache_creation_input_token_cost_above_1hr", inp * w1 / 1e6)}
             out[k] = {f: round(x, 6) for f, x in out[k].items()}
         except (KeyError, TypeError, ValueError):
             continue
@@ -549,9 +733,6 @@ def refresh_prices(force=False):
     if _env("PRICE_REFRESH", "1") == "0":
         return
     c = _small_json(LITELLM_FILE)
-    if not force and time.time() - (c.get("checked") or 0) < 86400:
-        return
-    c["checked"] = time.time()
     con = connect()
     try:
         used = [{"model": r[0]} for r in con.execute("SELECT DISTINCT model FROM msgs")]
@@ -561,7 +742,11 @@ def refresh_prices(force=False):
         ours = read_json(PRICES)
     except Exception:
         ours = {}
-    need = [m["model"] for m in unpriced(used, ours)]
+    need = sorted(m["model"] for m in unpriced(used, ours))
+    # a model seen for the first time (the first Codex session…) does not wait for tomorrow's check
+    if not force and time.time() - (c.get("checked") or 0) < 86400 and set(need) <= set(c.get("asked") or []):
+        return
+    c.update(checked=time.time(), asked=need)
     if not need:
         c["models"] = {}
     else:
@@ -686,8 +871,9 @@ def _cell(v):
     return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 
-def report(month, by="session", client=ALL, as_json=False):
-    """CSV (or JSON) for one month (YYYY-MM), by session or by client, in USD and in the selected currency."""
+def report(month, by="session", client=ALL, as_json=False, src=ALL):
+    """CSV (or JSON) for one month (YYYY-MM), by session or by client, in USD and in the selected currency.
+    src narrows it to one agent (claude or codex)."""
     import csv
     import io
     con = connect()
@@ -697,9 +883,12 @@ def report(month, by="session", client=ALL, as_json=False):
         if client != ALL:
             w += " AND m.client = ?"
             a.append(client)
+        if src in SOURCES:
+            w += " AND m.src = ?"
+            a.append(src)
         if by == "client":
             rows = q(con, f"""SELECT m.client, COUNT(DISTINCT m.session) sessions,
-                (SELECT COUNT(*) FROM prompts p WHERE substr(p.day,1,7)=? AND p.client=m.client) messages,
+                (SELECT COUNT(*) FROM prompts p WHERE substr(p.day,1,7)=? AND p.client=m.client{" AND p.src=m.src" if src in SOURCES else ""}) messages,
                 SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({C}) cost
                 FROM msgs m WHERE {w} GROUP BY m.client ORDER BY cost DESC""", [month] + a)
             head = ["client", "sessions", "messages"]
@@ -707,7 +896,8 @@ def report(month, by="session", client=ALL, as_json=False):
             rows = q(con, f"""SELECT m.client, MIN(m.day) date, m.session, COALESCE(t.title,'') title, MIN(m.project) project, COALESCE(MAX(m.branch),'') branch,
                 GROUP_CONCAT(DISTINCT m.model) models,
                 (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND substr(p.day,1,7)=?) messages,
-                SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({C}) cost
+                SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({C}) cost,
+                MIN(m.src) agent
                 FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {w}
                 GROUP BY m.session ORDER BY m.client, date""", [month] + a)
             head = ["client", "date", "session", "title", "project", "branch", "models", "messages"]
@@ -725,18 +915,19 @@ def report(month, by="session", client=ALL, as_json=False):
                 r["cost_eur"] = round(r["cost_usd"] * rate, 4)
             for k in ("input", "cache_write", "cache_read", "output"):
                 r[k + "_tokens"] = r.pop(k)
-        return json.dumps({"month": month, "by": by, "client": None if client == ALL else client, "rows": rows},
+        return json.dumps({"month": month, "by": by, "client": None if client == ALL else client,
+                           "agent": src if src in SOURCES else None, "rows": rows},
                           ensure_ascii=False, indent=2) + "\n"
     out = io.StringIO()
     wr = csv.writer(out)
     wr.writerow(head + ["input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens", "cost_usd"]
-                + (["cost_eur"] if eur else []))
+                + (["cost_eur"] if eur else []) + (["agent"] if by != "client" else []))
     for r in rows:
         r["client"] = tr("others", "otros") if r["client"] == OTHERS else r["client"]
         if "project" in r:
             r["project"] = short_path(r["project"])
         wr.writerow([_cell(r[k]) for k in head] + [r["input"], r["cache_write"], r["cache_read"], r["output"], round(r["cost"] or 0, 4)]
-                    + ([round((r["cost"] or 0) * rate, 4)] if eur else []))
+                    + ([round((r["cost"] or 0) * rate, 4)] if eur else []) + ([r["agent"]] if by != "client" else []))
     return out.getvalue()
 
 
@@ -775,7 +966,7 @@ def pace(con, C, cw_, ca_, now=None):
     return out
 
 
-def data(days, client, cut=CUT_DEFAULT):
+def data(days, client, cut=CUT_DEFAULT, src=ALL):
     if time.time() - _last_ingest > 20:
         ingest()
     con = connect()
@@ -785,9 +976,12 @@ def data(days, client, cut=CUT_DEFAULT):
     since = (datetime.now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
     today = datetime.now().strftime("%Y-%m-%d")
     w, a = "day >= ?", [since]
-    if client != ALL:
-        w += " AND client = ?"
-        a.append(client)
+    cw_, ca_ = ("", []) if client == ALL else (" AND client = ?", [client])
+    if src in SOURCES:
+        cw_, ca_ = cw_ + " AND src = ?", ca_ + [src]
+    w, a = w + cw_, a + ca_
+    # each agent gets its own improvement cards: Claude's read Claude Code's settings, Codex's read config.toml
+    wc, ac = w + " AND src = 'claude'", a
     tot = "inp+cw5+cw1h+cr+out"
     # thinking is included in out at the same price; only the column changes
     T_think = T["out"].replace("out*", "think*")
@@ -795,13 +989,9 @@ def data(days, client, cut=CUT_DEFAULT):
     # Estimate: what the context above the limit cost, on main-conversation turns
     OV = (f"(CASE WHEN sidechain=0 AND {ctx}>{CTX_LIMIT} THEN ({T['cr']}+{T['cw']}+{T['inp']})"
           f"*(1-{CTX_LIMIT}.0/{ctx}) ELSE 0 END)")
-    cw_, ca_ = ("", []) if client == ALL else (" AND client = ?", [client])
 
     def kpi(since_day):
-        ww, aa = "day >= ?", [since_day]
-        if client != ALL:
-            ww += " AND client = ?"
-            aa.append(client)
+        ww, aa = "day >= ?" + cw_, [since_day] + ca_
         r = q(con, f"""SELECT COALESCE(SUM({tot}),0) tokens, COALESCE(SUM({C}),0) cost,
             COALESCE(SUM(cr),0) cr, COALESCE(SUM(inp+cw5+cw1h+cr),0) ctx, COUNT(*) turns,
             COUNT(DISTINCT session) sessions, COALESCE(SUM(out),0) out, COALESCE(SUM(think),0) think,
@@ -826,7 +1016,7 @@ def data(days, client, cut=CUT_DEFAULT):
 
     res = {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "days": days, "client": client,
+        "days": days, "client": client, "src": src if src in SOURCES else ALL,
         "kpi_today": kpi(today),
         "pace": pace(con, C, cw_, ca_),
         "kpi_range": kpi(since),
@@ -836,10 +1026,12 @@ def data(days, client, cut=CUT_DEFAULT):
               / NULLIF(SUM(CASE WHEN sidechain=0 THEN 1 END),0) avg_ctx,
             SUM(think) think FROM msgs WHERE {w} GROUP BY day ORDER BY day""", a),
         "models": q(con, f"""SELECT model, COUNT(*) turns, SUM({tot}) tokens, SUM({C}) cost,
-            SUM(think) think, SUM(out) out FROM msgs WHERE {w} GROUP BY model ORDER BY cost DESC""", a),
+            SUM(think) think, SUM(out) out, MIN(src) src FROM msgs WHERE {w} GROUP BY model ORDER BY cost DESC""", a),
+        "sources": q(con, f"""SELECT src, SUM({tot}) tokens, SUM({C}) cost, COUNT(DISTINCT session) sessions
+            FROM msgs WHERE {w} GROUP BY src ORDER BY cost DESC""", a),
         "clients": q(con, f"""SELECT client, SUM({tot}) tokens, SUM({C}) cost, COUNT(DISTINCT session) sessions
             FROM msgs WHERE {w} GROUP BY client ORDER BY cost DESC""", a),
-        "sessions": q(con, f"""SELECT m.session, t.title, m.project, MIN(m.ts) first, MAX(m.ts) last,
+        "sessions": q(con, f"""SELECT m.session, t.title, m.project, MIN(m.src) src, MIN(m.ts) first, MAX(m.ts) last,
             SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({C}) cost,
             MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx,
             SUM(CASE WHEN m.sidechain=1 THEN {C} ELSE 0 END) sub_cost,
@@ -881,7 +1073,7 @@ def data(days, client, cut=CUT_DEFAULT):
                       "after": period(cutd.isoformat(), date.today().isoformat())}
 
     # Subagents one by one
-    ag = q(con, f"""SELECT agent, session, GROUP_CONCAT(DISTINCT model) models, COUNT(*) turns, SUM({C}) cost,
+    ag = q(con, f"""SELECT agent, session, MIN(src) src, GROUP_CONCAT(DISTINCT model) models, COUNT(*) turns, SUM({C}) cost,
         MAX({ctx}) peak_ctx, MIN(ts) first FROM msgs WHERE sidechain=1 AND agent IS NOT NULL AND {w}
         GROUP BY agent ORDER BY cost DESC LIMIT 15""", a)
     if ag:
@@ -890,12 +1082,12 @@ def data(days, client, cut=CUT_DEFAULT):
             FROM tools x JOIN msgs y ON y.id=x.msg_id WHERE y.agent IN ({ph}) GROUP BY y.agent""", [r["agent"] for r in ag])}
         titles = dict(con.execute(f"SELECT session, title FROM titles WHERE session IN ({ph})", [r["session"] for r in ag]))
         for r in ag:
-            m = agent_meta(r["session"], r["agent"])
+            m = agent_meta(r["session"], r["agent"]) if r["src"] == "claude" else {"agentType": "Codex"}
             r.update(type=m.get("agentType"), description=m.get("description"), title=titles.get(r["session"]),
                      calls=(tch.get(r["agent"]) or {}).get("calls", 0), chars=(tch.get(r["agent"]) or {}).get("chars", 0))
     res["agents"] = ag
     res["opus_agents"] = q(con, f"""SELECT COUNT(DISTINCT agent) n, COALESCE(SUM({C}),0) cost FROM msgs
-        WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {w}""", [res["compare"]["cut"]] + a)[0]
+        WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {wc}""", [res["compare"]["cut"]] + ac)[0]
 
     # Sessions active right now (independent of the selected period)
     since_ts = (datetime.now(timezone.utc) - timedelta(minutes=LIVE_MIN)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -914,17 +1106,21 @@ def data(days, client, cut=CUT_DEFAULT):
     res["limits"] = {"ctx": CTX_LIMIT, "cost_warn": COST_WARN, "live_min": LIVE_MIN}
 
     res["branches"] = branches(con, w, a, C)
-    res["fixed"] = fixed_cost(con, w, a, T, res["kpi_range"]["cost"])
-    res["recs"] = recommendations(con, w, a, res["compare"]["cut"], res["kpi_range"], C, T, ctx)
-    mcp = mcp_rec(con, w, a, res["fixed"])
-    if mcp:
-        res["recs"].append(mcp)
-    chain = main_chain(con, w, a, T)
-    cfg = read_config()
-    for rec in (cache_miss_rec(con, chain), tool_output_rec(con, w, a, chain, cfg), ttl_rec(con, chain, prices, cfg),
-                error_loops_rec(con, w, a, C), claude_md_rec(res["fixed"]), reread_rec(con, w, a, chain)):
-        if rec:
-            res["recs"].append(rec)
+    res["fixed"] = fixed_cost(con, wc, ac, T, res["kpi_range"]["cost"])
+    res["recs"] = []
+    if con.execute(f"SELECT 1 FROM msgs WHERE {wc} LIMIT 1", ac).fetchone():
+        res["recs"] = recommendations(con, wc, ac, res["compare"]["cut"], res["kpi_range"], C, T, ctx)
+        mcp = mcp_rec(con, wc, ac, res["fixed"])
+        if mcp:
+            res["recs"].append(mcp)
+        chain = main_chain(con, wc, ac, T)
+        cfg = read_config()
+        for rec in (cache_miss_rec(con, chain), tool_output_rec(con, wc, ac, chain, cfg), ttl_rec(con, chain, prices, cfg),
+                    error_loops_rec(con, wc, ac, C), claude_md_rec(res["fixed"]), reread_rec(con, wc, ac, chain)):
+            if rec:
+                res["recs"].append(rec)
+    if src != "claude":
+        res["recs"] += codex_recs(con, w + " AND src = 'codex'", a, T)
 
     ids = [x["session"] for x in res["sessions"]]
     if ids:
@@ -938,7 +1134,7 @@ def data(days, client, cut=CUT_DEFAULT):
             t = top.get(x["session"])
             x["top_tool"] = t and {"name": t["name"], "calls": t["calls"], "chars": t["chars"]}
 
-    mf = model_fit(con, w, a, C)
+    mf = model_fit(con, wc, ac, C)
     for x in res["sessions"]:
         x["fit"] = mf["by_session"].get(x["session"])
     if mf["rec"]:
@@ -1500,7 +1696,7 @@ def error_loops_rec(con, w, a, C):
     """A tool that fails three or more times in a row in the same conversation: each retry is a full request.
     Counted on the main conversation; the cost is that of the requests that issued the retries (not the first try)."""
     rows = q(con, f"""SELECT t.session, t.name, t.is_error, t.day, {C.replace('model', 'm.model')} cost FROM tools t
-        JOIN msgs m ON m.id = t.msg_id WHERE t.sidechain=0 AND {w.replace('day', 't.day').replace('client', 't.client')}
+        JOIN msgs m ON m.id = t.msg_id WHERE t.sidechain=0 AND {w.replace('day', 't.day').replace('client', 't.client').replace('src', 't.src')}
         ORDER BY t.session, m.ts""", a)
     loops = {}
     run = []
@@ -1899,9 +2095,9 @@ def plan_info(con, C, tot, live):
     def rolling(kind):
         # no valid plan %: only what was spent in the rolling window, which comes from the transcripts
         sp = span[kind]
-        r = q(con, f"SELECT COALESCE(SUM({C}),0) c, COALESCE(SUM({tot}),0) t FROM msgs WHERE ts >= ?", [iso(now - sp)])[0]
+        r = q(con, f"SELECT COALESCE(SUM({C}),0) c, COALESCE(SUM({tot}),0) t FROM msgs WHERE ts >= ? AND src='claude'", [iso(now - sp)])[0]
         for x in live:
-            sc = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE session=? AND ts >= ?", [x["session"], iso(now - sp)])[0]["c"]
+            sc = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE session=? AND ts >= ? AND src='claude'", [x["session"], iso(now - sp)])[0]["c"]
             x.setdefault("plan", {})[kind] = {"cost": sc, "pct": None}
         return {"kind": kind, "pct": None, "cost": r["c"], "tokens": r["t"]}
 
@@ -1919,7 +2115,7 @@ def plan_info(con, C, tot, live):
         except Exception:
             continue
         start, pct = reset - span[kind], float(lim.get("percentUsed") or 0)
-        at_cost = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ? AND ts <= ?", [iso(start), iso(at) + "Z"])[0]["c"]
+        at_cost = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ? AND ts <= ? AND src='claude'", [iso(start), iso(at) + "Z"])[0]["c"]
         try:
             con.execute("INSERT OR IGNORE INTO plan_hist VALUES(?,?,?,?)", [iso(at), kind, pct, at_cost])
             con.commit()
@@ -1929,7 +2125,7 @@ def plan_info(con, C, tot, live):
             # the reading belongs to a window that already reset: its % no longer says anything about now
             res["windows"].append(rolling(kind))
             continue
-        now_ = q(con, f"SELECT COALESCE(SUM({C}),0) c, COALESCE(SUM({tot}),0) t FROM msgs WHERE ts >= ? AND ts < ?", [iso(start), iso(reset)])[0]
+        now_ = q(con, f"SELECT COALESCE(SUM({C}),0) c, COALESCE(SUM({tot}),0) t FROM msgs WHERE ts >= ? AND ts < ? AND src='claude'", [iso(start), iso(reset)])[0]
         caps = sorted(r[0] * 100 / r[1] for r in con.execute(
             "SELECT cost, pct FROM plan_hist WHERE kind=? AND pct >= 10 AND at >= ? ORDER BY at DESC LIMIT 15",
             [kind, iso(now - timedelta(days=30))]))
@@ -1947,7 +2143,7 @@ def plan_info(con, C, tot, live):
                 w["eta"] = eta.astimezone().strftime("%d-%m %H:%M") if eta < reset else None
         res["windows"].append(w)
         for x in live:
-            sc = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE session=? AND ts >= ?", [x["session"], iso(start)])[0]["c"]
+            sc = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE session=? AND ts >= ? AND src='claude'", [x["session"], iso(start)])[0]["c"]
             x.setdefault("plan", {})[kind] = {"cost": sc, "pct": 100 * sc / cap if cap else None}
     return res
 
@@ -2524,6 +2720,188 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
     return sorted(recs, key=lambda x: ({"todo": 0, "warn": 1, "info": 2, "ok": 3}[x["status"]], -(x["impact"] or 0)))
 
 
+CODEX_CTX = 128_000  # half of Codex's 258K window: past it every reply resends a lot and compaction is near
+
+
+def codex_config():
+    """The few top-level keys of ~/.codex/config.toml the Codex cards need (plain values only; nothing else is read)."""
+    out = {}
+    try:
+        with open(os.path.join(CODEX_HOME, "config.toml"), encoding="utf-8") as f:
+            for line in f:
+                if line.lstrip().startswith("["):
+                    break  # tables (mcp_servers, plugins…) may carry secrets: stop before them
+                m = re.match(r"\s*(model|model_reasoning_effort|model_auto_compact_token_limit)\s*=\s*\"?([^\"#\n]*)\"?", line)
+                if m:
+                    out[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    agents = os.path.join(CODEX_HOME, "AGENTS.md")
+    out["agents_chars"] = os.path.getsize(agents) if os.path.isfile(agents) else 0
+    return out
+
+
+def codex_recs(con, w, a, T):
+    """Improvement cards for Codex, from its own rows (w already keeps only them) and its config.toml.
+    The actions are Codex's (/new, /compact, config.toml, AGENTS.md), never Claude Code's."""
+    k = q(con, f"""SELECT COUNT(*) turns, COALESCE(SUM(inp),0) inp, COALESCE(SUM(cr),0) cr, COALESCE(SUM(think),0) think,
+        COALESCE(SUM(out),0) out, COALESCE(SUM({T['inp']}+{T['cr']}+{T['out']}+{T['cw']}),0) cost,
+        COALESCE(SUM({T['inp']}),0) c_inp, COALESCE(SUM({T['out'].replace('out*', 'think*')}),0) c_think,
+        COALESCE(SUM(CASE WHEN sidechain=1 THEN {T['inp']}+{T['cr']}+{T['out']}+{T['cw']} END),0) c_sub,
+        COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END) subs FROM msgs WHERE {w}""", a)[0]
+    if not k["turns"]:
+        return []
+    cfg, cost, recs = codex_config(), k["cost"] or 0, []
+    pct = lambda x: 100 * x / cost if cost else 0
+    prefix = tr("Codex: ", "Codex: ")
+    common = {"confidence": tr("medium", "media"), "tools": []}
+
+    # 1) Long threads: every reply resends the whole conversation
+    try:
+        limit = int(cfg.get("model_auto_compact_token_limit") or 0)
+    except ValueError:
+        limit = 0
+    ctx = "(inp+cr)"
+    over = (f"(CASE WHEN {ctx}>{CODEX_CTX} THEN ({T['inp']}+{T['cr']})*(1-{CODEX_CTX}.0/{ctx}) ELSE 0 END)")
+    big = q(con, f"""SELECT session, MAX({ctx}) peak, SUM({over}) over FROM msgs WHERE sidechain=0 AND {w}
+        GROUP BY session HAVING peak > {CODEX_CTX} ORDER BY peak DESC""", a)
+    c_over = sum(x["over"] or 0 for x in big)
+    recs.append({**common,
+        "id": "codex-ctx", "title": prefix + tr(f"Long threads resend the whole conversation (over {fmt_tok(CODEX_CTX)})",
+                                                f"Los hilos largos reenvían toda la conversación (más de {fmt_tok(CODEX_CTX)})"),
+        "status": "ok" if not big else "warn" if limit else "todo", "impact": c_over,
+        "impact_note": tr("upper bound: cost of the context above the line", "techo: coste del contexto por encima de la línea"),
+        "evidence": tr(f"{len(big)} thread(s) went past {fmt_tok(CODEX_CTX)} tokens of context"
+                       + (f" (the largest reached {fmt_tok(big[0]['peak'])})" if big else "")
+                       + f". Each reply resends it all: the part above the line cost ~{money(c_over, 2)} ({pct(c_over):.0f}% of Codex's cost).",
+                       f"{len(big)} hilo(s) pasaron de {fmt_tok(CODEX_CTX)} tokens de contexto"
+                       + (f" (el mayor llegó a {fmt_tok(big[0]['peak'])})" if big else "")
+                       + f". Cada respuesta lo reenvía entero: la parte por encima costó ~{money(c_over, 2)} (el {pct(c_over):.0f}% del coste de Codex)."),
+        "action": tr("Start a new thread (/new) when you switch task and /compact a long one before carrying on. "
+                     + ("" if limit else f"With model_auto_compact_token_limit = {CODEX_CTX} in ~/.codex/config.toml Codex compacts by itself before it gets that big."),
+                     "Abre un hilo nuevo (/new) al cambiar de tarea y haz /compact en uno largo antes de seguir. "
+                     + ("" if limit else f"Con model_auto_compact_token_limit = {CODEX_CTX} en ~/.codex/config.toml Codex compacta solo antes de crecer tanto.")),
+        "verify": tr(f"New threads stop going past {fmt_tok(CODEX_CTX)}.", f"Los hilos nuevos dejan de pasar de {fmt_tok(CODEX_CTX)}."),
+        "tradeoff": tr("Compacting loses detail of the conversation.", "Compactar pierde detalle de la conversación."),
+        "metric": len(big), "metric_label": tr(f"threads over {fmt_tok(CODEX_CTX)}", f"hilos de más de {fmt_tok(CODEX_CTX)}"),
+        "prompt": "" if limit else tr(
+            f"Add model_auto_compact_token_limit = {CODEX_CTX} at the top level of ~/.codex/config.toml, before any [table], "
+            "without touching any other line. Show me the diff before saving.",
+            f"Añade model_auto_compact_token_limit = {CODEX_CTX} en el nivel superior de ~/.codex/config.toml, antes de cualquier [tabla], "
+            "sin tocar ninguna otra línea. Enséñame el diff antes de guardar."),
+    })
+
+    # 2) Cache: OpenAI caches the repeated start of each request by itself; a low share means the start keeps changing
+    seen = k["inp"] + k["cr"]
+    hit = 100 * k["cr"] / seen if seen else 0
+    recs.append({**common,
+        "id": "codex-cache", "title": prefix + tr("Input read from the cache", "Entrada leída de la caché"),
+        "status": "ok" if hit >= 80 else "todo", "impact": 0 if hit >= 80 else k["c_inp"] * 0.5,
+        "impact_note": tr("if half of the uncached input came from the cache", "si la mitad de la entrada sin caché viniera de ella"),
+        "confidence": tr("high", "alta"),
+        "evidence": tr(f"{hit:.0f}% of the input came from the cache, at a tenth of the price. The rest ({fmt_tok(k['inp'])} tokens) cost {money(k['c_inp'], 2)}.",
+                       f"El {hit:.0f}% de la entrada salió de la caché, a una décima parte del precio. El resto ({fmt_tok(k['inp'])} tokens) costó {money(k['c_inp'], 2)}."),
+        "action": tr("Keep it: do not switch model inside a thread and do not edit AGENTS.md mid-task; after a long pause, a new thread is cheaper.",
+                     "Mantenerlo: no cambies de modelo dentro de un hilo ni edites AGENTS.md a mitad de tarea; tras una pausa larga, un hilo nuevo sale más barato.")
+        if hit >= 80 else
+        tr("The start of the requests keeps changing: avoid switching model inside a thread, editing AGENTS.md mid-task and resuming threads after long pauses.",
+           "El principio de las peticiones cambia mucho: evita cambiar de modelo dentro de un hilo, editar AGENTS.md a mitad de tarea y retomar hilos tras pausas largas."),
+        "verify": tr("The share stays over 80%.", "El porcentaje se mantiene por encima del 80%."),
+        "tradeoff": tr("None.", "Ninguna."),
+        "metric": round(hit, 1), "metric_label": tr("% of input from the cache", "% de la entrada desde la caché"), "prompt": "",
+    })
+
+    # 3) Reasoning: billed as output, the dearest token
+    effort = (cfg.get("model_reasoning_effort") or "").lower()
+    think_pct = 100 * k["think"] / k["out"] if k["out"] else 0
+    heavy = effort in ("high", "xhigh", "max", "ultra") and pct(k["c_think"]) > 10
+    recs.append({**common,
+        "id": "codex-reasoning", "title": prefix + tr("Reasoning effort", "Esfuerzo de razonamiento"),
+        "status": "todo" if heavy else "ok", "impact": k["c_think"] * 0.5 if heavy else 0,
+        "impact_note": tr("assuming half the reasoning one level lower", "suponiendo la mitad de razonamiento un nivel más abajo"),
+        "evidence": tr(f"Reasoning is {think_pct:.0f}% of what the model writes and cost {money(k['c_think'], 2)} ({pct(k['c_think']):.0f}% of Codex's cost)"
+                       + (f"; model_reasoning_effort is \"{effort}\"." if effort else "; config.toml does not set model_reasoning_effort."),
+                       f"El razonamiento es el {think_pct:.0f}% de lo que escribe el modelo y costó {money(k['c_think'], 2)} (el {pct(k['c_think']):.0f}% del coste de Codex)"
+                       + (f"; model_reasoning_effort está en \"{effort}\"." if effort else "; config.toml no fija model_reasoning_effort.")),
+        "action": tr("Use medium for everyday work and raise it only for hard problems (/reasoning changes it for one chat)."
+                     if heavy else "It is not weighing much: leave it as it is.",
+                     "Usa medium para el día a día y súbelo solo para problemas difíciles (/reasoning lo cambia para un chat)."
+                     if heavy else "No pesa mucho: déjalo como está."),
+        "verify": tr("Reasoning drops below 10% of Codex's cost.", "El razonamiento baja del 10% del coste de Codex."),
+        "tradeoff": tr("Less effort can mean worse answers on hard problems.", "Menos esfuerzo puede dar peores respuestas en problemas difíciles."),
+        "metric": round(think_pct, 1), "metric_label": tr("% of output that is reasoning", "% de la salida que es razonamiento"),
+        "prompt": tr('Set model_reasoning_effort = "medium" at the top level of ~/.codex/config.toml without touching any other line. '
+                     "Show me the diff before saving.",
+                     'Pon model_reasoning_effort = "medium" en el nivel superior de ~/.codex/config.toml sin tocar ninguna otra línea. '
+                     "Enséñame el diff antes de guardar.") if heavy else "",
+    })
+
+    # 4) Automatic reviews: a second model looks at each command that needs approval
+    if k["subs"]:
+        share = pct(k["c_sub"])
+        recs.append({**common,
+            "id": "codex-reviews", "title": prefix + tr("Automatic command reviews", "Revisiones automáticas de comandos"),
+            "status": "todo" if share > 25 else "info", "impact": k["c_sub"] * 0.5 if share > 25 else 0,
+            "impact_note": tr("if half of the reviews were not needed", "si la mitad de las revisiones sobraran"),
+            "evidence": tr(f"{k['subs']} automatic review(s) cost {money(k['c_sub'], 2)} ({share:.0f}% of Codex's cost). "
+                           "Each command that needs approval is checked by another model before it runs.",
+                           f"{k['subs']} revisión(es) automática(s) costaron {money(k['c_sub'], 2)} (el {share:.0f}% del coste de Codex). "
+                           "Cada comando que necesita aprobación lo revisa otro modelo antes de ejecutarse."),
+            "action": tr("In a folder you trust, give Codex the permissions it keeps asking for, so fewer commands need a review.",
+                         "En una carpeta de confianza, dale a Codex los permisos que pide una y otra vez, así menos comandos necesitan revisión.")
+            if share > 25 else tr("They cost little: worth keeping for the safety they give.",
+                                  "Cuestan poco: compensa mantenerlas por la seguridad que dan."),
+            "verify": tr("Reviews drop below 25% of Codex's cost.", "Las revisiones bajan del 25% del coste de Codex."),
+            "tradeoff": tr("Fewer reviews means fewer checks before a command runs.", "Menos revisiones son menos comprobaciones antes de ejecutar."),
+            "metric": round(share, 1), "metric_label": tr("% of Codex's cost on reviews", "% del coste de Codex en revisiones"), "prompt": "",
+        })
+
+    # 5) Big command outputs stay in the thread and are resent on every reply
+    tw = w.replace("day", "t.day").replace("client", "t.client").replace("src", "t.src")
+    outs = q(con, f"""SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch, COALESCE(MAX(result_chars),0) top FROM tools t
+        WHERE result_chars > 20000 AND {tw}""", a)[0]
+    recs.append({**common,
+        "id": "codex-tool-output", "title": prefix + tr("Long command outputs stay in the thread", "Las salidas largas de comandos se quedan en el hilo"),
+        "status": "todo" if outs["n"] >= 3 else "ok", "impact": None,
+        "impact_note": tr("cannot be converted to money exactly: it fills the context and is resent on every reply",
+                          "no se puede pasar a dinero con exactitud: llena el contexto y se reenvía en cada respuesta"),
+        "evidence": tr(f"{outs['n']} command(s) returned over ~5K tokens (~{fmt_tok(outs['ch'] / 4)} in total, the largest ~{fmt_tok(outs['top'] / 4)}).",
+                       f"{outs['n']} comando(s) devolvieron más de ~5K tokens (~{fmt_tok(outs['ch'] / 4)} en total, el mayor ~{fmt_tok(outs['top'] / 4)})."),
+        "action": tr("Ask in AGENTS.md to cut long outputs at the source: rg -m, head / Select-Object -First, --stat before a full diff.",
+                     "Pide en AGENTS.md cortar las salidas largas en origen: rg -m, head / Select-Object -First, --stat antes del diff completo.")
+        if outs["n"] >= 3 else tr("Outputs are short: nothing to do.", "Las salidas son cortas: nada que hacer."),
+        "verify": tr("Fewer than 3 outputs over ~5K tokens in the period.", "Menos de 3 salidas de más de ~5K tokens en el periodo."),
+        "tradeoff": tr("Sometimes it will have to run a command twice to see more.", "A veces tendrá que repetir un comando para ver más."),
+        "metric": outs["n"], "metric_label": tr("outputs over ~5K tokens", "salidas de más de ~5K tokens"),
+        "prompt": tr("Add a short rule to ~/.codex/AGENTS.md (create it if missing, keep what is there): limit command output at the source "
+                     "(rg -m 50, head -n 100 or Select-Object -First 100, git diff --stat before the full diff) and read files by ranges. "
+                     "Show me the diff before saving.",
+                     "Añade una regla corta a ~/.codex/AGENTS.md (créalo si no existe y conserva lo que haya): limitar la salida de los comandos en origen "
+                     "(rg -m 50, head -n 100 o Select-Object -First 100, git diff --stat antes del diff completo) y leer ficheros por tramos. "
+                     "Enséñame el diff antes de guardar.") if outs["n"] >= 3 else "",
+    })
+
+    # 6) A long global AGENTS.md is sent with every request
+    if cfg["agents_chars"] > 8000:
+        recs.append({**common,
+            "id": "codex-agents-md", "title": prefix + tr("Your AGENTS.md goes with every request", "Tu AGENTS.md va en cada petición"),
+            "status": "todo", "impact": None,
+            "impact_note": tr("read from the cache: cheap, but on every turn", "se lee de la caché: barato, pero en cada turno"),
+            "evidence": tr(f"~/.codex/AGENTS.md has {cfg['agents_chars']} characters (~{fmt_tok(cfg['agents_chars'] / 4)} tokens) and goes into all {k['turns']} requests.",
+                           f"~/.codex/AGENTS.md tiene {cfg['agents_chars']} caracteres (~{fmt_tok(cfg['agents_chars'] / 4)} tokens) y va en las {k['turns']} peticiones."),
+            "action": tr("Keep only the rules that apply everywhere; move the rest to each project's AGENTS.md.",
+                         "Deja solo las reglas que valen para todo; lo demás, al AGENTS.md de cada proyecto."),
+            "verify": tr("It drops under 8,000 characters.", "Baja de 8.000 caracteres."),
+            "tradeoff": tr("None if what moves goes to the right project.", "Ninguna si lo que se mueve va al proyecto correcto."),
+            "metric": cfg["agents_chars"], "metric_label": tr("characters", "caracteres"),
+            "prompt": tr("Review ~/.codex/AGENTS.md and propose a shorter version that keeps only the rules for every project. "
+                         "Show me the diff before saving.",
+                         "Revisa ~/.codex/AGENTS.md y propón una versión más corta que deje solo las reglas para todos los proyectos. "
+                         "Enséñame el diff antes de guardar."),
+        })
+    return recs
+
+
 def fmt_tok(n):
     n = n or 0
     return (f"{fnum(n/1e9, 1)}B" if n >= 1e9 else f"{fnum(n/1e6, 1)}M" if n >= 1e6
@@ -2789,6 +3167,7 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 <a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
 <div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
 <select id="client" data-i18n-aria="client" aria-label="Client"><option value="all" data-i18n="allclients">All clients</option></select>
+<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option></select>
 <select id="cur" data-i18n-aria="currency" aria-label="Currency"><option value="EUR">€</option><option value="USD">$</option></select>
 <select id="lang" data-i18n-aria="language" aria-label="Language"><option value="en">EN</option><option value="es">ES</option></select>
 <select id="theme" data-i18n-aria="theme" aria-label="Theme"><option value="system" data-i18n="th_system">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select>
@@ -2821,7 +3200,7 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 </main>
 <script>
 const I18N={
-en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_now:'Now',nav_plan:'Plan',nav_summary:'Summary',nav_recs:'Improvements',nav_daily:'By day',nav_ba:'Before/after',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
+en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_now:'Now',nav_plan:'Plan',nav_summary:'Summary',nav_recs:'Improvements',nav_daily:'By day',nav_ba:'Before/after',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',allagents:'All agents',agent:'Agent',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
  refresh:'Refresh',refreshing:'Refreshing…',spent_today:'Spent today, at API prices (equivalent cost)',spark_aria:'Spend today by hour',right_now:'Right now',active_title:'There are active sessions',
  your_plan:'Your plan',plan_note:'The % is calculated by Claude Code and includes what you use in claude.ai. The ceiling is an estimate: what you have spent here divided by the % used.',
  summary:'Period summary',eq_rest:'With a subscription (Pro, Max, Team…) you do not pay this amount, but it lets you compare periods and habits; with the API it is roughly your real bill.',
@@ -2851,7 +3230,7 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  evidence:'Evidence',what_to_do:'What to do',with_:'With',check:'Check',tradeoff_h:'Trade-off, calculation and confidence',tradeoff:'Trade-off',calc:'Calculation',confidence:'Confidence',nothing:'Nothing to recommend in this period.',nothing_yet:'Nothing proven yet: {n} under study, below.',study_h:'Under study ({n})',study_hint:'Found in your data but not proven yet. They move up on their own once they repeat on 3 days and save enough for you.',dismissed_h:'Dismissed ({n})',dismissed_hint:'Hidden by you. The ones with an amount come back on their own if it doubles.',dismiss:'Not for me',dismiss_tip:'Hide this card; it comes back if its cost doubles',restore:'Restore',
  cost_day:'Cost per day',cost_msg:'Cost per message',turns_msg:'Turns per message',avg_ctx:'Average context',change:'Change',short_warn:'Short sample: {n} day(s) per side. Inconclusive (it depends a lot on the type of task).',
  win_cap:'You have used <b>{c}</b> eq. ({tok} tokens) of the ≈<b>{cap}</b> this window seems to allow; ≈<b>{left}</b> left{now}.',win_now:' (≈{n} % if counted up to this minute)',win_nocap:'You have used <b>{c}</b> eq. ({tok} tokens) in this window. The allowance is only estimated once you pass 10 % of the plan.',period_sub:'{n} tokens in total',help_period:'Total equivalent cost of the selected period, and the tokens (pieces of text) processed.',help_msg:'Average cost of each message you send. A turn is one reply of the model; a message can trigger several.',help_sub:'Subagents are helper agents Claude launches on its own (searching, reviewing…). Their cost is part of the total.',help_cw:'Cache write: saving the conversation so it is cheap to resend. It is paid on a new session, after a compaction, when switching model and after a long pause.',help_over:'Context over {n}: when a conversation grows past that size, every reply resends the excess. A compaction is Claude summarising the chat to shrink it.',help_best:'Cheapest model that would have been enough given what the session did; the figure is the estimated saving.',help_went:'What most of the cost of this session went to.',help_compact:'Times Claude summarised the conversation because it was too long.',help_msgs:'Messages you sent in the session.',daily_note:'Cache read: resending the conversation from the cache (cheap per token). Cache write: saving new context (pricier). Uncached input: new text sent without caching. Output: what the model writes, including its reasoning (thinking).',odo_eur:'euros today',odo_usd:'dollars today',h_title:'{h} h: {v}'},
-es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos',leg_all:'Ver todos',pace:'Este mes <b>{m}</b> · al ritmo de los últimos 7 días acabará en unos <b>{p}</b>',pace_last:' (el mes pasado, {l})',odd:'Día fuera de lo normal: {d}',odd_tip:'El {d} costó {c}, {x} veces tu día normal ({m}). Sobre todo: «{s}» ({sc}). Míralo en Sesiones.',nav_label:'Secciones',nav_now:'Ahora',nav_plan:'Plan',nav_summary:'Resumen',nav_recs:'Mejoras',nav_daily:'Por día',nav_ba:'Antes/después',nav_breakdown:'Desglose',nav_sessions:'Sesiones',period:'Periodo',today:'Hoy',d7:'7 días',d30:'30 días',d90:'90 días',client:'Cliente',allclients:'Todos los clientes',others:'Otros',currency:'Moneda',language:'Idioma',theme:'Tema',th_system:'◐ Auto (sistema)',th_light:'☀ Claro',th_dark:'☾ Oscuro',
+es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos',leg_all:'Ver todos',pace:'Este mes <b>{m}</b> · al ritmo de los últimos 7 días acabará en unos <b>{p}</b>',pace_last:' (el mes pasado, {l})',odd:'Día fuera de lo normal: {d}',odd_tip:'El {d} costó {c}, {x} veces tu día normal ({m}). Sobre todo: «{s}» ({sc}). Míralo en Sesiones.',nav_label:'Secciones',nav_now:'Ahora',nav_plan:'Plan',nav_summary:'Resumen',nav_recs:'Mejoras',nav_daily:'Por día',nav_ba:'Antes/después',nav_breakdown:'Desglose',nav_sessions:'Sesiones',period:'Periodo',today:'Hoy',d7:'7 días',d30:'30 días',d90:'90 días',client:'Cliente',allclients:'Todos los clientes',allagents:'Todos los agentes',agent:'Agente',others:'Otros',currency:'Moneda',language:'Idioma',theme:'Tema',th_system:'◐ Auto (sistema)',th_light:'☀ Claro',th_dark:'☾ Oscuro',
  refresh:'Actualizar',refreshing:'Actualizando…',spent_today:'Gastado hoy, a precios de API (coste equivalente)',spark_aria:'Gasto de hoy por horas',right_now:'Ahora mismo',active_title:'Hay sesiones activas',
  your_plan:'Tu plan',plan_note:'El % lo calcula Claude Code e incluye lo que uses en claude.ai. El techo es una estimación: lo que llevas gastado dividido entre el % usado.',
  summary:'Resumen del periodo',eq_rest:'Con suscripción (Pro, Max, Team…) no pagas esta cantidad, pero sirve para comparar periodos y hábitos; con la API es, aproximadamente, tu factura real.',
@@ -3001,13 +3380,13 @@ function alerts(r){const a=[];
   a.push('<a class="chip odd" href="#s-sessions" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+esc(t('odd',{d:d}))+'</a>')}
  $('alerts').innerHTML=a.join('')}
 function csvLinks(){const d=new Date(),m=$('month').value||d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'),c=$('client').value;
- const u=by=>'/api/report.csv?month='+m+'&by='+by+'&client='+encodeURIComponent(c)+'&cur='+CUR.code+'&lang='+LANG;$('csv_s').href=u('session');$('csv_c').href=u('client')}
+ const u=by=>'/api/report.csv?month='+m+'&by='+by+'&client='+encodeURIComponent(c)+'&src='+$('src').value+'&cur='+CUR.code+'&lang='+LANG;$('csv_s').href=u('session');$('csv_c').href=u('client')}
 let SEQ=0;
-async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r;
+async function load(){const d=$('days').value,c=$('client').value,sv=$('src').value,my=++SEQ;let r;
  // only the newest request draws: a slow older answer must not overwrite a newer one
  // a server that stopped or restarted mid-request must not leave "Updating..." on screen forever
  const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),60000);
- try{const res=await fetch('/api/data?days='+d+'&client='+encodeURIComponent(c)+'&cut='+encodeURIComponent($('cut').value||'')+'&cur='+CURSEL+'&lang='+LANGSEL,{signal:ac.signal});if(!res.ok)throw new Error(res.status);r=await res.json()}
+ try{const res=await fetch('/api/data?days='+d+'&client='+encodeURIComponent(c)+'&src='+sv+'&cut='+encodeURIComponent($('cut').value||'')+'&cur='+CURSEL+'&lang='+LANGSEL,{signal:ac.signal});if(!res.ok)throw new Error(res.status);r=await res.json()}
  catch(e){if(my===SEQ)$('gen').textContent=t('load_err');return}
  finally{clearTimeout(tm)}
  if(my!==SEQ)return;
@@ -3040,12 +3419,13 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
  const sbar=x=>'<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">'+usd(cv(x))+'<div class="sbar" style="width:'+Math.max(4,84*cv(x)/smax)+'px">'+vk.map(k=>'<i style="width:'+(cv(x)?100*(x[k.k]||0)/cv(x):0)+'%;background:'+css(k.c)+'" title="'+k.n+': '+usd(x[k.k])+'"></i>').join('')+'</div></div>';
  const fue=x=>{if(!x.cost)return '-';const m=sk.reduce((b,k)=>(x[k.k]||0)>(x[b.k]||0)?k:b,sk[0]);return '<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:8px;height:8px;border-radius:2px;background:'+css(m.c)+'"></i>'+m.n+' '+(100*(x[m.k]||0)/x.cost).toFixed(0)+'%</span>'};
  const tt=x=>x.top_tool?esc(x.top_tool.name)+' <span class="mut">~'+tok((x.top_tool.chars||0)/4)+' · '+x.top_tool.calls+'</span>':'-';
- tbl($('sessions'),rows,[{h:t('session'),v:x=>x,f:(x)=>'<b>'+esc(x.title||x.session.slice(0,8))+'</b><br><span class="mut">'+short(x.project)+' · '+esc((x.first||'').slice(0,16).replace('T',' '))+'</span>'},
+ tbl($('sessions'),rows,[{h:t('session'),v:x=>x,f:(x)=>'<b>'+esc(x.title||x.session.slice(0,8))+'</b>'+(x.src=='codex'?' <span class="badge">Codex</span>':'')+'<br><span class="mut">'+short(x.project)+' · '+esc((x.first||'').slice(0,16).replace('T',' '))+'</span>'},
   {h:t('cost'),v:x=>x,s:cv,f:sbar,bar:false},{h:t('best_model'),help:t('help_best'),v:x=>x,s:x=>x.fit?x.fit.save:-1,f:fit},{h:t('went_on'),help:t('help_went'),v:x=>x,f:fue},{h:t('top_tool'),v:x=>x,f:tt},{h:t('messages_h'),help:t('help_msgs'),v:x=>x.prompts,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('over_k',{n:tok(L.ctx)}),help:t('help_over',{n:tok(L.ctx)}),v:x=>x.over,f:v=>v>0.5?'~'+usd(v):'-'},{h:t('compact_h'),help:t('help_compact'),v:x=>x.compacts,f:v=>v},{h:t('subagents'),v:x=>x,s:x=>x.cost?x.sub_cost/x.cost:0,f:x=>x.cost?(100*x.sub_cost/x.cost).toFixed(0)+'%':'-'}],{click:openSession})};SDRAW();
  const stl={todo:t('st_todo'),warn:t('st_warn'),ok:t('st_ok'),info:t('st_info')};
  const openK=new Set([...document.querySelectorAll('#recs details[open],#recs_more details[open]')].map(d=>d.dataset.k));
  const dm=d=>d?d.slice(8,10)+'-'+d.slice(5,7):'';
  const fm=v=>v==null?'-':(Math.round(v*10)/10).toLocaleString(LOC());
+ $('src').hidden=r.src=='all'&&(r.sources||[]).length<2;
  RECS=r.recs;const FILE=(r.recs_file||'').replace(/^\/home\/[^/]+/,'~');
  const SH=r.recs.filter(x=>x.stage!='study'&&x.stage!='dismissed'),ST=r.recs.filter(x=>x.stage=='study'),DM=r.recs.filter(x=>x.stage=='dismissed');
  const npend=SH.filter(x=>x.status=='todo'||x.status=='warn').length;$('nav_recs_n').textContent=npend;$('nav_recs_n').hidden=!npend;
@@ -3083,7 +3463,7 @@ $('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete documen
 try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(!document.documentElement.dataset.theme)load()})}catch(e){}
 $('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;CURSEL=CUR_OF_LANG(LANG);
  try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();load()};
-['days','client','cut'].forEach(i=>$(i).onchange=load);$('re').onclick=async()=>{$('re').classList.add('busy');$('re').textContent=t('refreshing');try{await load()}finally{$('re').classList.remove('busy');$('re').textContent=t('refresh')}};
+['days','client','src','cut'].forEach(i=>$(i).onchange=load);$('re').onclick=async()=>{$('re').classList.add('busy');$('re').textContent=t('refreshing');try{await load()}finally{$('re').classList.remove('busy');$('re').textContent=t('refresh')}};
 applyI18n();
 {const d=new Date();$('month').value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');$('month').max=$('month').value;$('month').onchange=csvLinks}
 fetch('/api/clients').then(r=>r.json()).then(cs=>cs.forEach(c=>$('client').insertAdjacentHTML('beforeend','<option value="'+esc(c)+'">'+esc(c)+'</option>'))).catch(()=>{}).then(()=>{applyI18n();load()});
@@ -3177,11 +3557,12 @@ class H(BaseHTTPRequestHandler):
                 if client not in CLIENTS and client != OTHERS:
                     client = ALL
                 cut = qs.get("cut", [CUT_DEFAULT])[0]
+                src = qs.get("src", [ALL])[0]
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cut):
                     cut = CUT_DEFAULT
                 set_currency(qs.get("cur", [""])[0].upper())
                 set_lang(qs.get("lang", [""])[0].lower())
-                self._send(json.dumps(data(days, client, cut)), "application/json")
+                self._send(json.dumps(data(days, client, cut, src)), "application/json")
             elif u.path == "/api/session":
                 sid = parse_qs(u.query).get("id", [""])[0]
                 if not re.fullmatch(r"[0-9a-f-]{36}", sid):
@@ -3198,7 +3579,7 @@ class H(BaseHTTPRequestHandler):
                     client = ALL
                 set_currency(qs.get("cur", [""])[0].upper())
                 set_lang(qs.get("lang", [""])[0].lower())
-                self._send("\ufeff" + report(month, by, client), "text/csv; charset=utf-8",
+                self._send("\ufeff" + report(month, by, client, src=qs.get("src", [ALL])[0]), "text/csv; charset=utf-8",
                            f"tokenometro-{month}-{'clients' if by == 'client' else 'sessions'}.csv")
             elif u.path == "/api/clients":
                 self._send(json.dumps(list(CLIENTS) + [OTHERS]), "application/json")
@@ -3319,15 +3700,18 @@ def main():
                            f"{m['model']} no está en prices.json: se valora al precio de _default."))
         return
     if cmd == "report":
-        # tracker.py report [YYYY-MM] [--by client] [--client NAME] [--cur EUR] [--json]
+        # tracker.py report [YYYY-MM] [--by client] [--client NAME] [--agent claude|codex] [--cur EUR] [--json]
         args = sys.argv[2:]
         opt = lambda k, d: args[args.index(k) + 1] if k in args and args.index(k) + 1 < len(args) else d
         month = next((x for x in args if re.fullmatch(r"[0-9]{4}-[0-9]{2}", x)), datetime.now().strftime("%Y-%m"))
         set_lang(LANG_DEFAULT)
         set_currency(opt("--cur", "").upper())
+        agent = opt("--agent", ALL)
+        if agent not in SOURCES + (ALL,):
+            sys.exit(tr(f"--agent must be one of: {', '.join(SOURCES)}", f"--agent tiene que ser uno de: {', '.join(SOURCES)}"))
         ingest()
         sys.stdout.flush()
-        sys.stdout.buffer.write(report(month, opt("--by", "session"), opt("--client", ALL), "--json" in args).encode("utf-8"))  # bytes: no \r\r\n on Windows
+        sys.stdout.buffer.write(report(month, opt("--by", "session"), opt("--client", ALL), "--json" in args, agent).encode("utf-8"))  # bytes: no \r\r\n on Windows
         return
     if cmd == "digest":
         # tracker.py digest [YYYY-MM-DD] [--json]: the week (Monday to Sunday) holding that day; last week by default

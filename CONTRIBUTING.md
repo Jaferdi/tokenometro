@@ -29,7 +29,7 @@ When `develop` is stable: pull request from `develop` to `main`, merge, and tag 
 
 ## Prices
 
-If you change `prices.json`, link the official Anthropic pricing page you used in the PR.
+If you change `prices.json`, link the official pricing page you used in the PR (Anthropic for Claude, OpenAI for Codex). Do not add a model whose name is contained in another one with a different price (`gpt-5.5` would also price `gpt-5.5-pro`).
 
 ## Translations
 
