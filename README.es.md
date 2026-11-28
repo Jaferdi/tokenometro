@@ -107,6 +107,7 @@ Para quitarlo: `python3 ~/.local/share/tokenometro/install.py --uninstall` (quit
 ## Privacidad
 
 - Solo lee `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` si existe, o las carpetas de `CLAUDE_CONFIG_DIR` (separadas por comas). Dentro de WSL lee también la de Windows (`C:\Users\<tú>\.claude`) si solo un usuario de Windows la tiene. Y, si existe, la última lectura del plugin sub-meter.
+- Si también usas Codex, lee sus sesiones de `~/.codex/sessions` y `~/.codex/archived_sessions` (o de `CODEX_HOME`; dentro de WSL también el `.codex` de Windows con la misma regla), los títulos de los hilos de `session_index.jsonl` y tres claves de primer nivel de `config.toml` (`model`, `model_reasoning_effort`, `model_auto_compact_token_limit`), nunca sus tablas. El filtro de agente muestra Claude Code, Codex o los dos, cada uno con sus tarjetas de mejoras; `report --agent codex` hace lo mismo en el CSV.
 - Escucha en `127.0.0.1`: el panel no es accesible desde fuera de tu equipo.
 - Tus datos no salen de tu equipo: todo queda en `~/.local/share/tokenometro/usage.db` (SQLite).
 - Sus peticiones a internet, las dos a GitHub y sin enviar nada tuyo (GitHub ve tu IP, como en cualquier visita):
