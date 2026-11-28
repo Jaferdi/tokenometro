@@ -1382,6 +1382,12 @@ class CodexTest(Base):
         finally:
             os.environ.pop("WSL_DISTRO_NAME")
 
+    def test_codex_models_are_priced_without_a_network(self):
+        prices = self.t.load_prices()
+        for m in ("gpt-5.6-terra", "gpt-5.3-codex"):
+            self.assertFalse(self.t.unpriced([{"model": m}], prices), m)
+        self.assertTrue(self.t.unpriced([{"model": "gpt-5.5-pro"}], prices))  # left to LiteLLM, never priced as gpt-5.5
+
 
 if __name__ == "__main__":
     unittest.main()

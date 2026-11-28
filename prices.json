@@ -1,5 +1,5 @@
 {
- "_note": "USD per million tokens, official Anthropic API rates (checked 2026-11-25). Cache writes: 1.25x (5 min) and 2x (1 h) of input. The model name is matched inside the model id and the longest match wins, so Bedrock/Vertex prefixes work too (there, each provider sets its own price). Not modelled: fast mode (2x), Batch, or Haiku 5.5 above 100K prompt tokens (0.50/2.50).",
+ "_note": "USD per million tokens, official Anthropic API rates (checked 2026-11-25). Cache writes: 1.25x (5 min) and 2x (1 h) of input. The model name is matched inside the model id and the longest match wins, so Bedrock/Vertex prefixes work too (there, each provider sets its own price). Not modelled: fast mode (2x), Batch, or Haiku 5.5 above 100K prompt tokens (0.50/2.50). OpenAI models (Codex): official standard rates up to 272K context from developers.openai.com/api/docs/pricing (checked 2026-11-28); OpenAI does not charge for cache writes, so they cost the same as input. Only names that no other model contains are listed (gpt-5.5 would also catch gpt-5.5-pro): the rest come from LiteLLM.",
  "_currency": {
   "default": "USD",
   "eur_per_usd": 0.91,
@@ -110,6 +110,34 @@
   "cache_read": 0.1,
   "cache_write_5m": 1.25,
   "cache_write_1h": 2
+ },
+ "gpt-5.6-terra": {
+  "input": 2,
+  "output": 12,
+  "cache_read": 0.2,
+  "cache_write_5m": 2,
+  "cache_write_1h": 2
+ },
+ "gpt-5.6-luna": {
+  "input": 0.2,
+  "output": 1.2,
+  "cache_read": 0.02,
+  "cache_write_5m": 0.2,
+  "cache_write_1h": 0.2
+ },
+ "gpt-5.4-mini": {
+  "input": 0.75,
+  "output": 4.5,
+  "cache_read": 0.075,
+  "cache_write_5m": 0.75,
+  "cache_write_1h": 0.75
+ },
+ "gpt-5.3-codex": {
+  "input": 1.75,
+  "output": 14,
+  "cache_read": 0.175,
+  "cache_write_5m": 1.75,
+  "cache_write_1h": 1.75
  },
  "_default": {
   "input": 4,
