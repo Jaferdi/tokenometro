@@ -48,7 +48,7 @@ def load_tracker(tmp, clients=None):
             json.dump(clients, f)
     old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
     os.environ["HOME"] = os.environ["USERPROFILE"] = home  # Windows reads ~ from USERPROFILE
-    for k in [k for k in os.environ if k.startswith(("TOKENOMETRO_", "CLAUDE_TOKENS_")) or k in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")]:
+    for k in [k for k in os.environ if k.startswith(("TOKENOMETRO_", "CLAUDE_TOKENS_")) or k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "WSL_DISTRO_NAME", "WSL_INTEROP")]:
         del os.environ[k]  # a developer's own WSL must not add their Windows logs to the tests
     try:
         spec = importlib.util.spec_from_file_location(f"tracker_{abs(hash(tmp))}", os.path.join(app, "tracker.py"))
@@ -884,7 +884,10 @@ class PriceRefreshTest(Base):
 
     def test_unsafe_names_and_values_are_dropped(self):
         table = self.t._from_litellm(self.LITELLM)
-        self.assertEqual(set(table), {"claude-future-9", "claude-opus-5-5"})
+        self.assertEqual(set(table), {"claude-future-9", "claude-opus-5-5", "gpt-9"})
+        # OpenAI: reading the cache at a tenth of input unless listed, writing it at no extra cost
+        self.assertEqual((table["gpt-9"]["cache_read"], table["gpt-9"]["cache_write_5m"], table["gpt-9"]["cache_write_1h"]), (0.1, 1.0, 1.0))
+        self.assertEqual(table["claude-opus-5-5"]["cache_write_5m"], 112.5)  # Anthropic keeps its 1.25x
 
     def test_asks_once_a_day_only_when_needed_and_can_be_turned_off(self):
         self.use("claude-opus-5-5")
@@ -1196,6 +1199,164 @@ class InstallerTest(unittest.TestCase):
             f.write("{}")
         self.assertFalse(start.sync(ROOT, dest))
         self.assertEqual(read_text(os.path.join(dest, "prices.json")), "{}")  # the user's prices are kept
+
+
+
+def codex_usage(inp, cached, out, reasoning=0):
+    return {"input_tokens": inp, "cached_input_tokens": cached, "cache_write_input_tokens": 0,
+            "output_tokens": out, "reasoning_output_tokens": reasoning, "total_tokens": inp + out}
+
+
+def codex(ts, kind, payload):
+    return json.dumps({"timestamp": ts, "type": kind, "payload": payload})
+
+
+def codex_count(total, last):
+    return {"type": "token_count", "info": {"total_token_usage": total, "last_token_usage": last}}
+
+
+class CodexTest(Base):
+    """Rollouts shaped like Codex's own (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), with made-up ids and text."""
+    MAIN, SUB = "0000aaaa-0000-7000-8000-000000000001", "0000aaaa-0000-7000-8000-000000000002"
+
+    def setUp(self):
+        super().setUp()
+        day = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        self.ts = lambda s: (day + timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self.dir = os.path.join(self.home, ".codex", "sessions", *day.strftime("%Y %m %d").split())
+        os.makedirs(self.dir)
+
+    def rollout(self, name, lines, mode="w"):
+        with open(os.path.join(self.dir, f"rollout-{name}.jsonl"), mode, encoding="utf-8") as f:
+            f.write("".join(x + "\n" for x in lines))
+
+    def main_session(self):
+        ts = self.ts
+        return [
+            codex(ts(0), "session_meta", {"id": self.MAIN, "session_id": self.MAIN, "cwd": "/work/demo",
+                                          "originator": "codex_work_desktop", "git": {"branch": "feature/ABC-7"}}),
+            codex(ts(1), "turn_context", {"turn_id": "t1", "cwd": "/work/demo", "model": "gpt-9"}),
+            codex(ts(2), "response_item", {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<environment_context><cwd>/work/demo</cwd></environment_context>"}]}),
+            codex(ts(3), "response_item", {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "fix the login form"}]}),
+            codex(ts(4), "response_item", {"type": "custom_tool_call", "call_id": "call_1", "name": "exec",
+                                           "input": "git status --short"}),
+            codex(ts(5), "response_item", {"type": "custom_tool_call_output", "call_id": "call_1",
+                                           "output": [{"type": "input_text", "text": "M login.py"}]}),
+            codex(ts(6), "token_usage_record", {"thread_id": self.MAIN, "session_id": self.MAIN, "turn_id": "t1",
+                                                "response_id": "resp_1", "usage": codex_usage(1000, 600, 50, 20)}),
+            codex(ts(6), "event_msg", codex_count(codex_usage(1000, 600, 50), codex_usage(1000, 600, 50))),
+            codex(ts(7), "token_usage_record", {"thread_id": self.MAIN, "session_id": self.MAIN, "turn_id": "t1",
+                                                "response_id": "resp_2", "usage": codex_usage(2000, 1500, 100)}),
+        ]
+
+    def rows(self, sql, args=()):
+        con = self.t.connect()
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+
+    def test_reads_each_response_once_with_cached_input_apart(self):
+        self.rollout("main", self.main_session())
+        with open(os.path.join(self.home, ".codex", "session_index.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": self.MAIN, "thread_name": "Fix the login"}) + "\n")
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT id, session, model, inp, cr, out, think, sidechain, src, branch FROM msgs ORDER BY id"), [
+            ("resp_1", self.MAIN, "gpt-9", 400, 600, 50, 20, 0, "codex", "feature/ABC-7"),
+            ("resp_2", self.MAIN, "gpt-9", 500, 1500, 100, 0, 0, "codex", "feature/ABC-7")])
+        self.assertEqual(self.rows("SELECT chars, src FROM prompts"), [(len("fix the login form"), "codex")])  # not the injected context
+        self.assertEqual(self.rows("SELECT name, msg_id, result_chars, input_head, src FROM tools"),
+                         [("exec", "resp_1", len("M login.py"), "git status --short", "codex")])
+        self.assertEqual(self.rows("SELECT title FROM titles WHERE session=?", (self.MAIN,)), [("Fix the login",)])
+        self.assertEqual(self.t.ingest(), 0)  # nothing new: nothing read again
+
+    def test_cost_uses_the_cache_read_price(self):
+        with open(os.path.join(self.app, "prices.json"), "w") as f:
+            json.dump({"gpt-9": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write_5m": 2, "cache_write_1h": 2}}, f)
+        self.rollout("main", self.main_session())
+        self.t.ingest()
+        self.assertAlmostEqual(self.cost("gpt-9"), (900 * 2 + 2100 * 0.2 + 150 * 10) / 1e6)
+
+    def test_reading_in_two_steps_keeps_the_model_and_session(self):
+        lines = self.main_session()
+        self.rollout("main", lines[:7])
+        self.t.ingest()
+        self.rollout("main", lines[7:], "a")
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT id, model, session FROM msgs ORDER BY id"),
+                         [("resp_1", "gpt-9", self.MAIN), ("resp_2", "gpt-9", self.MAIN)])
+
+    def test_an_automatic_review_counts_as_a_subagent_of_its_session(self):
+        self.rollout("main", self.main_session())
+        self.rollout("sub", [
+            codex(self.ts(10), "session_meta", {"id": self.SUB, "session_id": self.MAIN, "parent_thread_id": self.MAIN,
+                                                "cwd": "/work/demo", "thread_source": "guardian_review"}),
+            codex(self.ts(11), "turn_context", {"turn_id": "t9", "model": "codex-auto-review"}),
+            # a fork starts by repeating its parent's numbers: only its own records count
+            codex(self.ts(11), "event_msg", codex_count(codex_usage(3000, 2100, 150), codex_usage(2000, 1500, 100))),
+            codex(self.ts(12), "response_item", {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "review this command"}]}),
+            codex(self.ts(13), "token_usage_record", {"thread_id": self.SUB, "session_id": self.MAIN, "response_id": "resp_9",
+                                                      "usage": codex_usage(800, 0, 10)}),
+        ])
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT session, sidechain, agent, model FROM msgs WHERE id NOT IN ('resp_1', 'resp_2')"),
+                         [(self.MAIN, 1, self.SUB, "codex-auto-review")])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM prompts"), [(1,)])  # the review request is not your message
+
+    def test_older_rollouts_without_records_use_the_running_count(self):
+        self.rollout("old", [
+            codex(self.ts(0), "session_meta", {"id": self.MAIN, "cwd": "/work/demo"}),
+            codex(self.ts(1), "turn_context", {"model": "gpt-9"}),
+            codex(self.ts(2), "event_msg", codex_count(codex_usage(1000, 600, 50), codex_usage(1000, 600, 50))),
+            codex(self.ts(3), "event_msg", codex_count(codex_usage(1000, 600, 50), codex_usage(1000, 600, 50))),  # repeated
+            codex(self.ts(4), "event_msg", codex_count(codex_usage(3000, 2100, 150), codex_usage(2000, 1500, 100))),
+            codex(self.ts(5), "event_msg", {"type": "token_count", "info": None}),
+        ])
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT inp, cr, out FROM msgs ORDER BY ts"), [(400, 600, 50), (500, 1500, 100)])
+
+    def test_a_record_after_running_counts_replaces_them(self):
+        lines = self.main_session()
+        early = codex(self.ts(5), "event_msg", codex_count(codex_usage(1000, 600, 50), codex_usage(1000, 600, 50)))
+        self.rollout("main", lines[:6] + [early])
+        self.t.ingest()
+        self.assertEqual(len(self.rows("SELECT * FROM msgs")), 1)
+        self.rollout("main", lines[6:], "a")
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT id FROM msgs ORDER BY id"), [("resp_1",), ("resp_2",)])
+
+    def test_filter_by_agent_and_cards_only_from_claude(self):
+        self.rollout("main", self.main_session())
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self.write("s.jsonl", [record("11111111-1111-4111-a111-111111111111", now, "m1")])
+        self.t.ingest()
+        both = self.t.data(7, self.t.ALL)
+        self.assertEqual(sorted(x["src"] for x in both["sources"]), ["claude", "codex"])
+        self.assertEqual(both["kpi_range"]["sessions"], 2)
+        only = self.t.data(7, self.t.ALL, src="codex")
+        self.assertEqual(only["kpi_range"]["sessions"], 1)
+        self.assertEqual([x["session"] for x in only["sessions"]], [self.MAIN])
+        self.assertFalse(any(x["id"].startswith("codex-") for x in self.t.data(7, self.t.ALL, src="claude")["recs"]))
+        self.assertEqual(self.t.data(7, self.t.ALL, src="claude")["kpi_range"]["turns"], 1)
+        self.assertEqual(self.t.data(7, self.t.ALL, src="nope")["src"], self.t.ALL)
+        r = json.loads(self.t.report(datetime.now().strftime("%Y-%m"), as_json=True, src="codex"))
+        self.assertEqual([(x["session"], x["agent"]) for x in r["rows"]], [(self.MAIN, "codex")])
+        self.assertEqual(r["rows"][0]["messages"], 1)
+
+    def test_wsl_also_finds_the_windows_codex_folder(self):
+        root = os.path.join(self.tmp, "mnt")
+        os.makedirs(os.path.join(root, "c", "Users", "ana", ".codex", "sessions"))
+        os.environ["WSL_DISTRO_NAME"] = "Ubuntu"
+        try:
+            self.assertEqual(self.t._windows_dirs_from_wsl(root, ".codex", "sessions"),
+                             [os.path.join(root, "c", "Users", "ana", ".codex")])
+            os.makedirs(os.path.join(root, "c", "Users", "luis", ".codex", "sessions"))
+            self.assertEqual(self.t._windows_dirs_from_wsl(root, ".codex", "sessions"), [])  # shared PC: CODEX_HOME decides
+        finally:
+            os.environ.pop("WSL_DISTRO_NAME")
 
 
 if __name__ == "__main__":
