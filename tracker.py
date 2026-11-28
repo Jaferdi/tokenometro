@@ -1114,6 +1114,8 @@ def data(days, client, cut=CUT_DEFAULT, src=ALL):
                     error_loops_rec(con, wc, ac, C), claude_md_rec(res["fixed"]), reread_rec(con, wc, ac, chain)):
             if rec:
                 res["recs"].append(rec)
+    if src != "claude":
+        res["recs"] += codex_recs(con, w + " AND src = 'codex'", a, T)
 
     ids = [x["session"] for x in res["sessions"]]
     if ids:
@@ -2711,6 +2713,188 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
         })
 
     return sorted(recs, key=lambda x: ({"todo": 0, "warn": 1, "info": 2, "ok": 3}[x["status"]], -(x["impact"] or 0)))
+
+
+CODEX_CTX = 128_000  # half of Codex's 258K window: past it every reply resends a lot and compaction is near
+
+
+def codex_config():
+    """The few top-level keys of ~/.codex/config.toml the Codex cards need (plain values only; nothing else is read)."""
+    out = {}
+    try:
+        with open(os.path.join(CODEX_HOME, "config.toml"), encoding="utf-8") as f:
+            for line in f:
+                if line.lstrip().startswith("["):
+                    break  # tables (mcp_servers, plugins…) may carry secrets: stop before them
+                m = re.match(r"\s*(model|model_reasoning_effort|model_auto_compact_token_limit)\s*=\s*\"?([^\"#\n]*)\"?", line)
+                if m:
+                    out[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    agents = os.path.join(CODEX_HOME, "AGENTS.md")
+    out["agents_chars"] = os.path.getsize(agents) if os.path.isfile(agents) else 0
+    return out
+
+
+def codex_recs(con, w, a, T):
+    """Improvement cards for Codex, from its own rows (w already keeps only them) and its config.toml.
+    The actions are Codex's (/new, /compact, config.toml, AGENTS.md), never Claude Code's."""
+    k = q(con, f"""SELECT COUNT(*) turns, COALESCE(SUM(inp),0) inp, COALESCE(SUM(cr),0) cr, COALESCE(SUM(think),0) think,
+        COALESCE(SUM(out),0) out, COALESCE(SUM({T['inp']}+{T['cr']}+{T['out']}+{T['cw']}),0) cost,
+        COALESCE(SUM({T['inp']}),0) c_inp, COALESCE(SUM({T['out'].replace('out*', 'think*')}),0) c_think,
+        COALESCE(SUM(CASE WHEN sidechain=1 THEN {T['inp']}+{T['cr']}+{T['out']}+{T['cw']} END),0) c_sub,
+        COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END) subs FROM msgs WHERE {w}""", a)[0]
+    if not k["turns"]:
+        return []
+    cfg, cost, recs = codex_config(), k["cost"] or 0, []
+    pct = lambda x: 100 * x / cost if cost else 0
+    prefix = tr("Codex: ", "Codex: ")
+    common = {"confidence": tr("medium", "media"), "tools": []}
+
+    # 1) Long threads: every reply resends the whole conversation
+    try:
+        limit = int(cfg.get("model_auto_compact_token_limit") or 0)
+    except ValueError:
+        limit = 0
+    ctx = "(inp+cr)"
+    over = (f"(CASE WHEN {ctx}>{CODEX_CTX} THEN ({T['inp']}+{T['cr']})*(1-{CODEX_CTX}.0/{ctx}) ELSE 0 END)")
+    big = q(con, f"""SELECT session, MAX({ctx}) peak, SUM({over}) over FROM msgs WHERE sidechain=0 AND {w}
+        GROUP BY session HAVING peak > {CODEX_CTX} ORDER BY peak DESC""", a)
+    c_over = sum(x["over"] or 0 for x in big)
+    recs.append({**common,
+        "id": "codex-ctx", "title": prefix + tr(f"Long threads resend the whole conversation (over {fmt_tok(CODEX_CTX)})",
+                                                f"Los hilos largos reenvían toda la conversación (más de {fmt_tok(CODEX_CTX)})"),
+        "status": "ok" if not big else "warn" if limit else "todo", "impact": c_over,
+        "impact_note": tr("upper bound: cost of the context above the line", "techo: coste del contexto por encima de la línea"),
+        "evidence": tr(f"{len(big)} thread(s) went past {fmt_tok(CODEX_CTX)} tokens of context"
+                       + (f" (the largest reached {fmt_tok(big[0]['peak'])})" if big else "")
+                       + f". Each reply resends it all: the part above the line cost ~{money(c_over, 2)} ({pct(c_over):.0f}% of Codex's cost).",
+                       f"{len(big)} hilo(s) pasaron de {fmt_tok(CODEX_CTX)} tokens de contexto"
+                       + (f" (el mayor llegó a {fmt_tok(big[0]['peak'])})" if big else "")
+                       + f". Cada respuesta lo reenvía entero: la parte por encima costó ~{money(c_over, 2)} (el {pct(c_over):.0f}% del coste de Codex)."),
+        "action": tr("Start a new thread (/new) when you switch task and /compact a long one before carrying on. "
+                     + ("" if limit else f"With model_auto_compact_token_limit = {CODEX_CTX} in ~/.codex/config.toml Codex compacts by itself before it gets that big."),
+                     "Abre un hilo nuevo (/new) al cambiar de tarea y haz /compact en uno largo antes de seguir. "
+                     + ("" if limit else f"Con model_auto_compact_token_limit = {CODEX_CTX} en ~/.codex/config.toml Codex compacta solo antes de crecer tanto.")),
+        "verify": tr(f"New threads stop going past {fmt_tok(CODEX_CTX)}.", f"Los hilos nuevos dejan de pasar de {fmt_tok(CODEX_CTX)}."),
+        "tradeoff": tr("Compacting loses detail of the conversation.", "Compactar pierde detalle de la conversación."),
+        "metric": len(big), "metric_label": tr(f"threads over {fmt_tok(CODEX_CTX)}", f"hilos de más de {fmt_tok(CODEX_CTX)}"),
+        "prompt": "" if limit else tr(
+            f"Add model_auto_compact_token_limit = {CODEX_CTX} at the top level of ~/.codex/config.toml, before any [table], "
+            "without touching any other line. Show me the diff before saving.",
+            f"Añade model_auto_compact_token_limit = {CODEX_CTX} en el nivel superior de ~/.codex/config.toml, antes de cualquier [tabla], "
+            "sin tocar ninguna otra línea. Enséñame el diff antes de guardar."),
+    })
+
+    # 2) Cache: OpenAI caches the repeated start of each request by itself; a low share means the start keeps changing
+    seen = k["inp"] + k["cr"]
+    hit = 100 * k["cr"] / seen if seen else 0
+    recs.append({**common,
+        "id": "codex-cache", "title": prefix + tr("Input read from the cache", "Entrada leída de la caché"),
+        "status": "ok" if hit >= 80 else "todo", "impact": 0 if hit >= 80 else k["c_inp"] * 0.5,
+        "impact_note": tr("if half of the uncached input came from the cache", "si la mitad de la entrada sin caché viniera de ella"),
+        "confidence": tr("high", "alta"),
+        "evidence": tr(f"{hit:.0f}% of the input came from the cache, at a tenth of the price. The rest ({fmt_tok(k['inp'])} tokens) cost {money(k['c_inp'], 2)}.",
+                       f"El {hit:.0f}% de la entrada salió de la caché, a una décima parte del precio. El resto ({fmt_tok(k['inp'])} tokens) costó {money(k['c_inp'], 2)}."),
+        "action": tr("Keep it: do not switch model inside a thread and do not edit AGENTS.md mid-task; after a long pause, a new thread is cheaper.",
+                     "Mantenerlo: no cambies de modelo dentro de un hilo ni edites AGENTS.md a mitad de tarea; tras una pausa larga, un hilo nuevo sale más barato.")
+        if hit >= 80 else
+        tr("The start of the requests keeps changing: avoid switching model inside a thread, editing AGENTS.md mid-task and resuming threads after long pauses.",
+           "El principio de las peticiones cambia mucho: evita cambiar de modelo dentro de un hilo, editar AGENTS.md a mitad de tarea y retomar hilos tras pausas largas."),
+        "verify": tr("The share stays over 80%.", "El porcentaje se mantiene por encima del 80%."),
+        "tradeoff": tr("None.", "Ninguna."),
+        "metric": round(hit, 1), "metric_label": tr("% of input from the cache", "% de la entrada desde la caché"), "prompt": "",
+    })
+
+    # 3) Reasoning: billed as output, the dearest token
+    effort = (cfg.get("model_reasoning_effort") or "").lower()
+    think_pct = 100 * k["think"] / k["out"] if k["out"] else 0
+    heavy = effort in ("high", "xhigh", "max", "ultra") and pct(k["c_think"]) > 10
+    recs.append({**common,
+        "id": "codex-reasoning", "title": prefix + tr("Reasoning effort", "Esfuerzo de razonamiento"),
+        "status": "todo" if heavy else "ok", "impact": k["c_think"] * 0.5 if heavy else 0,
+        "impact_note": tr("assuming half the reasoning one level lower", "suponiendo la mitad de razonamiento un nivel más abajo"),
+        "evidence": tr(f"Reasoning is {think_pct:.0f}% of what the model writes and cost {money(k['c_think'], 2)} ({pct(k['c_think']):.0f}% of Codex's cost)"
+                       + (f"; model_reasoning_effort is \"{effort}\"." if effort else "; config.toml does not set model_reasoning_effort."),
+                       f"El razonamiento es el {think_pct:.0f}% de lo que escribe el modelo y costó {money(k['c_think'], 2)} (el {pct(k['c_think']):.0f}% del coste de Codex)"
+                       + (f"; model_reasoning_effort está en \"{effort}\"." if effort else "; config.toml no fija model_reasoning_effort.")),
+        "action": tr("Use medium for everyday work and raise it only for hard problems (/reasoning changes it for one chat)."
+                     if heavy else "It is not weighing much: leave it as it is.",
+                     "Usa medium para el día a día y súbelo solo para problemas difíciles (/reasoning lo cambia para un chat)."
+                     if heavy else "No pesa mucho: déjalo como está."),
+        "verify": tr("Reasoning drops below 10% of Codex's cost.", "El razonamiento baja del 10% del coste de Codex."),
+        "tradeoff": tr("Less effort can mean worse answers on hard problems.", "Menos esfuerzo puede dar peores respuestas en problemas difíciles."),
+        "metric": round(think_pct, 1), "metric_label": tr("% of output that is reasoning", "% de la salida que es razonamiento"),
+        "prompt": tr('Set model_reasoning_effort = "medium" at the top level of ~/.codex/config.toml without touching any other line. '
+                     "Show me the diff before saving.",
+                     'Pon model_reasoning_effort = "medium" en el nivel superior de ~/.codex/config.toml sin tocar ninguna otra línea. '
+                     "Enséñame el diff antes de guardar.") if heavy else "",
+    })
+
+    # 4) Automatic reviews: a second model looks at each command that needs approval
+    if k["subs"]:
+        share = pct(k["c_sub"])
+        recs.append({**common,
+            "id": "codex-reviews", "title": prefix + tr("Automatic command reviews", "Revisiones automáticas de comandos"),
+            "status": "todo" if share > 25 else "info", "impact": k["c_sub"] * 0.5 if share > 25 else 0,
+            "impact_note": tr("if half of the reviews were not needed", "si la mitad de las revisiones sobraran"),
+            "evidence": tr(f"{k['subs']} automatic review(s) cost {money(k['c_sub'], 2)} ({share:.0f}% of Codex's cost). "
+                           "Each command that needs approval is checked by another model before it runs.",
+                           f"{k['subs']} revisión(es) automática(s) costaron {money(k['c_sub'], 2)} (el {share:.0f}% del coste de Codex). "
+                           "Cada comando que necesita aprobación lo revisa otro modelo antes de ejecutarse."),
+            "action": tr("In a folder you trust, give Codex the permissions it keeps asking for, so fewer commands need a review.",
+                         "En una carpeta de confianza, dale a Codex los permisos que pide una y otra vez, así menos comandos necesitan revisión.")
+            if share > 25 else tr("They cost little: worth keeping for the safety they give.",
+                                  "Cuestan poco: compensa mantenerlas por la seguridad que dan."),
+            "verify": tr("Reviews drop below 25% of Codex's cost.", "Las revisiones bajan del 25% del coste de Codex."),
+            "tradeoff": tr("Fewer reviews means fewer checks before a command runs.", "Menos revisiones son menos comprobaciones antes de ejecutar."),
+            "metric": round(share, 1), "metric_label": tr("% of Codex's cost on reviews", "% del coste de Codex en revisiones"), "prompt": "",
+        })
+
+    # 5) Big command outputs stay in the thread and are resent on every reply
+    tw = w.replace("day", "t.day").replace("client", "t.client").replace("src", "t.src")
+    outs = q(con, f"""SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch, COALESCE(MAX(result_chars),0) top FROM tools t
+        WHERE result_chars > 20000 AND {tw}""", a)[0]
+    recs.append({**common,
+        "id": "codex-tool-output", "title": prefix + tr("Long command outputs stay in the thread", "Las salidas largas de comandos se quedan en el hilo"),
+        "status": "todo" if outs["n"] >= 3 else "ok", "impact": None,
+        "impact_note": tr("cannot be converted to money exactly: it fills the context and is resent on every reply",
+                          "no se puede pasar a dinero con exactitud: llena el contexto y se reenvía en cada respuesta"),
+        "evidence": tr(f"{outs['n']} command(s) returned over ~5K tokens (~{fmt_tok(outs['ch'] / 4)} in total, the largest ~{fmt_tok(outs['top'] / 4)}).",
+                       f"{outs['n']} comando(s) devolvieron más de ~5K tokens (~{fmt_tok(outs['ch'] / 4)} en total, el mayor ~{fmt_tok(outs['top'] / 4)})."),
+        "action": tr("Ask in AGENTS.md to cut long outputs at the source: rg -m, head / Select-Object -First, --stat before a full diff.",
+                     "Pide en AGENTS.md cortar las salidas largas en origen: rg -m, head / Select-Object -First, --stat antes del diff completo.")
+        if outs["n"] >= 3 else tr("Outputs are short: nothing to do.", "Las salidas son cortas: nada que hacer."),
+        "verify": tr("Fewer than 3 outputs over ~5K tokens in the period.", "Menos de 3 salidas de más de ~5K tokens en el periodo."),
+        "tradeoff": tr("Sometimes it will have to run a command twice to see more.", "A veces tendrá que repetir un comando para ver más."),
+        "metric": outs["n"], "metric_label": tr("outputs over ~5K tokens", "salidas de más de ~5K tokens"),
+        "prompt": tr("Add a short rule to ~/.codex/AGENTS.md (create it if missing, keep what is there): limit command output at the source "
+                     "(rg -m 50, head -n 100 or Select-Object -First 100, git diff --stat before the full diff) and read files by ranges. "
+                     "Show me the diff before saving.",
+                     "Añade una regla corta a ~/.codex/AGENTS.md (créalo si no existe y conserva lo que haya): limitar la salida de los comandos en origen "
+                     "(rg -m 50, head -n 100 o Select-Object -First 100, git diff --stat antes del diff completo) y leer ficheros por tramos. "
+                     "Enséñame el diff antes de guardar.") if outs["n"] >= 3 else "",
+    })
+
+    # 6) A long global AGENTS.md is sent with every request
+    if cfg["agents_chars"] > 8000:
+        recs.append({**common,
+            "id": "codex-agents-md", "title": prefix + tr("Your AGENTS.md goes with every request", "Tu AGENTS.md va en cada petición"),
+            "status": "todo", "impact": None,
+            "impact_note": tr("read from the cache: cheap, but on every turn", "se lee de la caché: barato, pero en cada turno"),
+            "evidence": tr(f"~/.codex/AGENTS.md has {cfg['agents_chars']} characters (~{fmt_tok(cfg['agents_chars'] / 4)} tokens) and goes into all {k['turns']} requests.",
+                           f"~/.codex/AGENTS.md tiene {cfg['agents_chars']} caracteres (~{fmt_tok(cfg['agents_chars'] / 4)} tokens) y va en las {k['turns']} peticiones."),
+            "action": tr("Keep only the rules that apply everywhere; move the rest to each project's AGENTS.md.",
+                         "Deja solo las reglas que valen para todo; lo demás, al AGENTS.md de cada proyecto."),
+            "verify": tr("It drops under 8,000 characters.", "Baja de 8.000 caracteres."),
+            "tradeoff": tr("None if what moves goes to the right project.", "Ninguna si lo que se mueve va al proyecto correcto."),
+            "metric": cfg["agents_chars"], "metric_label": tr("characters", "caracteres"),
+            "prompt": tr("Review ~/.codex/AGENTS.md and propose a shorter version that keeps only the rules for every project. "
+                         "Show me the diff before saving.",
+                         "Revisa ~/.codex/AGENTS.md y propón una versión más corta que deje solo las reglas para todos los proyectos. "
+                         "Enséñame el diff antes de guardar."),
+        })
+    return recs
 
 
 def fmt_tok(n):

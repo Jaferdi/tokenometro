@@ -1339,12 +1339,36 @@ class CodexTest(Base):
         only = self.t.data(7, self.t.ALL, src="codex")
         self.assertEqual(only["kpi_range"]["sessions"], 1)
         self.assertEqual([x["session"] for x in only["sessions"]], [self.MAIN])
+        self.assertTrue(only["recs"])
+        self.assertTrue(all(x["id"].startswith("codex-") for x in only["recs"]))  # no Claude Code card on Codex
         self.assertFalse(any(x["id"].startswith("codex-") for x in self.t.data(7, self.t.ALL, src="claude")["recs"]))
         self.assertEqual(self.t.data(7, self.t.ALL, src="claude")["kpi_range"]["turns"], 1)
         self.assertEqual(self.t.data(7, self.t.ALL, src="nope")["src"], self.t.ALL)
         r = json.loads(self.t.report(datetime.now().strftime("%Y-%m"), as_json=True, src="codex"))
         self.assertEqual([(x["session"], x["agent"]) for x in r["rows"]], [(self.MAIN, "codex")])
         self.assertEqual(r["rows"][0]["messages"], 1)
+
+    def test_codex_cards_follow_its_own_data_and_config(self):
+        os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
+        with open(os.path.join(self.home, ".codex", "config.toml"), "w", encoding="utf-8") as f:
+            f.write('model = "gpt-9"\nmodel_reasoning_effort = "high"\n[mcp_servers.x.env]\nmodel_reasoning_effort = "secret"\n')
+        self.assertEqual(self.t.codex_config(), {"model": "gpt-9", "model_reasoning_effort": "high", "agents_chars": 0})
+        lines = self.main_session()
+        big = [codex(self.ts(20 + i), "response_item", {"type": "custom_tool_call_output", "call_id": f"call_{i}", "output": "x" * 30000})
+               for i in range(3)]
+        calls = [codex(self.ts(19), "response_item", {"type": "custom_tool_call", "call_id": f"call_{i}", "name": "exec", "input": "cat big"})
+                 for i in range(3)]
+        heavy = codex(self.ts(30), "token_usage_record", {"thread_id": self.MAIN, "session_id": self.MAIN, "response_id": "resp_3",
+                                                         "usage": codex_usage(200_000, 190_000, 50_000, 45_000)})
+        self.rollout("main", lines + calls + big + [heavy])
+        self.t.ingest()
+        recs = {x["id"]: x for x in self.t.data(7, self.t.ALL, src="codex")["recs"]}
+        self.assertEqual(recs["codex-ctx"]["status"], "todo")
+        self.assertEqual(recs["codex-tool-output"]["metric"], 3)
+        self.assertEqual(recs["codex-reasoning"]["status"], "todo")
+        self.assertIn("model_reasoning_effort", recs["codex-reasoning"]["prompt"])
+        self.assertEqual(recs["codex-cache"]["status"], "ok")
+        self.assertNotIn("codex-reviews", recs)  # no automatic reviews in this thread
 
     def test_wsl_also_finds_the_windows_codex_folder(self):
         root = os.path.join(self.tmp, "mnt")
