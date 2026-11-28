@@ -462,15 +462,17 @@ def _codex_usage(con, st, mid, ts, u):
     cw = u.get("cache_write_input_tokens") or 0
     inp = max(0, (u.get("input_tokens") or 0) - cr - cw)
     sub = 1 if st.get("sub") else 0
+    before = con.total_changes
     con.execute(
-        "INSERT OR REPLACE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent,"
+        "INSERT OR IGNORE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent,"
         " inp, cw5, cw1h, cr, out, think, web, branch, miss, src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,0,?,NULL,'codex')",
         (mid, ts, lt.strftime("%Y-%m-%d"), lt.hour, st.get("session"), st.get("cwd") or "", client_of(st.get("cwd") or ""),
          st.get("model") or "?", sub, st.get("thread") if sub else None, inp, cw, cr, u.get("output_tokens") or 0,
          u.get("reasoning_output_tokens") or 0, st.get("branch")))
     if st.get("calls"):
-        ph = ",".join("?" * len(st["calls"]))
-        con.execute(f"UPDATE tools SET msg_id=? WHERE id IN ({ph})", [mid] + st["calls"])
+        if con.total_changes != before:
+            ph = ",".join("?" * len(st["calls"]))
+            con.execute(f"UPDATE tools SET msg_id=? WHERE id IN ({ph})", [mid] + st["calls"])
         st["calls"] = []
 
 
@@ -529,6 +531,8 @@ def _codex_handle(con, d, st):
                 arg = json.loads(arg) if kind == "function_call" else {"command": arg}
             except (TypeError, ValueError):
                 arg = {"command": arg}
+            if isinstance(arg, dict) and isinstance(arg.get("command"), list):  # older shell calls: ["bash", "-lc", "..."]
+                arg = dict(arg, command=" ".join(str(x) for x in arg["command"]))
             con.execute("INSERT OR IGNORE INTO tools(id,msg_id,day,session,client,name,sidechain,input_head,src)"
                         " VALUES(?,NULL,?,?,?,?,?,?,'codex')",
                         (p["call_id"], day, st.get("session"), cl, name, 1 if st.get("sub") else 0, input_head(name, arg)))
@@ -889,13 +893,14 @@ def report(month, by="session", client=ALL, as_json=False, src=ALL):
                 FROM msgs m WHERE {w} GROUP BY m.client ORDER BY cost DESC""", [month] + a)
             head = ["client", "sessions", "messages"]
         else:
-            rows = q(con, f"""SELECT m.client, MIN(m.src) agent, MIN(m.day) date, m.session, COALESCE(t.title,'') title, MIN(m.project) project, COALESCE(MAX(m.branch),'') branch,
+            rows = q(con, f"""SELECT m.client, MIN(m.day) date, m.session, COALESCE(t.title,'') title, MIN(m.project) project, COALESCE(MAX(m.branch),'') branch,
                 GROUP_CONCAT(DISTINCT m.model) models,
                 (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND substr(p.day,1,7)=?) messages,
-                SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({C}) cost
+                SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({C}) cost,
+                MIN(m.src) agent
                 FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {w}
                 GROUP BY m.session ORDER BY m.client, date""", [month] + a)
-            head = ["client", "agent", "date", "session", "title", "project", "branch", "models", "messages"]
+            head = ["client", "date", "session", "title", "project", "branch", "models", "messages"]
     finally:
         con.close()
     rate = _currency_cfg()[0]
@@ -916,13 +921,13 @@ def report(month, by="session", client=ALL, as_json=False, src=ALL):
     out = io.StringIO()
     wr = csv.writer(out)
     wr.writerow(head + ["input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens", "cost_usd"]
-                + (["cost_eur"] if eur else []))
+                + (["cost_eur"] if eur else []) + (["agent"] if by != "client" else []))
     for r in rows:
         r["client"] = tr("others", "otros") if r["client"] == OTHERS else r["client"]
         if "project" in r:
             r["project"] = short_path(r["project"])
         wr.writerow([_cell(r[k]) for k in head] + [r["input"], r["cache_write"], r["cache_read"], r["output"], round(r["cost"] or 0, 4)]
-                    + ([round((r["cost"] or 0) * rate, 4)] if eur else []))
+                    + ([round((r["cost"] or 0) * rate, 4)] if eur else []) + ([r["agent"]] if by != "client" else []))
     return out.getvalue()
 
 
@@ -1068,7 +1073,7 @@ def data(days, client, cut=CUT_DEFAULT, src=ALL):
                       "after": period(cutd.isoformat(), date.today().isoformat())}
 
     # Subagents one by one
-    ag = q(con, f"""SELECT agent, session, GROUP_CONCAT(DISTINCT model) models, COUNT(*) turns, SUM({C}) cost,
+    ag = q(con, f"""SELECT agent, session, MIN(src) src, GROUP_CONCAT(DISTINCT model) models, COUNT(*) turns, SUM({C}) cost,
         MAX({ctx}) peak_ctx, MIN(ts) first FROM msgs WHERE sidechain=1 AND agent IS NOT NULL AND {w}
         GROUP BY agent ORDER BY cost DESC LIMIT 15""", a)
     if ag:
@@ -1077,7 +1082,7 @@ def data(days, client, cut=CUT_DEFAULT, src=ALL):
             FROM tools x JOIN msgs y ON y.id=x.msg_id WHERE y.agent IN ({ph}) GROUP BY y.agent""", [r["agent"] for r in ag])}
         titles = dict(con.execute(f"SELECT session, title FROM titles WHERE session IN ({ph})", [r["session"] for r in ag]))
         for r in ag:
-            m = agent_meta(r["session"], r["agent"])
+            m = agent_meta(r["session"], r["agent"]) if r["src"] == "claude" else {"agentType": "Codex"}
             r.update(type=m.get("agentType"), description=m.get("description"), title=titles.get(r["session"]),
                      calls=(tch.get(r["agent"]) or {}).get("calls", 0), chars=(tch.get(r["agent"]) or {}).get("chars", 0))
     res["agents"] = ag
@@ -1103,7 +1108,7 @@ def data(days, client, cut=CUT_DEFAULT, src=ALL):
     res["branches"] = branches(con, w, a, C)
     res["fixed"] = fixed_cost(con, wc, ac, T, res["kpi_range"]["cost"])
     res["recs"] = []
-    if src != "codex":
+    if con.execute(f"SELECT 1 FROM msgs WHERE {wc} LIMIT 1", ac).fetchone():
         res["recs"] = recommendations(con, wc, ac, res["compare"]["cut"], res["kpi_range"], C, T, ctx)
         mcp = mcp_rec(con, wc, ac, res["fixed"])
         if mcp:
@@ -3701,9 +3706,12 @@ def main():
         month = next((x for x in args if re.fullmatch(r"[0-9]{4}-[0-9]{2}", x)), datetime.now().strftime("%Y-%m"))
         set_lang(LANG_DEFAULT)
         set_currency(opt("--cur", "").upper())
+        agent = opt("--agent", ALL)
+        if agent not in SOURCES + (ALL,):
+            sys.exit(tr(f"--agent must be one of: {', '.join(SOURCES)}", f"--agent tiene que ser uno de: {', '.join(SOURCES)}"))
         ingest()
         sys.stdout.flush()
-        sys.stdout.buffer.write(report(month, opt("--by", "session"), opt("--client", ALL), "--json" in args, opt("--agent", ALL)).encode("utf-8"))  # bytes: no \r\r\n on Windows
+        sys.stdout.buffer.write(report(month, opt("--by", "session"), opt("--client", ALL), "--json" in args, agent).encode("utf-8"))  # bytes: no \r\r\n on Windows
         return
     if cmd == "digest":
         # tracker.py digest [YYYY-MM-DD] [--json]: the week (Monday to Sunday) holding that day; last week by default

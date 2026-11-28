@@ -1347,6 +1347,36 @@ class CodexTest(Base):
         r = json.loads(self.t.report(datetime.now().strftime("%Y-%m"), as_json=True, src="codex"))
         self.assertEqual([(x["session"], x["agent"]) for x in r["rows"]], [(self.MAIN, "codex")])
         self.assertEqual(r["rows"][0]["messages"], 1)
+        import csv
+        import io
+        head = next(csv.reader(io.StringIO(self.t.report(datetime.now().strftime("%Y-%m")))))
+        self.assertEqual((head[0], head[-1]), ("client", "agent"))  # added at the end: existing columns keep their place
+
+    def test_codex_only_user_gets_no_claude_cards(self):
+        self.rollout("main", self.main_session())
+        self.t.ingest()
+        recs = self.t.data(7, self.t.ALL)["recs"]
+        self.assertTrue(recs)
+        self.assertTrue(all(x["id"].startswith("codex-") for x in recs))
+
+    def test_a_fork_replaying_its_parents_records_leaves_them_in_the_parent(self):
+        self.rollout("main", self.main_session())
+        self.t.ingest()
+        self.rollout("sub", [
+            codex(self.ts(10), "session_meta", {"id": self.SUB, "session_id": self.MAIN, "parent_thread_id": self.MAIN}),
+            codex(self.ts(11), "token_usage_record", {"thread_id": self.MAIN, "session_id": self.MAIN, "response_id": "resp_2",
+                                                      "usage": codex_usage(2000, 1500, 100)}),
+        ])
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT id, sidechain FROM msgs ORDER BY id"), [("resp_1", 0), ("resp_2", 0)])
+
+    def test_shell_calls_with_a_command_list_keep_the_command(self):
+        lines = self.main_session()
+        call = codex(self.ts(4), "response_item", {"type": "function_call", "call_id": "call_2", "name": "shell",
+                                                   "arguments": json.dumps({"command": ["bash", "-lc", "git status"], "workdir": "/work"})})
+        self.rollout("main", lines[:6] + [call] + lines[6:])
+        self.t.ingest()
+        self.assertEqual(self.rows("SELECT input_head FROM tools WHERE id='call_2'"), [("bash -lc git status",)])
 
     def test_codex_cards_follow_its_own_data_and_config(self):
         os.makedirs(os.path.join(self.home, ".codex"), exist_ok=True)
