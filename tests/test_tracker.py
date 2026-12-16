@@ -497,6 +497,45 @@ class PausesCardTest(Base):
         con.close()
 
 
+class ReadsCardTest(Base):
+    HOOK = {"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "python3 x.py"}]}]}}
+
+    def big_read(self, sid, days_ago):
+        mid = f"{sid}_r"
+        return [req(sid, mid, days_ago * 1440, 50_000, 1_000, tools=(("Read", {"file_path": "/w/a.py"}),)),
+                result(f"{mid}_0", 50_000)]
+
+    def card(self, hook, since=None):
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as f:
+            json.dump(self.HOOK if hook else {}, f)
+        self.t.ingest()
+        if since is not None:
+            con = self.t.connect()
+            con.execute("INSERT OR REPLACE INTO seen(key, ts) VALUES ('read_guard', ?)", (now_ts(since * 1440),))
+            con.commit()
+            con.close()
+        return next(r for r in self.t.data(30, self.t.ALL)["recs"] if r["id"] == "reads")
+
+    def test_without_the_hook_it_asks_for_it(self):
+        self.write("a.jsonl", self.big_read("s1", 3))
+        c = self.card(False)
+        self.assertEqual((c["status"], c["metric"]), ("todo", 1))
+        self.assertTrue(c["prompt"])
+
+    def test_with_the_hook_and_no_big_reads_since_it_is_done(self):
+        self.write("a.jsonl", self.big_read("s1", 20))
+        c = self.card(True, since=10)
+        self.assertEqual((c["status"], c["metric"], c["prompt"]), ("ok", 0, ""))
+        self.assertNotIn("PreToolUse", c["action"])
+        self.assertIn((datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d"), c["evidence"])
+
+    def test_with_the_hook_big_reads_since_keep_it_under_review(self):
+        self.write("a.jsonl", self.big_read("s1", 20) + self.big_read("s2", 3))
+        c = self.card(True, since=10)
+        self.assertEqual((c["status"], c["metric"], c["prompt"]), ("warn", 1, ""))
+        self.assertNotIn("PreToolUse", c["action"])
+
+
 class FunnelTest(Base):
     """Only studied cards are recommended; the bar is relative to each user's own spend."""
 

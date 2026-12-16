@@ -2422,32 +2422,55 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
                     WHERE name='Read' AND result_chars > 20000 AND input_head IS NOT NULL AND {w}
                     GROUP BY session, input_head HAVING n > 1 ORDER BY ch DESC""", a)
     big = q(con, f"SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}", a)[0]
+    # With the hook on, what counts is whether big reads still get through after it, not the ones before.
+    guard_ts = seen_since(con, "read_guard", cfg["read_guard"])
+    big_after = q(con, f"""SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}
+                           AND msg_id IN (SELECT id FROM msgs WHERE ts >= ?)""", list(a) + [guard_ts])[0]["n"] if guard_ts else 0
     if rr or big["n"]:
         rep_tok = sum(x["ch"] for x in rr) / 4
         ex = rr[0] if rr else None
+        guard_day = local(guard_ts).strftime("%Y-%m-%d") if guard_ts else None
+        if guard_ts:
+            status = "warn" if big_after else "ok"
+        else:
+            status = "warn" if cfg["read_rule"] else "todo"
+        if not guard_ts:
+            action = tr("The written rule is not enough: a PreToolUse hook on Read that rejects (exit 2) reading files over ~400 lines "
+                        "without a limit, with the message «use Grep, then offset/limit».",
+                        "La regla escrita no basta: un hook PreToolUse sobre Read que rechace (exit 2) leer sin limit "
+                        "ficheros de más de ~400 líneas, con el mensaje «usa Grep y luego offset/limit».")
+        elif big_after:
+            action = tr("The hook lets through reads with a large limit and files with few but very long lines: ask for shorter "
+                        "ranges, or lower the hook's threshold.",
+                        "El hook deja pasar lecturas con un limit grande y ficheros de pocas líneas muy largas: pide rangos "
+                        "más cortos o baja el umbral del hook.")
+        else:
+            action = tr("Nothing to do: your hook already stops whole-file reads. Keep using Grep and offset/limit.",
+                        "Nada que hacer: tu hook ya corta las lecturas enteras. Sigue con Grep y offset/limit.")
         recs.append({
             "id": "reads", "title": tr("Reading whole files fills the context", "Leer ficheros enteros llena el contexto"),
-            "status": "warn" if cfg["read_rule"] else "todo", "impact": None,
+            "status": status, "impact": None,
             "impact_note": tr("cannot be converted to money exactly: it fills the context and brings compaction forward",
                               "no se puede pasar a dinero con exactitud: llena el contexto y adelanta la compactación"),
             "confidence": tr("high", "alta"),
-            "evidence": tr(f"{big['n']} read(s) of over ~10K tokens (~{fmt_tok(big['ch']/4)} in total); each one stays in the conversation and is resent on every reply. "
+            "evidence": tr((f"Read hook on since {guard_day}: {big_after} read(s) of over ~10K tokens since then. " if guard_ts else "")
+                           + f"{big['n']} read(s) of over ~10K tokens (~{fmt_tok(big['ch']/4)} in total); each one stays in the conversation and is resent on every reply. "
                            f"{len(rr)} large file(s) were read several times in the same session (~{fmt_tok(rep_tok)})"
                            + (f", e.g. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
-                           + (" The read-by-range rule is already in your global CLAUDE.md and it still happens." if cfg["read_rule"] else ""),
-                           f"{big['n']} lectura(s) de más de ~10K tokens (~{fmt_tok(big['ch']/4)} en total); cada una se queda en la conversación y se reenvía en cada respuesta. "
+                           + (" The read-by-range rule is already in your global CLAUDE.md and it still happens." if cfg["read_rule"] and not guard_ts else ""),
+                           (f"Hook sobre Read puesto desde el {guard_day}: desde entonces, {big_after} lectura(s) de más de ~10K tokens. " if guard_ts else "")
+                           + f"{big['n']} lectura(s) de más de ~10K tokens (~{fmt_tok(big['ch']/4)} en total); cada una se queda en la conversación y se reenvía en cada respuesta. "
                            f"{len(rr)} fichero(s) grandes se leyeron varias veces en la misma sesión (~{fmt_tok(rep_tok)})"
                            + (f", p. ej. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
-                           + (" La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." if cfg["read_rule"] else "")),
-            "action": tr("The written rule is not enough: a PreToolUse hook on Read that rejects (exit 2) reading files over ~400 lines "
-                         "without a limit, with the message «use Grep, then offset/limit».",
-                         "La regla escrita no basta: un hook PreToolUse sobre Read que rechace (exit 2) leer sin limit "
-                         "ficheros de más de ~400 líneas, con el mensaje «usa Grep y luego offset/limit»."),
+                           + (" La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." if cfg["read_rule"] and not guard_ts else "")),
+            "action": action,
             "verify": tr("«Calls that returned the most text» no longer has Reads of over 10K tokens.",
                          "«Llamadas que más texto devolvieron» deja de tener Read de más de 10K tokens."),
             "tradeoff": tr("The occasional legitimate whole-file read will have to be done in chunks.",
                            "Algún caso legítimo de leer el fichero entero tendrá que hacerse por tramos."),
-            "metric": big["n"], "metric_label": tr("reads of over ~10K tokens", "lecturas de más de ~10K tokens"),
+            "metric": big_after if guard_ts else big["n"],
+            "metric_label": tr("reads of over ~10K tokens since the hook", "lecturas de más de ~10K tokens desde el hook") if guard_ts
+                            else tr("reads of over ~10K tokens", "lecturas de más de ~10K tokens"),
             "tools": ([] if cfg["read_guard"] else [{"n": tr("PreToolUse hook on Read", "Hook PreToolUse sobre Read"), "k": "hook",
                        "why": tr("stops the whole-file read before it enters the context", "corta la lectura entera antes de que entre en el contexto"),
                        "cost": tr("0 tokens: runs locally", "0 tokens: corre en local")}])
