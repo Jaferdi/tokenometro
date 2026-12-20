@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plan.json")
 WINDOW = {"five_hour": timedelta(hours=5), "seven_day": timedelta(days=7)}
-LANG = (os.environ.get("TOKENOMETRO_LANG") or os.environ.get("CLAUDE_TOKENS_LANG") or "en")[:2].lower()
+LANG = (os.environ.get("TOKENOMETRO_LANG") or "en")[:2].lower()
 
 
 def runs_out(pct, reset, kind, now=None):

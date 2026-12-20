@@ -23,15 +23,14 @@ import start  # noqa: E402  (same folder: data_dir, listening, stop)
 WIN = os.name == "nt"
 HOME = os.path.expanduser("~")
 DEST = start.data_dir()
-OLD = os.path.join(HOME, ".local", "share", "claude-tokens")  # folder used by earlier versions
 # Claude Code reads its settings from CLAUDE_CONFIG_DIR when it is set (first folder if it is a list)
 SETTINGS = os.path.join(os.path.expanduser((os.environ.get("CLAUDE_CONFIG_DIR") or "").split(",")[0].strip()
                                            or os.path.join(HOME, ".claude")), "settings.json")
 PORT = start.port_from(sys.argv[1:])
-FILES = ("tracker.py", "start.py", "start.sh", "statusline.py", "install.py", "install.sh", "clients.example.json")
+FILES = ("tracker.py", "start.py", "statusline.py", "install.py", "clients.example.json")
 DOCS = ("README.md", "README.es.md", "LICENSE")
-# any hook or statusLine that runs one of these is ours (this and earlier versions, any OS)
-OURS = re.compile(r"(tokenometro|claude-tokens)[/\\](start\.(sh|py)|statusline\.py)\"?(\s|$)")
+# any hook or statusLine that runs one of these is ours, on any OS (start.sh: the hook of installs before 0.8.0)
+OURS = re.compile(r"tokenometro[/\\](start\.(sh|py)|statusline\.py)\"?(\s|$)")
 
 
 def q(path):
@@ -126,47 +125,14 @@ def stop_tracker():
     r = start.stop(DEST, PORT)
     if r != "unknown":
         return True
-    if not WIN and stop_legacy():
-        return True
     print(f"Port {PORT} is used by another program; it was left running. "
           "Set TOKENOMETRO_PORT (or --port) to use another port.")
-    return False
-
-
-def stop_legacy():
-    """Versions before 0.2 have no /api/quit: find the pid on the port and kill it only if it runs tracker.py."""
-    pid = ""
-    try:
-        if shutil.which("ss"):
-            out = subprocess.run(["ss", "-ltnpH", f"sport = :{PORT}"], capture_output=True, text=True).stdout
-            m = re.search(r"pid=(\d+)", out)
-            pid = m.group(1) if m else ""
-        elif shutil.which("lsof"):
-            out = subprocess.run(["lsof", "-ti", f"tcp:{PORT}", "-sTCP:LISTEN"], capture_output=True, text=True).stdout
-            pid = out.split()[0] if out.split() else ""
-        if not pid:
-            return False
-        args = subprocess.run(["ps", "-o", "args=", "-p", pid], capture_output=True, text=True).stdout
-        if "tracker.py" not in args:
-            return False
-        os.kill(int(pid), 15)
-    except (OSError, ValueError):
-        return False
-    for _ in range(30):
-        if not start.listening(PORT):
-            return True
-        time.sleep(0.1)
     return False
 
 
 def copy_files():
     notes = []
     os.makedirs(DEST, exist_ok=True)
-    if os.path.isdir(OLD) and not os.path.exists(os.path.join(DEST, "usage.db")) and os.path.realpath(OLD) != os.path.realpath(DEST):
-        for f in ("usage.db", "usage.db-wal", "usage.db-shm", "clients.json", "clientes.json", "prices.json", "plan.json"):
-            if os.path.isfile(os.path.join(OLD, f)):
-                shutil.copy2(os.path.join(OLD, f), DEST)
-        notes.append(f"- Data and settings copied from {OLD}; once everything works you can delete that folder.")
     if os.path.realpath(SRC) != os.path.realpath(DEST):  # running the installed copy: nothing to copy onto itself
         for f in FILES + DOCS:
             if os.path.isfile(os.path.join(SRC, f)):
@@ -175,7 +141,7 @@ def copy_files():
     if os.path.realpath(SRC) != os.path.realpath(DEST):  # reinstalling from the installed copy keeps the original origin
         start.mark(DEST, "pipx" if "site-packages" in SRC else "git")
     if not WIN:
-        for f in ("start.py", "start.sh", "tracker.py", "install.py", "install.sh", "statusline.py"):
+        for f in ("start.py", "tracker.py", "install.py", "statusline.py"):
             p = os.path.join(DEST, f)
             if os.path.exists(p):
                 os.chmod(p, 0o755)

@@ -248,10 +248,9 @@ class ClientsFileTest(Base):
             json.dump(cfg, f)
         return self.t._load_groups()[0]
 
-    def test_made_up_clients_from_earlier_installs_are_ignored_but_real_ones_kept(self):
-        cfg = {"clients": {"company-a": ["/work/company-a"], "company-b": ["/work/company-b", "/clients/b"],
-                           "acme": ["/work/acme"], "company-c": ["/work/company-a", "/x"]}}
-        self.assertEqual(set(self.load(cfg)), {"acme", "company-c"})
+    def test_notes_are_ignored_and_a_single_path_is_a_list(self):
+        cfg = {"clients": {"_note": "x", "acme": "/work/acme", "beta": ["/work/beta", "/x"]}}
+        self.assertEqual(self.load(cfg), {"acme": ["/work/acme"], "beta": ["/work/beta", "/x"]})
 
 
 class SecretsTest(Base):

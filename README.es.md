@@ -83,7 +83,7 @@ python3 install.py               # instala, registra el arranque automático y l
 python3 install.py --statusline  # además usa statusline.py para ver el % del plan
 ```
 
-`bash install.sh` sigue funcionando y hace lo mismo. El instalador:
+El instalador:
 
 1. Copia los ficheros a `~/.local/share/tokenometro` (en Windows, `%LOCALAPPDATA%\tokenometro`).
 2. Añade en `~/.claude/settings.json` un hook `SessionStart` que levanta el panel al abrir Claude Code. Antes guarda una copia: `settings.json.bak-tokenometro-<fecha>`.
@@ -99,8 +99,6 @@ tokenometro install              # igual que install.py; añade --statusline par
 El comando `tokenometro` también hace `open`, `restart`, `report`, `digest`, `demo` y `uninstall` (`tokenometro help`).
 
 **Actualizaciones**: cuando sale una versión nueva, el panel muestra *vX.Y disponible* junto al título, con el comando según cómo lo instalaste: `claude plugin update tokenometro@tokenometro`, `git pull && python3 install.py` o `pipx upgrade tokenometro && tokenometro install`. Para enterarte por correo, en GitHub *Watch → Custom → Releases*.
-
-Si ya tenías la versión anterior en `~/.local/share/claude-tokens`, copia datos y configuración y cambia el hook.
 
 Para quitarlo: `python3 ~/.local/share/tokenometro/install.py --uninstall` (quita el hook y la statusLine propia; los datos se quedan hasta que borres la carpeta).
 
@@ -181,8 +179,6 @@ Agrupa sesiones por cliente según la carpeta donde trabajaste (gana la primera 
 - `clients`: nombre → lista de fragmentos de ruta.
 - `cut` (opcional): fecha AAAA-MM-DD del cambio que quieres medir en «Antes / después». Por defecto, hace 7 días.
 
-Siguen valiendo los nombres en castellano de versiones anteriores (`clientes.json`, `clientes`, `corte`).
-
 ### `prices.json`
 
 Precio por millón de tokens en dólares (tarifa API oficial) de cada modelo actual y de los anteriores (Fable, Mythos, Opus, Sonnet y Haiku): entrada, salida, lectura de caché y escritura de caché a 5 minutos y a 1 hora. Se busca el nombre dentro del id del modelo y gana el más largo, así que `claude-opus-5` no se confunde con `claude-opus-5-5` y valen los prefijos de Bedrock o Vertex. `_default` se usa con modelos que no estén en la lista. Revísalo cuando Anthropic cambie precios o saque modelos.
@@ -216,14 +212,11 @@ El tipo de cambio se actualiza a mano, en `prices.local.json`: el tokenómetro n
 | `TOKENOMETRO_PRICE_REFRESH` | `0` para no tomar nunca de LiteLLM el precio de un modelo que falte | `1` |
 | `TOKENOMETRO_NO_START` | `1` para que el instalador no lo arranque | |
 
-Siguen valiendo los nombres antiguos `CLAUDE_TOKENS_*`.
-
 ## Uso por consola
 
 ```bash
 python3 ~/.local/share/tokenometro/tracker.py            # servidor (lo que hace el hook)
 python3 ~/.local/share/tokenometro/tracker.py ingest     # lee lo nuevo y saca un resumen
-python3 ~/.local/share/tokenometro/tracker.py backfill   # rellena datos de herramientas del histórico (una vez)
 python3 ~/.local/share/tokenometro/tracker.py report 2026-11 --by client --cur EUR   # CSV mensual por la salida estándar
 python3 ~/.local/share/tokenometro/tracker.py digest 2026-11-17   # resumen de la semana que contiene ese día
 ```
@@ -250,9 +243,9 @@ python3 ~/.local/share/tokenometro/start.py --restart
 | Fichero | Qué es |
 |---|---|
 | `tracker.py` | Lector, base de datos, reglas y panel (HTML incluido) |
-| `start.py` | Lo levanta en segundo plano si no está ya corriendo (`start.sh` lo llama) |
+| `start.py` | Lo levanta en segundo plano si no está ya corriendo |
 | `statusline.py` | statusLine opcional que guarda el % del plan |
-| `install.py` | Instalar, actualizar y desinstalar (`install.sh` lo llama) |
+| `install.py` | Instalar, actualizar y desinstalar |
 | `.claude-plugin/`, `hooks/` | Plugin de Claude Code |
 | `demo.py` | Probarlo con datos inventados, sin instalar nada |
 | `cli.py`, `pyproject.toml` | El comando `tokenometro` cuando se instala con pipx |
