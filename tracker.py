@@ -562,6 +562,11 @@ def own_prices():
     for k, v in (local.items() if isinstance(local, dict) else ()):
         if k == "_note":
             continue
+        if not k.startswith("_") or k == "_default":
+            # hand-written and put into the cost SQL: only safe names and numbers, the rest is left at our price
+            if not (isinstance(v, dict) and (k == "_default" or re.fullmatch(r"[A-Za-z0-9._:/@-]{1,80}", k))):
+                continue
+            v = {f: x for f, x in v.items() if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0}
         p[k] = {**p[k], **v} if isinstance(v, dict) and isinstance(p.get(k), dict) else v
     return p
 

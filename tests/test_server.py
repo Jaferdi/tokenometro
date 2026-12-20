@@ -187,9 +187,9 @@ class InstallerTest(unittest.TestCase):
 
     def shipped_prices(self, src, **models):
         os.makedirs(src, exist_ok=True)
-        p = {"_note": "shipped", "_currency": {"default": "USD", "eur_per_usd": 0.91, "date": "2026-11-19", "_note": "x"},
-             "_default": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": 8},
-             "claude-opus-5-5": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10}}
+        import start
+        p = json.loads(json.dumps(start.SHIPPED_UNTIL_0_7))  # what an untouched install from before 0.8.0 has
+        p["_note"], p["_currency"]["_note"] = "shipped", "x"
         p.update(models)
         with open(os.path.join(src, "prices.json"), "w", encoding="utf-8") as f:
             json.dump(p, f)
@@ -218,6 +218,19 @@ class InstallerTest(unittest.TestCase):
         start.update_prices(src, dest)
         self.assertEqual(read(os.path.join(dest, "prices.json")), newer)
         self.assertEqual({k: v for k, v in read(os.path.join(dest, "prices.local.json")).items() if k != "_note"}, local)
+
+    def test_an_untouched_prices_file_pins_nothing_even_when_the_repo_changed_a_price(self):
+        import start
+        src, dest = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "data")
+        self.shipped_prices(dest)
+        new = self.shipped_prices(src, **{"claude-opus-5": {"input": 4.5, "output": 22, "cache_read": 0.45,
+                                                              "cache_write_5m": 5.6, "cache_write_1h": 9}})
+        new["_currency"]["eur_per_usd"] = 0.93
+        with open(os.path.join(src, "prices.json"), "w", encoding="utf-8") as f:
+            json.dump(new, f)
+        start.update_prices(src, dest)
+        self.assertEqual([k for k in read(os.path.join(dest, "prices.local.json")) if k != "_note"], [])
+        self.assertEqual(read(os.path.join(dest, "prices.json")), new)
 
     def test_an_old_spanish_currency_block_is_kept_under_its_new_name(self):
         import start

@@ -183,6 +183,19 @@ class PriceRefreshTest(Base):
         self.assertEqual(p["_note"], repo["_note"])
         self.assertEqual(self.t.data(7, self.t.ALL)["unpriced"], [])
 
+    def test_bad_local_prices_are_dropped_instead_of_breaking_the_costs(self):
+        with open(os.path.join(self.app, "prices.local.json"), "w") as f:
+            json.dump({"claude-opus-5-5": {"input": "cheap", "output": 30, "cache_read": True},
+                       "claude-x'); DROP TABLE msgs; --": {"input": 1},
+                       "claude-sonnet-5-5": 3}, f)
+        repo = read(os.path.join(self.app, "prices.json"))
+        p = self.t.load_prices()
+        self.assertEqual(p["claude-opus-5-5"], dict(repo["claude-opus-5-5"], output=30))
+        self.assertEqual(p["claude-sonnet-5-5"], repo["claude-sonnet-5-5"])
+        self.assertFalse([k for k in p if "DROP" in k])
+        self.use("claude-opus-5-5")
+        self.assertGreater(self.cost("claude-opus-5-5"), 0)
+
     def test_a_broken_local_prices_file_is_ignored(self):
         with open(os.path.join(self.app, "prices.local.json"), "w") as f:
             f.write("{oops")

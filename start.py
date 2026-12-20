@@ -85,20 +85,47 @@ LOCAL_NOTE = ("Your own prices: they win over prices.json, which is replaced on 
 OLD_CURRENCY = {"por_defecto": "default", "eur_por_usd": "eur_per_usd", "fecha": "date"}
 
 
+# Every prices.json shipped up to 0.7.0 had these values (only its notes changed). Before 0.8.0 the file was never
+# updated after the first install, so an installed value that differs from these was edited by hand. Only the
+# one-off move to prices.local.json needs it: drop it in 1.0.
+SHIPPED_UNTIL_0_7 = {
+    "_currency": {"default": "USD", "eur_per_usd": 0.91, "date": "2026-11-19"},
+    "claude-fable-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write_5m": 10.0, "cache_write_1h": 16},
+    "claude-fable-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write_5m": 12.5, "cache_write_1h": 20},
+    "claude-fable-5": {"input": 10, "output": 50, "cache_read": 1.0, "cache_write_5m": 12.5, "cache_write_1h": 20},
+    "claude-mythos-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write_5m": 10.0, "cache_write_1h": 16},
+    "claude-mythos-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write_5m": 12.5, "cache_write_1h": 20},
+    "claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5.0, "cache_write_1h": 8},
+    "claude-opus-5": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-opus-4-8": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-opus-4-7": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-opus-4-6": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-sonnet-5-5": {"input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4},
+    "claude-sonnet-5": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write_5m": 2.5, "cache_write_1h": 4},
+    "claude-sonnet-4-6": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write_5m": 3.75, "cache_write_1h": 6},
+    "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.2},
+    "claude-haiku-4-5": {"input": 1, "output": 5, "cache_read": 0.1, "cache_write_5m": 1.25, "cache_write_1h": 2},
+    "_default": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5.0, "cache_write_1h": 8},
+}
+
+
 def _user_changes(old, new):
-    """What an older, possibly hand-edited prices.json has that the new one doesn't: whole entries it alone has and,
-    in shared entries, the fields whose value differs. Notes are documentation, not prices."""
+    """The hand edits in an installed prices.json from before 0.8.0: whole entries no release shipped and, in the
+    others, the fields that differ from what was shipped. A value the new prices.json already has is left out, and
+    notes are documentation, not prices."""
     if "_moneda" in old and "_currency" not in old:
         old = dict(old, _currency={OLD_CURRENCY.get(k, k): v for k, v in old["_moneda"].items()})
     out = {}
     for k, v in old.items():
         if k in ("_note", "_moneda", "_sources") or v == new.get(k):
             continue
-        if isinstance(v, dict) and isinstance(new.get(k), dict):
-            diff = {f: x for f, x in v.items() if f != "_note" and new[k].get(f) != x}
+        shipped = SHIPPED_UNTIL_0_7.get(k)
+        if isinstance(v, dict) and isinstance(shipped, dict):
+            now = new.get(k) if isinstance(new.get(k), dict) else {}
+            diff = {f: x for f, x in v.items() if f != "_note" and x != shipped.get(f) and x != now.get(f)}
             if diff:
                 out[k] = diff
-        else:
+        elif v != shipped:
             out[k] = v
     return out
 
