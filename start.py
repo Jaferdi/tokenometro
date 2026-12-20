@@ -20,8 +20,7 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODE = ("tracker.py", "statusline.py", "start.py", "start.sh", "install.py", "install.sh",
-        "clients.example.json", "README.md", "README.es.md", "LICENSE")
+CODE = ("tracker.py", "statusline.py", "start.py", "install.py", "clients.example.json", "README.md", "README.es.md", "LICENSE")
 
 
 def data_dir():
@@ -34,7 +33,7 @@ def data_dir():
 def port_from(args):
     if "--port" in args and args.index("--port") + 1 < len(args):
         return args[args.index("--port") + 1]
-    return os.environ.get("TOKENOMETRO_PORT") or os.environ.get("CLAUDE_TOKENS_PORT") or "7878"
+    return os.environ.get("TOKENOMETRO_PORT") or "7878"
 
 
 def listening(port):

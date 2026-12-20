@@ -16,7 +16,6 @@ Neither `main` nor `develop` accept direct pushes: everything goes through a pul
 4. Before opening the PR:
    ```bash
    python3 -m unittest discover -s tests    # standard library only, uses temporary folders
-   bash -n install.sh start.sh
    claude plugin validate .                 # if you touched .claude-plugin/ or hooks/
    python3 demo.py                          # look at the dashboard with made-up data
    ```

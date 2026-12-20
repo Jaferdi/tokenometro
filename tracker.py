@@ -70,8 +70,7 @@ def read_head(path, n):
 
 
 def _env(name, default):
-    """TOKENOMETRO_<X>; the old name CLAUDE_TOKENS_<X> is still accepted."""
-    return os.environ.get("TOKENOMETRO_" + name) or os.environ.get("CLAUDE_TOKENS_" + name) or default
+    return os.environ.get("TOKENOMETRO_" + name) or default
 
 
 PORT = int(_env("PORT", "7878"))
@@ -101,39 +100,24 @@ _ingest_errors = []  # (path, error) of the files the database rejected in the l
 _ingest_warned = set()  # failures already printed to stderr, so a repeated retry does not spam it
 
 
-# Spanish names (clientes.json, clientes/proyectos/corte/etiquetas) are still read for existing setups.
 CLIENTS_FILE = os.path.join(BASE, "clients.json")
-if not os.path.exists(CLIENTS_FILE):
-    CLIENTS_FILE = os.path.join(BASE, "clientes.json")
-ALL = "all"  # client filter meaning "no filter"; the legacy "todos" is still accepted by the API
+ALL = "all"  # client filter meaning "no filter"
 OTHERS = "otros"  # stored in existing databases as the client of unmatched sessions: kept as the internal key
 
 
-def _cfg_get(raw, new, old, default=None):
-    return raw[new] if new in raw else raw.get(old, default)
-
-
-# Earlier installs were seeded with these made-up clients as real ones: left untouched they are ignored,
-# so they don't show up in the client selector.
-SAMPLE_CLIENTS = {"company-a": ["/work/company-a"], "company-b": ["/work/company-b", "/clients/b"]}
-
-
 def _load_groups():
-    """clients.json: {"clients": {...}, "projects": {...}}. Also accepts the old format (clients at the root)."""
+    """clients.json: {"clients": {...}, "projects": {...}, "cut": "YYYY-MM-DD"}."""
     try:
         raw = read_json(CLIENTS_FILE)
     except Exception:
         raw = {}
-    clean = lambda d: {k: ([v] if isinstance(v, str) else list(v)) for k, v in (d or {}).items()
-                       if not k.startswith("_") and SAMPLE_CLIENTS.get(k) != v}
-    if any(k in raw for k in ("clients", "clientes", "projects", "proyectos")):
-        return clean(_cfg_get(raw, "clients", "clientes")), clean(_cfg_get(raw, "projects", "proyectos")), raw
-    return clean(raw), {}, {}
+    clean = lambda d: {k: ([v] if isinstance(v, str) else list(v)) for k, v in (d or {}).items() if not k.startswith("_")}
+    return clean(raw.get("clients")), clean(raw.get("projects")), raw
 
 
 CLIENTS, PROJECTS_CFG, _CFG = _load_groups()
 # Cut date of "Before / after": the date of the change you want to measure. Defaults to 7 days ago.
-CUT_DEFAULT = _env("CUT", _cfg_get(_CFG, "cut", "corte") or (date.today() - timedelta(days=7)).isoformat())
+CUT_DEFAULT = _env("CUT", _CFG.get("cut") or (date.today() - timedelta(days=7)).isoformat())
 
 
 def _match(groups, cwd):
@@ -511,35 +495,6 @@ def maybe_ingest(max_age):
         return ingest()
 
 
-def backfill():
-    """Fill input_head on already-ingested calls (one-off, reads every transcript)."""
-    con = connect()
-    n = 0
-    for root, _dirs, files in (w for d in PROJECTS_DIRS for w in os.walk(d)):
-        for fn in files:
-            if not fn.endswith(".jsonl"):
-                continue
-            try:
-                f = open(os.path.join(root, fn), "rb")
-            except OSError:
-                continue
-            with f:
-                for line in f:
-                    if b'"tool_use"' not in line or b'"type":"assistant"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    for b in (d.get("message") or {}).get("content") or []:
-                        if isinstance(b, dict) and b.get("type") == "tool_use":
-                            n += con.execute("UPDATE tools SET input_head=? WHERE id=? AND input_head IS NULL",
-                                             (input_head(b.get("name"), b.get("input")), b.get("id"))).rowcount
-            con.commit()
-    con.close()
-    return n
-
-
 def agent_meta(session, agent):
     for f in (f for d in PROJECTS_DIRS for f in glob.glob(os.path.join(d, "*", session or "?", "subagents", f"agent-{agent}.meta.json"))):
         try:
@@ -656,16 +611,13 @@ def refresh_prices(force=False):
 
 
 def _currency_cfg():
-    # old Spanish block _moneda {por_defecto, eur_por_usd, fecha} is still read
-    pr = load_prices()
-    m = pr.get("_currency") or pr.get("_moneda") or {}
-    g = lambda new, old: m.get(new) if new in m else m.get(old)
+    m = load_prices().get("_currency") or {}
     try:
-        rate = float(g("eur_per_usd", "eur_por_usd") or 0)
+        rate = float(m.get("eur_per_usd") or 0)
     except (TypeError, ValueError):
         rate = 0
-    default = str(_env("CURRENCY", None) or _env("MONEDA", None) or g("default", "por_defecto") or "USD").upper()
-    return rate, (default if default in ("USD", "EUR") and (default == "USD" or rate > 0) else "USD"), g("date", "fecha") or ""
+    default = str(_env("CURRENCY", None) or m.get("default") or "USD").upper()
+    return rate, (default if default in ("USD", "EUR") and (default == "USD" or rate > 0) else "USD"), m.get("date") or ""
 
 
 EUR_RATE, CUR_DEFAULT, EUR_DATE = _currency_cfg()
@@ -3797,11 +3749,6 @@ def main():
         d = date.fromisoformat(day) if day else date.today() - timedelta(days=7)
         sys.stdout.flush()
         sys.stdout.buffer.write(digest(d - timedelta(days=d.weekday()), "--json" in sys.argv[2:]).encode("utf-8"))
-        return
-    if cmd == "backfill":
-        t0 = time.time()
-        n = backfill()
-        print(tr(f"{n} calls completed in {time.time()-t0:.0f}s", f"{n} llamadas completadas en {time.time()-t0:.0f}s"))
         return
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)  # bind first: a second copy fails here and leaves .control alone
     write_control()

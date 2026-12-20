@@ -6,7 +6,6 @@ tracker.log
 .claude/
 .unslop-anything/
 clients.json
-clientes.json
 *.bak-*
 __pycache__/
 build/

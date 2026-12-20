@@ -83,7 +83,7 @@ python3 install.py               # installs, registers auto-start and launches i
 python3 install.py --statusline  # also uses statusline.py to see plan usage %
 ```
 
-`bash install.sh` still works and does the same. The installer:
+The installer:
 
 1. Copies the files to `~/.local/share/tokenometro` (on Windows, `%LOCALAPPDATA%\tokenometro`).
 2. Adds a `SessionStart` hook to `~/.claude/settings.json` that starts the dashboard when you open Claude Code. It backs up the file first: `settings.json.bak-tokenometro-<date>`.
@@ -99,8 +99,6 @@ tokenometro install              # same as install.py; add --statusline for plan
 The `tokenometro` command also does `open`, `restart`, `report`, `digest`, `demo` and `uninstall` (`tokenometro help`).
 
 **Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release, with the command for the way you installed it: `claude plugin update tokenometro@tokenometro`, `git pull && python3 install.py` or `pipx upgrade tokenometro && tokenometro install`. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
-
-If you had the earlier version in `~/.local/share/claude-tokens`, it copies your data and settings and swaps the hook.
 
 To remove it: `python3 ~/.local/share/tokenometro/install.py --uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
 
@@ -181,8 +179,6 @@ Groups sessions by client based on the folder you worked in (the first matching 
 - `clients`: name → list of path fragments.
 - `cut` (optional): YYYY-MM-DD date of the change you want to measure in "Before / after". Defaults to 7 days ago.
 
-The Spanish names from earlier versions (`clientes.json`, `clientes`, `corte`) still work.
-
 ### `prices.json`
 
 Price per million tokens in dollars (official API rates) for current and previous models (Fable, Mythos, Opus, Sonnet and Haiku): input, output, cache read, and cache write at 5 minutes and 1 hour. The name is matched inside the model id and the longest match wins, so `claude-opus-5` isn't confused with `claude-opus-5-5`, and Bedrock or Vertex prefixes work. `_default` applies to models not in the list. Review it when Anthropic changes prices or releases models.
@@ -216,14 +212,11 @@ Update the rate by hand, in `prices.local.json`: Tokenometro does not fetch exch
 | `TOKENOMETRO_PRICE_REFRESH` | `0` to never take a missing model's price from LiteLLM | `1` |
 | `TOKENOMETRO_NO_START` | `1` so the installer doesn't start it | |
 
-The old `CLAUDE_TOKENS_*` names still work.
-
 ## Command line
 
 ```bash
 python3 ~/.local/share/tokenometro/tracker.py            # server (what the hook runs)
 python3 ~/.local/share/tokenometro/tracker.py ingest     # read new logs and print a summary
-python3 ~/.local/share/tokenometro/tracker.py backfill   # fill in tool data for old history (once)
 python3 ~/.local/share/tokenometro/tracker.py report 2026-11 --by client --cur EUR   # monthly CSV to stdout
 python3 ~/.local/share/tokenometro/tracker.py digest 2026-11-17   # weekly summary of the week holding that day
 ```
@@ -250,9 +243,9 @@ python3 ~/.local/share/tokenometro/start.py --restart
 | File | What it is |
 |---|---|
 | `tracker.py` | Reader, database, rules and dashboard (HTML included) |
-| `start.py` | Starts it in the background unless it's already running (`start.sh` calls it) |
+| `start.py` | Starts it in the background unless it's already running |
 | `statusline.py` | Optional statusLine that records plan usage |
-| `install.py` | Install, update and uninstall (`install.sh` calls it) |
+| `install.py` | Install, update and uninstall |
 | `.claude-plugin/`, `hooks/` | Claude Code plugin |
 | `demo.py` | Try it with made-up data, without installing anything |
 | `cli.py`, `pyproject.toml` | The `tokenometro` command when installed with pipx |

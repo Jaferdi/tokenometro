@@ -38,7 +38,7 @@ def load_tracker(tmp, clients=None):
             json.dump(clients, f)
     old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
     os.environ["HOME"] = os.environ["USERPROFILE"] = home  # Windows reads ~ from USERPROFILE
-    for k in [k for k in os.environ if k.startswith(("TOKENOMETRO_", "CLAUDE_TOKENS_")) or k in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")]:
+    for k in [k for k in os.environ if k.startswith("TOKENOMETRO_") or k in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")]:
         del os.environ[k]  # a developer's own WSL must not add their Windows logs to the tests
     try:
         spec = importlib.util.spec_from_file_location(f"tracker_{abs(hash(tmp))}", os.path.join(app, "tracker.py"))

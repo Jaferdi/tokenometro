@@ -23,12 +23,12 @@ class DemoAndServerTest(Base):
 
     def test_the_demo_child_processes_get_a_fake_home_on_every_os(self):
         real = {"CLAUDE_CONFIG_DIR": "/real/claude", "WSL_DISTRO_NAME": "Ubuntu", "WSL_INTEROP": "/run/WSL/1",
-                "TOKENOMETRO_AUTO_APPLY": "1", "TOKENOMETRO_PORT": "1234", "CLAUDE_TOKENS_PORT": "4321"}
+                "TOKENOMETRO_AUTO_APPLY": "1", "TOKENOMETRO_PORT": "1234"}
         with mock.patch.dict(os.environ, real):
             env = demo.child_env("/fake/home", 7999, "es", "EUR")
         self.assertEqual((env["HOME"], env["USERPROFILE"]), ("/fake/home", "/fake/home"))  # Windows reads USERPROFILE
         self.assertEqual((env["TOKENOMETRO_PORT"], env["TOKENOMETRO_LANG"], env["TOKENOMETRO_CURRENCY"]), ("7999", "es", "EUR"))
-        for k in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP", "TOKENOMETRO_AUTO_APPLY", "CLAUDE_TOKENS_PORT"):
+        for k in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP", "TOKENOMETRO_AUTO_APPLY"):
             self.assertNotIn(k, env)  # the user's own folders and settings must not leak into the demo
 
     def setUp(self):
@@ -129,7 +129,7 @@ class InstallerTest(unittest.TestCase):
     def test_install_replaces_old_hooks_and_uninstall_cleans_up(self):
         with open(self.settings, "w", encoding="utf-8") as f:
             json.dump({"hooks": {"SessionStart": [
-                {"hooks": [{"type": "command", "command": '"$HOME/.local/share/claude-tokens/start.sh"'}]},
+                {"hooks": [{"type": "command", "command": '"$HOME/.local/share/tokenometro/start.sh"'}]},
                 {"matcher": "x", "hooks": [{"type": "command", "command": "echo mine"}]}]},
                 "statusLine": {"type": "command", "command": "mybar"}}, f)
         r = self.install("--statusline")
