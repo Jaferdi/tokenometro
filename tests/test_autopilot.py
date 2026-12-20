@@ -133,6 +133,39 @@ class AutopilotTest(Base):
         self.assertEqual(self.applied_ids(), [])
         self.assertNotIn("autoCompactWindow", self.settings())
 
+    def test_an_undo_that_fails_is_not_taken_as_done(self):
+        self.pref(True)
+        self.assertEqual(self.t.auto_apply([self.card()]), ["apply:ctx"])
+        self.age("ctx", 8)
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as f:
+            f.write("{oops")
+        recs = [self.card("ctx", status="warn", can_apply=False, benchmark={"verdict": "worse", "days": 8, "day": d(8)}),
+                self.card("subagent-model", impact=8.0, change="CLAUDE_CODE_SUBAGENT_MODEL: \"sonnet\"")]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.t.auto_apply(recs), ["error:ctx"])
+        self.assertIn("auto-undo error (ctx)", err.getvalue())
+        self.assertEqual(self.auto_rows(), {"ctx": None})  # still pending: the next pass tries the undo again
+        self.assertEqual(self.applied_ids(), ["ctx"])
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as f:
+            json.dump({"autoCompactWindow": 300000}, f)
+        self.assertEqual(self.t.auto_apply(recs), ["undo:ctx", "apply:subagent-model"])
+        self.assertEqual(self.auto_rows(), {"ctx": "undone", "subagent-model": None})
+        self.assertNotIn("autoCompactWindow", self.settings())
+
+    def test_a_change_that_can_no_longer_be_undone_does_not_block_the_autopilot(self):
+        self.pref(True)
+        self.assertEqual(self.t.auto_apply([self.card()]), ["apply:ctx"])
+        self.age("ctx", 8)
+        self.t.APPLY = {k: v for k, v in self.t.APPLY.items() if k != "ctx"}  # a later version dropped it
+        recs = [self.card("ctx", status="warn", can_apply=False, benchmark={"verdict": "worse", "days": 8, "day": d(8)}),
+                self.card("subagent-model", impact=8.0, change="CLAUDE_CODE_SUBAGENT_MODEL: \"sonnet\"")]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.t.auto_apply(recs), ["error:ctx", "apply:subagent-model"])
+        self.assertIn("auto-undo error (ctx)", err.getvalue())
+        self.assertEqual(self.auto_rows(), {"ctx": "undone", "subagent-model": None})
+
     def test_undoing_one_by_hand_is_respected(self):
         self.pref(True)
         self.assertEqual(self.t.auto_apply([self.card()]), ["apply:ctx"])

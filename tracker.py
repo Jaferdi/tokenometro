@@ -1873,6 +1873,7 @@ def auto_apply(recs=None):
     try:
         done = q(con, "SELECT id, day, verdict FROM auto_applied")
         by = {x["id"]: x for x in recs}
+        failed = False
         for a in done:
             if a["verdict"] is not None:
                 continue
@@ -1886,10 +1887,25 @@ def auto_apply(recs=None):
                 con.execute("UPDATE auto_applied SET verdict='kept' WHERE id=?", (a["id"],))
                 con.commit()
             elif bm.get("verdict") in ("worse", "same") and bm.get("days", 0) >= BENCH_DAYS:
+                if a["id"] not in APPLY:
+                    # a later version dropped this change, so it can never be undone from here: stop waiting for it
+                    con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
+                    con.commit()
+                    print(f"auto-undo error ({a['id']}): this version can no longer undo it", file=sys.stderr)
+                    actions.append("error:" + a["id"])
+                    continue
+                try:
+                    undo_rec(a["id"])
+                except Exception as e:  # still applied: leave it pending so the next pass tries again, and apply nothing new
+                    print(f"auto-undo error ({a['id']}): {e}", file=sys.stderr)
+                    actions.append("error:" + a["id"])
+                    failed = True
+                    continue
                 con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
                 con.commit()
-                undo_rec(a["id"])
                 actions.append("undo:" + a["id"])
+        if failed:
+            return actions
         cut = (date.today() - timedelta(days=BENCH_DAYS)).isoformat()
         if con.execute("SELECT 1 FROM applied WHERE day > ? LIMIT 1", (cut,)).fetchone():
             return actions
