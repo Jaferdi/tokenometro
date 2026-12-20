@@ -1,6 +1,10 @@
 usage.db*
 plan.json
 tracker.log
+.control
+.local/
+.claude/
+.unslop-anything/
 clients.json
 clientes.json
 *.bak-*
