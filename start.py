@@ -67,7 +67,8 @@ def stop(d, port):
 
 
 def sync(src, dest):
-    """Plugin mode: keep the code and the shipped prices in dest up to date. Returns True if tracker.py changed."""
+    """Plugin mode: keep the code and the shipped prices in dest up to date. Returns True if tracker.py or
+    prices.json changed: the server reads the currency block of the prices only when it starts."""
     os.makedirs(dest, exist_ok=True)
     changed = False
     for f in CODE:
@@ -75,8 +76,7 @@ def sync(src, dest):
         if os.path.isfile(s) and not (os.path.isfile(d) and filecmp.cmp(s, d, shallow=False)):
             copy(s, d)
             changed = changed or f == "tracker.py"
-    update_prices(src, dest)
-    return changed
+    return update_prices(src, dest) or changed
 
 
 LOCAL_NOTE = ("Your own prices: they win over prices.json, which is replaced on every update. Give only what differs, "
@@ -113,7 +113,7 @@ def _user_changes(old, new):
     """The hand edits in an installed prices.json from before 0.8.0: whole entries no release shipped and, in the
     others, the fields that differ from what was shipped. A value the new prices.json already has is left out, and
     notes are documentation, not prices."""
-    if "_moneda" in old and "_currency" not in old:
+    if isinstance(old.get("_moneda"), dict) and "_currency" not in old:
         old = dict(old, _currency={OLD_CURRENCY.get(k, k): v for k, v in old["_moneda"].items()})
     out = {}
     for k, v in old.items():
@@ -132,8 +132,8 @@ def _user_changes(old, new):
 
 def update_prices(src, dest):
     """prices.json belongs to the repo and is replaced on every update; the user's own prices live in
-    prices.local.json, which always wins. The first time (no prices.local.json yet), whatever the installed
-    prices.json has that differs from the new one is taken for a hand edit and moved there, so nothing is lost."""
+    prices.local.json, which always wins. The first time (no prices.local.json yet), the hand edits in the installed
+    prices.json are moved there (_user_changes), so nothing is lost. Returns True if prices.json was replaced."""
     s, d, local = (os.path.join(src, "prices.json"), os.path.join(dest, "prices.json"),
                    os.path.join(dest, "prices.local.json"))
     if not os.path.exists(local):
@@ -152,6 +152,8 @@ def update_prices(src, dest):
         os.replace(tmp, local)
     if os.path.isfile(s) and not (os.path.isfile(d) and filecmp.cmp(s, d, shallow=False)):
         copy(s, d)
+        return True
+    return False
 
 
 def copy(s, d):

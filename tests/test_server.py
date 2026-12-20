@@ -182,8 +182,9 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual([k for k in read(os.path.join(dest, "prices.local.json")) if not k.startswith("_")], [])
         with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
             f.write("{}")
-        self.assertFalse(start.sync(ROOT, dest))
+        self.assertTrue(start.sync(ROOT, dest))  # new prices: the server reads the currency only when it starts
         self.assertEqual(read(os.path.join(dest, "prices.json")), read(os.path.join(ROOT, "prices.json")))
+        self.assertFalse(start.sync(ROOT, dest))
 
     def shipped_prices(self, src, **models):
         os.makedirs(src, exist_ok=True)
@@ -244,6 +245,19 @@ class InstallerTest(unittest.TestCase):
         start.update_prices(src, dest)
         self.assertEqual(read(os.path.join(dest, "prices.local.json"))["_currency"],
                          {"default": "EUR", "eur_per_usd": 0.93, "date": "2026-01-01"})
+
+    def test_a_null_spanish_currency_block_does_not_break_the_update(self):
+        import start
+        src, dest = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "data")
+        old = self.shipped_prices(dest)
+        del old["_currency"]
+        old["_moneda"] = None
+        with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        new = self.shipped_prices(src)
+        start.update_prices(src, dest)
+        self.assertEqual(read(os.path.join(dest, "prices.json")), new)
+        self.assertEqual([k for k in read(os.path.join(dest, "prices.local.json")) if k != "_note"], [])
 
     def test_a_broken_prices_file_is_replaced_and_not_migrated(self):
         import start
