@@ -187,13 +187,21 @@ The Spanish names from earlier versions (`clientes.json`, `clientes`, `corte`) s
 
 Price per million tokens in dollars (official API rates) for current and previous models (Fable, Mythos, Opus, Sonnet and Haiku): input, output, cache read, and cache write at 5 minutes and 1 hour. The name is matched inside the model id and the longest match wins, so `claude-opus-5` isn't confused with `claude-opus-5-5`, and Bedrock or Vertex prefixes work. `_default` applies to models not in the list. Review it when Anthropic changes prices or releases models.
 
+`prices.json` belongs to Tokenometro and is replaced on every update, so new models and price changes reach you. Put your own prices in `prices.local.json`, next to it: it always wins, field by field, so give only what differs:
+
+```json
+{"claude-opus-5-5": {"input": 4.5}, "_currency": {"eur_per_usd": 0.95}}
+```
+
+When you update from a version without `prices.local.json`, whatever you had changed in `prices.json` is moved there by itself.
+
 `_currency` controls euros:
 
 ```json
 "_currency": {"default": "USD", "eur_per_usd": 0.91, "date": "2026-11-19"}
 ```
 
-Update the rate by hand: Tokenometro does not fetch exchange rates. If your `prices.json` comes from an earlier version without this block, the dashboard only offers dollars; copy it from the repo.
+Update the rate by hand, in `prices.local.json`: Tokenometro does not fetch exchange rates.
 
 ### Environment variables
 
@@ -232,10 +240,10 @@ python3 ~/.local/share/tokenometro/start.py --restart
 
 - **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `python3 ~/.local/share/tokenometro/start.py`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
 - **"Your plan" is missing.** It needs a reading of plan usage: enable `statusline.py` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
-- **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.json` and restart.
+- **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.local.json` and restart.
 - **"N file(s) could not be ingested" / `ingest error:` in `tracker.log`.** The database rejected a transcript; the panel shows a red notice with the first file and the error. Nothing is lost: those files are retried on every refresh and their data is missing from the dashboard until it works. The usual cause is a `usage.db` written by another version of Tokenometro: update to the newest version, or delete `usage.db` to rebuild it from your logs.
 - **The numbers don't match my bill.** On a subscription you pay the plan, not these amounts; on the API, see [what "$ eq." means](#what--eq-means).
-- **I edited `clients.json` or `prices.json` and nothing changed.** Restart: `python3 ~/.local/share/tokenometro/start.py --restart`.
+- **I edited `clients.json` or `prices.local.json` and nothing changed.** Restart: `python3 ~/.local/share/tokenometro/start.py --restart`.
 
 ## Files
 

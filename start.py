@@ -67,8 +67,8 @@ def stop(d, port):
 
 
 def sync(src, dest):
-    """Plugin mode: keep the code in dest up to date; prices are the user's, only seeded once.
-    Returns True if tracker.py changed."""
+    """Plugin mode: keep the code and the shipped prices in dest up to date. Returns True if tracker.py or
+    prices.json changed: the server reads the currency block of the prices only when it starts."""
     os.makedirs(dest, exist_ok=True)
     changed = False
     for f in CODE:
@@ -76,9 +76,84 @@ def sync(src, dest):
         if os.path.isfile(s) and not (os.path.isfile(d) and filecmp.cmp(s, d, shallow=False)):
             copy(s, d)
             changed = changed or f == "tracker.py"
-    if not os.path.exists(os.path.join(dest, "prices.json")):
-        copy(os.path.join(src, "prices.json"), os.path.join(dest, "prices.json"))
-    return changed
+    return update_prices(src, dest) or changed
+
+
+LOCAL_NOTE = ("Your own prices: they win over prices.json, which is replaced on every update. Give only what differs, "
+              "e.g. {\"claude-opus-5-5\": {\"input\": 4.5}} or {\"_currency\": {\"eur_per_usd\": 0.95}}. "
+              "Restart Tokenometro after editing.")
+OLD_CURRENCY = {"por_defecto": "default", "eur_por_usd": "eur_per_usd", "fecha": "date"}
+
+
+# Every prices.json shipped up to 0.7.0 had these values (only its notes changed). Before 0.8.0 the file was never
+# updated after the first install, so an installed value that differs from these was edited by hand. Only the
+# one-off move to prices.local.json needs it: drop it in 1.0.
+SHIPPED_UNTIL_0_7 = {
+    "_currency": {"default": "USD", "eur_per_usd": 0.91, "date": "2026-11-19"},
+    "claude-fable-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write_5m": 10.0, "cache_write_1h": 16},
+    "claude-fable-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write_5m": 12.5, "cache_write_1h": 20},
+    "claude-fable-5": {"input": 10, "output": 50, "cache_read": 1.0, "cache_write_5m": 12.5, "cache_write_1h": 20},
+    "claude-mythos-5-2": {"input": 8, "output": 40, "cache_read": 0.2, "cache_write_5m": 10.0, "cache_write_1h": 16},
+    "claude-mythos-5-1": {"input": 10, "output": 50, "cache_read": 0.25, "cache_write_5m": 12.5, "cache_write_1h": 20},
+    "claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5.0, "cache_write_1h": 8},
+    "claude-opus-5": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-opus-4-8": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-opus-4-7": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-opus-4-6": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10},
+    "claude-sonnet-5-5": {"input": 2, "output": 10, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4},
+    "claude-sonnet-5": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write_5m": 2.5, "cache_write_1h": 4},
+    "claude-sonnet-4-6": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write_5m": 3.75, "cache_write_1h": 6},
+    "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.2},
+    "claude-haiku-4-5": {"input": 1, "output": 5, "cache_read": 0.1, "cache_write_5m": 1.25, "cache_write_1h": 2},
+    "_default": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5.0, "cache_write_1h": 8},
+}
+
+
+def _user_changes(old, new):
+    """The hand edits in an installed prices.json from before 0.8.0: whole entries no release shipped and, in the
+    others, the fields that differ from what was shipped. A value the new prices.json already has is left out, and
+    notes are documentation, not prices."""
+    if isinstance(old.get("_moneda"), dict) and "_currency" not in old:
+        old = dict(old, _currency={OLD_CURRENCY.get(k, k): v for k, v in old["_moneda"].items()})
+    out = {}
+    for k, v in old.items():
+        if k in ("_note", "_moneda", "_sources") or v == new.get(k):
+            continue
+        shipped = SHIPPED_UNTIL_0_7.get(k)
+        if isinstance(v, dict) and isinstance(shipped, dict):
+            now = new.get(k) if isinstance(new.get(k), dict) else {}
+            diff = {f: x for f, x in v.items() if f != "_note" and x != shipped.get(f) and x != now.get(f)}
+            if diff:
+                out[k] = diff
+        elif v != shipped:
+            out[k] = v
+    return out
+
+
+def update_prices(src, dest):
+    """prices.json belongs to the repo and is replaced on every update; the user's own prices live in
+    prices.local.json, which always wins. The first time (no prices.local.json yet), the hand edits in the installed
+    prices.json are moved there (_user_changes), so nothing is lost. Returns True if prices.json was replaced."""
+    s, d, local = (os.path.join(src, "prices.json"), os.path.join(dest, "prices.json"),
+                   os.path.join(dest, "prices.local.json"))
+    if not os.path.exists(local):
+        mine = {}
+        try:
+            with open(d, encoding="utf-8") as f:
+                old = json.load(f)
+            with open(s, encoding="utf-8") as f:
+                mine = _user_changes(old, json.load(f)) if isinstance(old, dict) else {}
+        except (OSError, ValueError):
+            pass  # nothing installed yet, or unreadable: there is nothing of the user's to keep
+        tmp = f"{local}.tmp{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict({"_note": LOCAL_NOTE}, **mine), f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, local)
+    if os.path.isfile(s) and not (os.path.isfile(d) and filecmp.cmp(s, d, shallow=False)):
+        copy(s, d)
+        return True
+    return False
 
 
 def copy(s, d):
