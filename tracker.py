@@ -55,6 +55,7 @@ PROJECTS_DIRS = [os.path.join(d, "projects") for d in CLAUDE_DIRS]
 PROJECTS = PROJECTS_DIRS[0]
 DB = os.path.join(BASE, "usage.db")
 PRICES = os.path.join(BASE, "prices.json")
+PRICES_LOCAL = os.path.join(BASE, "prices.local.json")  # the user's own prices; prices.json is replaced on every update
 CONTROL = os.path.join(BASE, ".control")  # port, pid and the token that lets the installer stop this server
 
 
@@ -548,12 +549,27 @@ def agent_meta(session, agent):
     return {}
 
 
-def load_prices():
-    """prices.json, plus LiteLLM's price for models it does not have (cached by refresh_prices). Ours always wins."""
+def own_prices():
+    """prices.json with prices.local.json on top, field by field: the user gives only what differs from ours."""
     try:
         p = read_json(PRICES)
     except Exception:
         p = {}
+    try:
+        local = read_json(PRICES_LOCAL)
+    except Exception:
+        local = {}
+    for k, v in (local.items() if isinstance(local, dict) else ()):
+        if k == "_note":
+            continue
+        p[k] = {**p[k], **v} if isinstance(v, dict) and isinstance(p.get(k), dict) else v
+    return p
+
+
+def load_prices():
+    """Our prices (own_prices), plus LiteLLM's price for models they do not have (cached by refresh_prices).
+    Ours always win."""
+    p = own_prices()
     if _env("PRICE_REFRESH", "1") != "0":
         for k, v in _valid_prices(_small_json(LITELLM_FILE).get("models")).items():
             if k not in p:
@@ -609,10 +625,7 @@ def refresh_prices(force=False):
         used = [{"model": r[0]} for r in con.execute("SELECT DISTINCT model FROM msgs")]
     finally:
         con.close()
-    try:
-        ours = read_json(PRICES)
-    except Exception:
-        ours = {}
+    ours = own_prices()
     need = [m["model"] for m in unpriced(used, ours)]
     if not need:
         c["models"] = {}
@@ -2293,7 +2306,7 @@ def digest(monday, as_json=False):
         L += [f"- {rid}: {benchmark_text(bm)}" for rid, bm in bench] + [""]
     if miss:
         L += [tr("## Models without a price", "## Modelos sin precio"), ""]
-        L += [tr(f"- {m['model']}: valued at _default; add it to prices.json.", f"- {m['model']}: valorado a _default; añádelo a prices.json.")
+        L += [tr(f"- {m['model']}: valued at _default; add it to prices.local.json.", f"- {m['model']}: valorado a _default; añádelo a prices.local.json.")
               for m in miss] + [""]
     L.append(tr(f"Dashboard: http://127.0.0.1:{PORT}", f"Panel: http://127.0.0.1:{PORT}"))
     return "\n".join(L) + "\n"
@@ -3245,9 +3258,9 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  eta:'At the current pace you reach 100 % on {eta}, before it resets.',noeta:'At the current pace you will not run out before it resets ({reset}).',resets:'resets in {t} ({at})',
  copied:'Copied',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',bm:'Benchmark',bm_tip:'Automatic: average of what the card says you are wasting in the 14 days before the change (the day it was applied or stopped being pending) against the days since, from the daily snapshots. Judged after 7 days; a change of 25 % or more counts as better or worse.',
  auto_apply:'Autopilot',auto_apply_tip:'Applies by itself the improvements with a one-click fix once they pass the study filter, one at a time. After 7 days, the ones whose benchmark does not improve are undone and not tried again.',applied_auto:'Applied automatically by the autopilot on {d} ({c}).',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
- al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.json to fix it yourself.',
+ al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.local.json to fix it yourself.',
  al_ingest:'{n} file(s) could not be ingested',al_ingest_tip:'The database rejected the data read from your transcripts (first file: {f}): {e}. Those files are retried on every refresh and their usage is missing from the dashboard until it works.',
- al_unpriced:'Estimated prices for <code>{m}</code>: not in prices.json, so they are valued at the <code>_default</code> price. Add them to prices.json for exact figures.',
+ al_unpriced:'Estimated prices for <code>{m}</code>: not in prices.json, so they are valued at the <code>_default</code> price. Add them to prices.local.json for exact figures.',
  csv_hint:'Monthly report to share or bill: tokens and cost per session or per client.',csv_sessions:'CSV by session',csv_clients:'CSV by client',month_label:'Month of the CSV report',
  load_err:'Could not refresh: is Tokenometro still running? Showing the last data received.',sess_err:'Could not load this session.',retry:'Retry',cut_label:'Cut-off date for before / after',
  tools:'Tools',tool:'Tool',tok_h:'~Tokens',calls:'Calls',errors:'Errors',subagents:'Subagents',subagent:'Subagent',biggest_calls:'Biggest calls',what:'What',tokens:'Tokens',sessions:'Sessions',
@@ -3277,9 +3290,9 @@ es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos
  eta:'Al ritmo actual llegarás al 100 % el {eta}, antes de que se reinicie.',noeta:'Al ritmo actual no lo agotarás antes de que se reinicie ({reset}).',resets:'se reinicia en {t} ({at})',
  copied:'Copiado',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',bm:'Benchmark',bm_tip:'Automático: media de lo que la tarjeta dice que desperdicias en los 14 días antes del cambio (el día que se aplicó o dejó de estar pendiente) frente a los días desde entonces, según las fotos diarias. Se juzga a los 7 días; un cambio del 25 % o más cuenta como mejora o empeoramiento.',
  auto_apply:'Piloto automático',auto_apply_tip:'Aplica solo las mejoras con arreglo de un clic cuando pasan el filtro de estudio, de una en una. A los 7 días, las que no mejoran en el benchmark se deshacen y no se vuelven a intentar.',applied_auto:'Aplicada automáticamente por el piloto automático el {d} ({c}).',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
- al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.json para fijarlo tú.',
+ al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.local.json para fijarlo tú.',
  al_ingest:'{n} fichero(s) no se pudieron ingerir',al_ingest_tip:'La base de datos rechazó los datos leídos de tus transcripts (primer fichero: {f}): {e}. Esos ficheros se reintentan en cada refresco y su uso falta en el panel hasta que funcione.',
- al_unpriced:'Precios estimados para <code>{m}</code>: no están en prices.json y se valoran al precio de <code>_default</code>. Añádelos a prices.json para tener cifras exactas.',
+ al_unpriced:'Precios estimados para <code>{m}</code>: no están en prices.json y se valoran al precio de <code>_default</code>. Añádelos a prices.local.json para tener cifras exactas.',
  csv_hint:'Informe mensual para compartir o repercutir: tokens y coste por sesión o por cliente.',csv_sessions:'CSV por sesión',csv_clients:'CSV por cliente',month_label:'Mes del informe CSV',
  load_err:'No se pudo actualizar: ¿sigue en marcha Tokenometro? Se muestran los últimos datos recibidos.',sess_err:'No se pudo cargar esta sesión.',retry:'Reintentar',cut_label:'Fecha de corte para antes / después',
  tools:'Herramientas',tool:'Herramienta',tok_h:'~Tokens',calls:'Llamadas',errors:'Errores',subagents:'Subagentes',subagent:'Subagente',biggest_calls:'Llamadas más gordas',what:'Qué',tokens:'Tokens',sessions:'Sesiones',

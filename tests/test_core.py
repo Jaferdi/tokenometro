@@ -167,6 +167,27 @@ class PriceRefreshTest(Base):
         self.assertEqual(r["unpriced"], [])
         self.assertEqual(r["litellm"], ["claude-future-9-20270101"])
 
+    def test_local_prices_win_field_by_field_and_are_not_fetched(self):
+        with open(os.path.join(self.app, "prices.local.json"), "w") as f:
+            json.dump({"_note": "mine", "claude-opus-5-5": {"input": 4.5},
+                       "claude-future-9": {"input": 2, "output": 8, "cache_read": 0.2, "cache_write_5m": 2.5, "cache_write_1h": 4},
+                       "_currency": {"eur_per_usd": 0.95}}, f)
+        repo = read(os.path.join(self.app, "prices.json"))
+        self.use("claude-future-9-20270101")
+        self.t.refresh_prices()
+        self.assertEqual(self.calls, [])  # priced locally: nothing to download
+        p = self.t.load_prices()
+        self.assertEqual(p["claude-opus-5-5"], dict(repo["claude-opus-5-5"], input=4.5))
+        self.assertEqual(p["claude-future-9"]["input"], 2)
+        self.assertEqual(p["_currency"], dict(repo["_currency"], eur_per_usd=0.95))
+        self.assertEqual(p["_note"], repo["_note"])
+        self.assertEqual(self.t.data(7, self.t.ALL)["unpriced"], [])
+
+    def test_a_broken_local_prices_file_is_ignored(self):
+        with open(os.path.join(self.app, "prices.local.json"), "w") as f:
+            f.write("{oops")
+        self.assertEqual(self.t.load_prices(), read(os.path.join(self.app, "prices.json")))
+
     def test_unsafe_names_and_values_are_dropped(self):
         table = self.t._from_litellm(self.LITELLM)
         self.assertEqual(set(table), {"claude-future-9", "claude-opus-5-5"})

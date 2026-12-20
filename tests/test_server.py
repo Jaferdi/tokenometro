@@ -172,17 +172,86 @@ class InstallerTest(unittest.TestCase):
         self.assertNotIn("20200101000000", baks)
         self.assertEqual(baks[-1][:4], str(datetime.now().year))  # the newest is the one just made
 
-    def test_plugin_sync_seeds_once_and_reports_code_changes(self):
+    def test_plugin_sync_keeps_prices_current_and_reports_code_changes(self):
         import start
         dest = os.path.join(self.tmp, "data")
         self.assertTrue(start.sync(ROOT, dest))
-        for f in ("tracker.py", "statusline.py", "prices.json"):
+        for f in ("tracker.py", "statusline.py", "prices.json", "prices.local.json"):
             self.assertTrue(os.path.exists(os.path.join(dest, f)), f)
         self.assertFalse(os.path.exists(os.path.join(dest, "clients.json")))  # only the user creates it
+        self.assertEqual([k for k in read(os.path.join(dest, "prices.local.json")) if not k.startswith("_")], [])
         with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
             f.write("{}")
         self.assertFalse(start.sync(ROOT, dest))
-        self.assertEqual(read_text(os.path.join(dest, "prices.json")), "{}")  # the user's prices are kept
+        self.assertEqual(read(os.path.join(dest, "prices.json")), read(os.path.join(ROOT, "prices.json")))
+
+    def shipped_prices(self, src, **models):
+        os.makedirs(src, exist_ok=True)
+        p = {"_note": "shipped", "_currency": {"default": "USD", "eur_per_usd": 0.91, "date": "2026-11-19", "_note": "x"},
+             "_default": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_5m": 5, "cache_write_1h": 8},
+             "claude-opus-5-5": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10}}
+        p.update(models)
+        with open(os.path.join(src, "prices.json"), "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        return p
+
+    def test_an_edited_prices_file_moves_its_changes_to_the_local_file_once(self):
+        import start
+        src, dest = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "data")
+        old = self.shipped_prices(dest)
+        old["_note"] = "older note"
+        old["claude-opus-5-5"]["input"] = 4.5  # edited by the user
+        old["claude-mine-1"] = {"input": 1, "output": 2, "cache_read": 0.1, "cache_write_5m": 1.25, "cache_write_1h": 2}
+        old["_currency"]["eur_per_usd"] = 0.95
+        with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        new = self.shipped_prices(src, **{"gpt-5.3-codex": {"input": 1.75, "output": 14, "cache_read": 0.175,
+                                                               "cache_write_5m": 1.75, "cache_write_1h": 1.75}})
+        start.update_prices(src, dest)
+        self.assertEqual(read(os.path.join(dest, "prices.json")), new)  # the new models reach the install
+        local = {k: v for k, v in read(os.path.join(dest, "prices.local.json")).items() if k != "_note"}
+        self.assertEqual(local, {"claude-opus-5-5": {"input": 4.5}, "claude-mine-1": old["claude-mine-1"],
+                                 "_currency": {"eur_per_usd": 0.95}})
+        # later updates replace prices.json, and a price the repo changes is not taken for the user's
+        newer = self.shipped_prices(src, **{"claude-opus-5-5": {"input": 3, "output": 15, "cache_read": 0.3,
+                                                                  "cache_write_5m": 3.75, "cache_write_1h": 6}})
+        start.update_prices(src, dest)
+        self.assertEqual(read(os.path.join(dest, "prices.json")), newer)
+        self.assertEqual({k: v for k, v in read(os.path.join(dest, "prices.local.json")).items() if k != "_note"}, local)
+
+    def test_an_old_spanish_currency_block_is_kept_under_its_new_name(self):
+        import start
+        src, dest = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "data")
+        old = self.shipped_prices(dest)
+        del old["_currency"]
+        old["_moneda"] = {"por_defecto": "EUR", "eur_por_usd": 0.93, "fecha": "2026-01-01"}
+        with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        self.shipped_prices(src)
+        start.update_prices(src, dest)
+        self.assertEqual(read(os.path.join(dest, "prices.local.json"))["_currency"],
+                         {"default": "EUR", "eur_per_usd": 0.93, "date": "2026-01-01"})
+
+    def test_a_broken_prices_file_is_replaced_and_not_migrated(self):
+        import start
+        src, dest = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "data")
+        os.makedirs(dest)
+        with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
+            f.write("{oops")
+        new = self.shipped_prices(src)
+        start.update_prices(src, dest)
+        self.assertEqual(read(os.path.join(dest, "prices.json")), new)
+        self.assertEqual([k for k in read(os.path.join(dest, "prices.local.json")) if k != "_note"], [])
+
+    def test_install_updates_prices_and_keeps_the_local_ones(self):
+        dest = os.path.join(self.env["LOCALAPPDATA"], "tokenometro") if os.name == "nt" \
+            else os.path.join(self.home, ".local", "share", "tokenometro")
+        os.makedirs(dest)
+        with open(os.path.join(dest, "prices.json"), "w", encoding="utf-8") as f:
+            json.dump({"claude-opus-5-5": {"input": 4.5}}, f)
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(read(os.path.join(dest, "prices.json")), read(os.path.join(ROOT, "prices.json")))
+        self.assertEqual(read(os.path.join(dest, "prices.local.json"))["claude-opus-5-5"], {"input": 4.5})
 
 
 if __name__ == "__main__":

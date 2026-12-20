@@ -67,8 +67,7 @@ def stop(d, port):
 
 
 def sync(src, dest):
-    """Plugin mode: keep the code in dest up to date; prices are the user's, only seeded once.
-    Returns True if tracker.py changed."""
+    """Plugin mode: keep the code and the shipped prices in dest up to date. Returns True if tracker.py changed."""
     os.makedirs(dest, exist_ok=True)
     changed = False
     for f in CODE:
@@ -76,9 +75,56 @@ def sync(src, dest):
         if os.path.isfile(s) and not (os.path.isfile(d) and filecmp.cmp(s, d, shallow=False)):
             copy(s, d)
             changed = changed or f == "tracker.py"
-    if not os.path.exists(os.path.join(dest, "prices.json")):
-        copy(os.path.join(src, "prices.json"), os.path.join(dest, "prices.json"))
+    update_prices(src, dest)
     return changed
+
+
+LOCAL_NOTE = ("Your own prices: they win over prices.json, which is replaced on every update. Give only what differs, "
+              "e.g. {\"claude-opus-5-5\": {\"input\": 4.5}} or {\"_currency\": {\"eur_per_usd\": 0.95}}. "
+              "Restart Tokenometro after editing.")
+OLD_CURRENCY = {"por_defecto": "default", "eur_por_usd": "eur_per_usd", "fecha": "date"}
+
+
+def _user_changes(old, new):
+    """What an older, possibly hand-edited prices.json has that the new one doesn't: whole entries it alone has and,
+    in shared entries, the fields whose value differs. Notes are documentation, not prices."""
+    if "_moneda" in old and "_currency" not in old:
+        old = dict(old, _currency={OLD_CURRENCY.get(k, k): v for k, v in old["_moneda"].items()})
+    out = {}
+    for k, v in old.items():
+        if k in ("_note", "_moneda", "_sources") or v == new.get(k):
+            continue
+        if isinstance(v, dict) and isinstance(new.get(k), dict):
+            diff = {f: x for f, x in v.items() if f != "_note" and new[k].get(f) != x}
+            if diff:
+                out[k] = diff
+        else:
+            out[k] = v
+    return out
+
+
+def update_prices(src, dest):
+    """prices.json belongs to the repo and is replaced on every update; the user's own prices live in
+    prices.local.json, which always wins. The first time (no prices.local.json yet), whatever the installed
+    prices.json has that differs from the new one is taken for a hand edit and moved there, so nothing is lost."""
+    s, d, local = (os.path.join(src, "prices.json"), os.path.join(dest, "prices.json"),
+                   os.path.join(dest, "prices.local.json"))
+    if not os.path.exists(local):
+        mine = {}
+        try:
+            with open(d, encoding="utf-8") as f:
+                old = json.load(f)
+            with open(s, encoding="utf-8") as f:
+                mine = _user_changes(old, json.load(f)) if isinstance(old, dict) else {}
+        except (OSError, ValueError):
+            pass  # nothing installed yet, or unreadable: there is nothing of the user's to keep
+        tmp = f"{local}.tmp{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict({"_note": LOCAL_NOTE}, **mine), f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, local)
+    if os.path.isfile(s) and not (os.path.isfile(d) and filecmp.cmp(s, d, shallow=False)):
+        copy(s, d)
 
 
 def copy(s, d):

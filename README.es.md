@@ -187,13 +187,21 @@ Siguen valiendo los nombres en castellano de versiones anteriores (`clientes.jso
 
 Precio por millón de tokens en dólares (tarifa API oficial) de cada modelo actual y de los anteriores (Fable, Mythos, Opus, Sonnet y Haiku): entrada, salida, lectura de caché y escritura de caché a 5 minutos y a 1 hora. Se busca el nombre dentro del id del modelo y gana el más largo, así que `claude-opus-5` no se confunde con `claude-opus-5-5` y valen los prefijos de Bedrock o Vertex. `_default` se usa con modelos que no estén en la lista. Revísalo cuando Anthropic cambie precios o saque modelos.
 
+`prices.json` es del tokenómetro y se sustituye en cada actualización, para que te lleguen los modelos nuevos y los cambios de precio. Tus precios van en `prices.local.json`, a su lado: gana siempre, campo a campo, así que pon solo lo que cambie:
+
+```json
+{"claude-opus-5-5": {"input": 4.5}, "_currency": {"eur_per_usd": 0.95}}
+```
+
+Al actualizar desde una versión sin `prices.local.json`, lo que hubieras cambiado en `prices.json` pasa ahí solo.
+
 `_currency` controla los euros:
 
 ```json
 "_currency": {"default": "EUR", "eur_per_usd": 0.91, "date": "2026-11-19"}
 ```
 
-El tipo de cambio se actualiza a mano: el tokenómetro no lo descarga. Si al actualizar desde una versión anterior tu `prices.json` no tiene `_currency`, el panel solo ofrecerá dólares; cópialo del repo.
+El tipo de cambio se actualiza a mano, en `prices.local.json`: el tokenómetro no lo descarga.
 
 ### Variables de entorno
 
@@ -232,10 +240,10 @@ python3 ~/.local/share/tokenometro/start.py --restart
 
 - **El panel no abre.** Se levanta con cada sesión de Claude Code; para levantarlo a mano: `python3 ~/.local/share/tokenometro/start.py`. Si sigue sin responder, mira `tracker.log` en la misma carpeta. Si otro programa usa el puerto 7878, define `TOKENOMETRO_PORT` y vuelve a instalar.
 - **No sale «Tu plan».** Necesita una lectura del uso del plan: activa `statusline.py` (ver [Uso del plan](#uso-del-plan-5-horas-y-semana)) y manda un mensaje en Claude Code.
-- **«N modelo(s) sin precio».** Hay un modelo en tus logs que no está en `prices.json` y se valora a `_default`. Añádelo a `prices.json` y reinicia.
+- **«N modelo(s) sin precio».** Hay un modelo en tus logs que no está en `prices.json` y se valora a `_default`. Añádelo a `prices.local.json` y reinicia.
 - **«N fichero(s) no se pudieron ingerir» / `ingest error:` en `tracker.log`.** La base de datos rechazó un transcript; el panel muestra un aviso rojo con el primer fichero y el error. No se pierde nada: esos ficheros se reintentan en cada refresco y sus datos faltan en el panel hasta que funcione. Lo habitual es un `usage.db` escrito por otra versión de Tokenómetro: actualiza a la última versión o borra `usage.db` para que se reconstruya desde tus logs.
 - **Las cifras no cuadran con mi factura.** Con suscripción pagas el plan, no estos importes; con la API, mira [qué significa «€ eq.»](#qué-significa--eq).
-- **He editado `clients.json` o `prices.json` y no cambia nada.** Reinicia: `python3 ~/.local/share/tokenometro/start.py --restart`.
+- **He editado `clients.json` o `prices.local.json` y no cambia nada.** Reinicia: `python3 ~/.local/share/tokenometro/start.py --restart`.
 
 ## Ficheros
 
