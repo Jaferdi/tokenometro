@@ -61,6 +61,20 @@ def ours_alone(h):
     return ours(h) and "|" not in h["command"]
 
 
+def prune_backups(keep=3):
+    """Keep only the newest backups of settings.json: one per install would pile up in ~/.claude forever."""
+    d, base = os.path.dirname(SETTINGS), os.path.basename(SETTINGS) + ".bak-tokenometro-"
+    try:
+        olds = sorted(f for f in os.listdir(d) if f.startswith(base))
+    except OSError:
+        return
+    for f in olds[:-keep]:
+        try:
+            os.remove(os.path.join(d, f))
+        except OSError:
+            pass
+
+
 def edit_settings(mode, with_status):
     """mode add|remove. Returns "statusline-taken" if the user already has another statusLine."""
     if mode == "remove" and not os.path.exists(SETTINGS):
@@ -71,6 +85,7 @@ def edit_settings(mode, with_status):
         with open(SETTINGS, encoding="utf-8") as f:
             s = json.load(f)
         shutil.copy2(SETTINGS, SETTINGS + ".bak-tokenometro-" + time.strftime("%Y%m%d%H%M%S"))
+        prune_backups()
     if not isinstance(s, dict):
         raise ValueError("settings.json is not a JSON object")
     hook, status = commands()

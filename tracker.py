@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import urllib.request
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -93,8 +94,10 @@ CTX_LIMIT = 300_000  # if autoCompactWindow is set in settings.json, the recomme
 LIVE_MIN = 20
 COST_WARN = float(_env("COST_WARN", "50"))
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # reentrant: maybe_ingest holds it and calls ingest()
 _last_ingest = 0.0
+_ingest_errors = []  # (path, error) of the files the database rejected in the last ingest
+_ingest_warned = set()  # failures already printed to stderr, so a repeated retry does not spam it
 
 
 # Spanish names (clientes.json, clientes/proyectos/corte/etiquetas) are still read for existing setups.
@@ -188,8 +191,13 @@ def local(ts):
         return None
 
 
-def connect():
-    con = sqlite3.connect(DB, timeout=30)
+_schema = {"db": None, "version": None}  # schema already created/migrated in this process, per database file
+_schema_lock = threading.Lock()
+
+
+def _ensure_schema(con):
+    """Create the tables and migrate old databases. Idempotent; connect() runs it only when the schema is new to
+    this process or somewhere else changed it (PRAGMA schema_version moves with any DDL)."""
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(
         """
@@ -229,6 +237,20 @@ def connect():
     con.execute("CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY, at TEXT, day TEXT, prev TEXT, backup TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, day TEXT, impact REAL)")
+    con.execute("CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS auto_applied(id TEXT PRIMARY KEY, day TEXT, verdict TEXT)")
+    con.commit()
+
+
+def connect():
+    con = sqlite3.connect(DB, timeout=30)
+    ver = con.execute("PRAGMA schema_version").fetchone()[0]
+    if _schema["db"] != DB or _schema["version"] != ver:
+        with _schema_lock:  # checked again inside: two threads connecting at once must not both migrate
+            ver = con.execute("PRAGMA schema_version").fetchone()[0]
+            if _schema["db"] != DB or _schema["version"] != ver:
+                _ensure_schema(con)
+                _schema["db"], _schema["version"] = DB, con.execute("PRAGMA schema_version").fetchone()[0]
     return con
 
 
@@ -316,13 +338,13 @@ def shape_parts(shape):
 def _handle(con, d, sub=False):
     t = d.get("type")
     if t == "custom-title":
-        con.execute("INSERT OR REPLACE INTO titles VALUES(?,?)", (d.get("sessionId"), d.get("customTitle")))
+        con.execute("INSERT OR REPLACE INTO titles(session, title) VALUES(?,?)", (d.get("sessionId"), d.get("customTitle")))
         return
     if t == "api-request-shape":
         if sub or not d.get("sessionId"):
             return  # subagents carry their own, smaller set; the session's fixed cost is the main one
         system, parts, deferred = shape_parts(d.get("shape") or {})
-        con.execute("INSERT OR REPLACE INTO shapes VALUES(?,?,?,?,?,?)",
+        con.execute("INSERT OR REPLACE INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) VALUES(?,?,?,?,?,?)",
                     (d["sessionId"], d.get("timestamp") or "", system, sum(parts.values()), deferred, json.dumps(parts)))
         return
     ts = d.get("timestamp") or ""
@@ -334,7 +356,7 @@ def _handle(con, d, sub=False):
     cl = client_of(cwd)
     side = 1 if d.get("isSidechain") else 0
     if t == "system" and d.get("subtype") == "compact_boundary":
-        con.execute("INSERT OR IGNORE INTO compacts VALUES(?,?,?)", (d.get("uuid"), day, session))
+        con.execute("INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)", (d.get("uuid"), day, session))
         return
     msg = d.get("message") or {}
     if t == "assistant":
@@ -380,7 +402,8 @@ def _handle(con, d, sub=False):
                 text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             s = text.lstrip()
             if s and not s.startswith(("<command-", "<local-command", "<system-reminder", "<task-notification", "Caveat:")):
-                con.execute("INSERT OR IGNORE INTO prompts VALUES(?,?,?,?,?)", (d.get("uuid"), day, session, cl, len(text)))
+                con.execute("INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars) VALUES(?,?,?,?,?)",
+                            (d.get("uuid"), day, session, cl, len(text)))
 
 
 HEAD_BYTES = 256
@@ -389,7 +412,8 @@ BATCH_LINES = 5000
 
 def _ingest_file(con, path, off, size, head):
     """Read complete lines from off, committing every BATCH_LINES so the write lock is never held for long.
-    The offset only advances together with what was saved, so a database error just retries later."""
+    The offset only advances together with what was saved, so a database error just retries later; a database
+    error is returned to the caller so ingest() can report it instead of dropping the file in silence."""
     n = 0
     sub = os.sep + "subagents" + os.sep in path
     try:
@@ -420,19 +444,20 @@ def _ingest_file(con, path, off, size, head):
                     pending = 0
         con.execute("INSERT OR REPLACE INTO files(path, offset, size, head) VALUES(?,?,?,?)", (path, off, size, head))
         con.commit()
-    except sqlite3.Error:
+    except sqlite3.Error as e:
         con.rollback()
+        return 0, str(e) or e.__class__.__name__
     except OSError:
         pass
-    return n
+    return n, None
 
 
 def ingest():
-    global _last_ingest
+    global _last_ingest, _ingest_errors
     with _lock:
         con = connect()
         known = {p: (o, h) for p, o, h in con.execute("SELECT path, offset, head FROM files")}
-        n_lines = 0
+        n_lines, errors = 0, []
         for root, _dirs, files in (w for d in PROJECTS_DIRS for w in os.walk(d)):
             for fn in files:
                 if not fn.endswith(".jsonl"):
@@ -450,12 +475,39 @@ def ingest():
                 # transcripts only grow; if it shrank or its start changed, it was rewritten: read it again
                 if size < off or (old_head and head[: len(old_head)] != bytes(old_head)):
                     off = 0
-                n_lines += _ingest_file(con, path, off, size, head)
+                n, err = _ingest_file(con, path, off, size, head)
+                if err:
+                    errors.append((path, err))
+                else:
+                    n_lines += n
+        _ingest_errors = errors
+        # warn once per file and error (a retry of the same failure stays quiet), grouping identical errors in one line
+        new = [e for e in errors if e not in _ingest_warned]
+        _ingest_warned.update(new)
+        _ingest_warned.intersection_update(errors)  # a failure that went away warns again if it comes back
+        grouped = {}
+        for path, err in new:
+            grouped.setdefault(err, []).append(path)
+        for err, paths in grouped.items():
+            more = f" (+{len(paths) - 1} more)" if len(paths) > 1 else ""
+            print(f"ingest error: {paths[0]}: {err}{more}", file=sys.stderr)
         if n_lines or not _last_ingest:
             reclassify(con)
         con.close()
         _last_ingest = time.time()
         return n_lines
+
+
+def maybe_ingest(max_age):
+    """Ingest only if the last one is older than max_age. The panel's refresh and the background loop both call
+    this, so the transcripts are not scanned twice in a row; the age is checked again under the lock so two
+    callers at once do not both scan."""
+    if time.time() - _last_ingest < max_age:
+        return 0
+    with _lock:
+        if time.time() - _last_ingest < max_age:
+            return 0
+        return ingest()
 
 
 def backfill():
@@ -776,8 +828,7 @@ def pace(con, C, cw_, ca_, now=None):
 
 
 def data(days, client, cut=CUT_DEFAULT):
-    if time.time() - _last_ingest > 20:
-        ingest()
+    maybe_ingest(20)
     con = connect()
     prices = load_prices()
     C = cost_expr(prices)
@@ -912,6 +963,8 @@ def data(days, client, cut=CUT_DEFAULT):
     res["live"] = sorted(live, key=lambda x: x["ts"], reverse=True)
     res["today_hours"] = q(con, f"SELECT hour, SUM({C}) cost FROM msgs WHERE day=?{cw_} GROUP BY hour", [today] + ca_)
     res["limits"] = {"ctx": CTX_LIMIT, "cost_warn": COST_WARN, "live_min": LIVE_MIN}
+    res["ingest_errors"] = {"n": len(_ingest_errors), "file": os.path.basename(_ingest_errors[0][0]) if _ingest_errors else "",
+                            "error": _ingest_errors[0][1] if _ingest_errors else ""}
 
     res["branches"] = branches(con, w, a, C)
     res["fixed"] = fixed_cost(con, w, a, T, res["kpi_range"]["cost"])
@@ -925,6 +978,7 @@ def data(days, client, cut=CUT_DEFAULT):
                 error_loops_rec(con, w, a, C), claude_md_rec(res["fixed"]), reread_rec(con, w, a, chain)):
         if rec:
             res["recs"].append(rec)
+    res["recs"].extend(dynamic_recs(con, w, a, C, T))
 
     ids = [x["session"] for x in res["sessions"]]
     if ids:
@@ -956,8 +1010,10 @@ def data(days, client, cut=CUT_DEFAULT):
     res["currency"] = currency()
     res["update"] = update_info()
     res["lang"] = lang()
+    res["auto_apply"] = auto_apply_on(con)
     attach_history(con, res["recs"])
     attach_applied(con, res["recs"])
+    attach_benchmark(con, res["recs"])
     rf = recs_file_path()
     res["recs_file"] = "~" + rf[len(HOME):] if rf.startswith(HOME + os.sep) else rf
     con.close()
@@ -1649,7 +1705,7 @@ def apply_rec(rid):
                     _dig(s, k, v, "set")
             backup = change_settings(fn)
             now = datetime.now()
-            con.execute("INSERT INTO applied VALUES(?,?,?,?,?)",
+            con.execute("INSERT INTO applied(id, at, day, prev, backup) VALUES(?,?,?,?,?)",
                         (rid, now.isoformat(timespec="seconds"), now.strftime("%Y-%m-%d"), json.dumps(prev), backup))
             con.commit()
         finally:
@@ -1681,6 +1737,7 @@ def undo_rec(rid):
 def attach_applied(con, recs):
     """Mark what can be applied with one click and, for what was, compare its metric before and after that day."""
     done = {r["id"]: r for r in q(con, "SELECT id, day FROM applied")}
+    auto = {r["id"] for r in q(con, "SELECT id FROM auto_applied")}
     for x in recs:
         a = done.get(x["id"])
         x["can_apply"] = x["id"] in APPLY and not a and x["status"] == "todo"
@@ -1690,7 +1747,173 @@ def attach_applied(con, recs):
             m = q(con, """SELECT AVG(CASE WHEN day < ? THEN metric END) before, AVG(CASE WHEN day >= ? THEN metric END) after,
                 SUM(day >= ?) days FROM recs_hist WHERE id=? AND day >= date(?, '-14 days')""",
                   [a["day"], a["day"], a["day"], x["id"], a["day"]])[0]
-            x["applied"] = {"day": a["day"], "before": m["before"], "after": m["after"], "days": m["days"] or 0}
+            x["applied"] = {"day": a["day"], "before": m["before"], "after": m["after"], "days": m["days"] or 0,
+                            "auto": x["id"] in auto}
+
+
+BENCH_DAYS, BENCH_WINDOW, BENCH_MARGIN = 7, 14, 25  # snapshots needed to judge, baseline days, % that counts as a change
+
+
+def _benchmark(before, after, days, day=None, unit="money"):
+    """Benchmark of an applied improvement: the mean before the change against the mean since. Lower is better for
+    every card; a change of BENCH_MARGIN % or more counts as better or worse, and until BENCH_DAYS snapshots it is
+    still measuring. unit: 'money' (the card's impact), 'percent' or 'rate' (per day)."""
+    pct = 100 * (after - before) / before if (after is not None and before) else None
+    if after is None or before is None:
+        v = "nobase"
+    elif days < BENCH_DAYS:
+        v = "waiting"
+    elif not before:
+        v = "same" if not after else "worse"
+    else:
+        v = "better" if pct <= -BENCH_MARGIN else "worse" if pct >= BENCH_MARGIN else "same"
+    return {"before": before, "after": after, "pct": pct, "days": days, "verdict": v, "unit": unit, "day": day}
+
+
+def benchmark_text(bm):
+    """One line for a benchmark: «12,30 $ → 4,10 $ (-67%) · funciona». Shared by the card, the improvements file
+    and the weekly digest."""
+    unit = bm.get("unit") or "money"
+    fmt = (lambda v: money(v, 2)) if unit == "money" else \
+          (lambda v: fnum(v, 1) + "%") if unit == "percent" else (lambda v: fnum(v, 1) + tr("/day", "/día"))
+    parts = []
+    if bm.get("before") is not None and bm.get("after") is not None:
+        pct = bm.get("pct")
+        parts.append(f"{fmt(bm['before'])} → {fmt(bm['after'])}"
+                     + ("" if pct is None else f" ({'+' if pct > 0 else ''}{fnum(pct, 0)}%)"))
+    elif bm.get("after") is not None:
+        parts.append(tr(f"{fmt(bm['after'])} after the change", f"{fmt(bm['after'])} después del cambio"))
+    words = {"waiting": tr(f"measuring: {bm.get('days', 0)} of {BENCH_DAYS} day(s)", f"midiendo: {bm.get('days', 0)} de {BENCH_DAYS} día(s)"),
+             "better": tr("working", "funciona"), "same": tr("no clear change", "sin cambio claro"),
+             "worse": tr("not improving", "no mejora"), "nobase": tr("no data from before the change", "sin datos de antes del cambio")}
+    parts.append(words.get(bm.get("verdict"), ""))
+    return " · ".join(p for p in parts if p)
+
+
+def _bench_rows(rows, day=None):
+    """Benchmark of a card from its [(day, status, impact)] snapshots. day: the change day (None: first day of the
+    current run of applied snapshots). None if there is nothing to compare: not applied or no data since."""
+    if not day:
+        for d, st, _imp in reversed(rows):
+            if st not in ("warn", "ok"):
+                break
+            day = d
+    after = [imp for d, _st, imp in rows if day and d >= day and imp is not None]
+    if not (day and after):
+        return None
+    lo = (date.fromisoformat(day) - timedelta(days=BENCH_WINDOW)).isoformat()
+    before = [imp for d, _st, imp in rows if lo <= d < day and imp is not None]
+    return _benchmark(sum(before) / len(before) if before else None, sum(after) / len(after), len(after), day, "money")
+
+
+def attach_benchmark(con, recs):
+    """Automatic benchmark of every applied card (status «applied»): the mean of the card's impact (the money it
+    says is being wasted) in the BENCH_WINDOW days before the change against the days since, from the daily
+    snapshots that snapshot_recs() saves. The change day is the day it was applied from the dashboard, or the first
+    day of the current run of applied snapshots. Cards that measure their own benchmark (gaps, reads) bring it set.
+    Nothing to configure: the verdict (measuring / working / no clear change / not improving) comes from the data."""
+    hist = {}
+    for rid, day, st, impact in con.execute("SELECT id, day, status, impact FROM recs_hist ORDER BY day"):
+        hist.setdefault(rid, []).append((day, st, impact))
+    for x in recs:
+        if "benchmark" not in x:
+            x["benchmark"] = None
+        if x["benchmark"] is None and x["status"] in ("warn", "ok"):
+            x["benchmark"] = _bench_rows(hist.get(x["id"]) or [], (x.get("applied") or {}).get("day"))
+    for x in recs:
+        if x.get("benchmark"):
+            x["benchmark"]["text"] = benchmark_text(x["benchmark"])
+    return recs
+
+
+def _pref(con, key, default=None):
+    row = con.execute("SELECT value FROM prefs WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def auto_apply_on(con=None):
+    """Autopilot, off by default. TOKENOMETRO_AUTO_APPLY=1 (or true/yes/on) turns it on for a fresh database;
+    from then on the dashboard switch (stored in prefs) decides."""
+    default = "1" if _env("AUTO_APPLY", "0").strip().lower() in ("1", "true", "yes", "on") else "0"
+    if con is None:
+        con = connect()
+        try:
+            return _pref(con, "auto_apply", default) == "1"
+        finally:
+            con.close()
+    return _pref(con, "auto_apply", default) == "1"
+
+
+def set_auto_apply(v):
+    """Dashboard switch for the autopilot: '1' or '0'."""
+    v = str(v).strip().lower()
+    if v not in ("0", "1", "true", "false", "on", "off"):
+        raise ValueError("auto_apply must be 1 or 0")
+    on = "1" if v in ("1", "true", "on") else "0"
+    con = connect()
+    try:
+        con.execute("INSERT OR REPLACE INTO prefs(key, value) VALUES('auto_apply', ?)", (on,))
+        con.commit()
+    finally:
+        con.close()
+    return on == "1"
+
+
+def auto_apply(recs=None):
+    """Autopilot (opt-in): applies by itself the one-click improvements that already passed the study filter and
+    benchmarks them. One experiment at a time: nothing new is applied while something was applied in the last
+    BENCH_DAYS days. When the benchmark is in, what improved is kept and what did not (same or worse) is undone
+    with undo_rec() and not tried again; undoing one by hand is respected too. Returns what it did in this pass."""
+    if not auto_apply_on():
+        return []
+    if recs is None:
+        recs = data(7, ALL)["recs"]
+    actions = []
+    con = connect()
+    try:
+        done = q(con, "SELECT id, day, verdict FROM auto_applied")
+        by = {x["id"]: x for x in recs}
+        for a in done:
+            if a["verdict"] is not None:
+                continue
+            if not con.execute("SELECT 1 FROM applied WHERE id=?", (a["id"],)).fetchone():
+                # undone by hand: respect it and do not try again
+                con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
+                con.commit()
+                continue
+            bm = (by.get(a["id"]) or {}).get("benchmark") or {}
+            if bm.get("verdict") == "better":
+                con.execute("UPDATE auto_applied SET verdict='kept' WHERE id=?", (a["id"],))
+                con.commit()
+            elif bm.get("verdict") in ("worse", "same") and bm.get("days", 0) >= BENCH_DAYS:
+                con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
+                con.commit()
+                undo_rec(a["id"])
+                actions.append("undo:" + a["id"])
+        cut = (date.today() - timedelta(days=BENCH_DAYS)).isoformat()
+        if con.execute("SELECT 1 FROM applied WHERE day > ? LIMIT 1", (cut,)).fetchone():
+            return actions
+        tried = {r[0] for r in con.execute("SELECT id FROM auto_applied WHERE verdict='undone'")}
+        cand = [x for x in recs if x.get("can_apply") and x.get("stage") == "shown" and x["id"] not in tried]
+        if not cand:
+            return actions
+        pick = max(cand, key=lambda x: x.get("impact") or 0)
+        con.execute("INSERT OR REPLACE INTO auto_applied(id, day, verdict) VALUES(?,?,NULL)",
+                    (pick["id"], date.today().isoformat()))
+        con.commit()
+    finally:
+        con.close()
+    try:
+        apply_rec(pick["id"])
+    except Exception as e:  # a broken settings.json must not wedge the autopilot: remember it and move on
+        con = connect()
+        con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (pick["id"],))
+        con.commit()
+        con.close()
+        print(f"auto-apply error ({pick['id']}): {e}", file=sys.stderr)
+        return actions + ["error:" + pick["id"]]
+    actions.append("apply:" + pick["id"])
+    return actions
 
 
 def session_detail(sid):
@@ -1772,8 +1995,10 @@ def read_config():
             except OSError:
                 continue
             m = re.search(r"^model:\s*(\S+)", head, re.M)
-            if m and "opus" in m.group(1):
-                cfg["opus_plugin_agents"].append(f"{name}:{os.path.basename(f)[:-3]}")
+            base = os.path.basename(f)[:-3]
+            # an agent that already has its ~/.claude/agents/<name>-sonnet.md copy needs nothing done
+            if m and "opus" in m.group(1) and not os.path.exists(os.path.join(CLAUDE_HOME, "agents", base + "-sonnet.md")):
+                cfg["opus_plugin_agents"].append(f"{name}:{base}")
     try:
         cfg["read_rule"] = "offset" in read_head(os.path.join(CLAUDE_HOME, "CLAUDE.md"), -1)
     except OSError:
@@ -1921,7 +2146,7 @@ def plan_info(con, C, tot, live):
         start, pct = reset - span[kind], float(lim.get("percentUsed") or 0)
         at_cost = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ? AND ts <= ?", [iso(start), iso(at) + "Z"])[0]["c"]
         try:
-            con.execute("INSERT OR IGNORE INTO plan_hist VALUES(?,?,?,?)", [iso(at), kind, pct, at_cost])
+            con.execute("INSERT OR IGNORE INTO plan_hist(at, kind, pct, cost) VALUES(?,?,?,?)", [iso(at), kind, pct, at_cost])
             con.commit()
         except sqlite3.OperationalError:
             pass  # database busy (long first ingest): this reading is stored next time
@@ -1977,7 +2202,10 @@ def write_recs_file(recs, kpi):
         imp = f" · ≈{money(x['impact'], 0)}" if x.get("impact") else ""
         lines += [f"## {n}. {x['title']} · {st[x['status']]}{imp}", "",
                   f"- **{tr('Evidence', 'Qué he visto')}:** {x['evidence']}", f"- **{tr('What to do', 'Qué hacer')}:** {x['action']}",
-                  f"- **{tr('How to check', 'Cómo comprobarlo')}:** {x['verify']}", f"- **{tr('Trade-off', 'Contrapartida')}:** {x['tradeoff']}"]
+                  f"- **{tr('How to check', 'Cómo comprobarlo')}:** {x['verify']}"]
+        if x.get("benchmark"):
+            lines.append(f"- **Benchmark:** {x['benchmark']['text']}")
+        lines.append(f"- **{tr('Trade-off', 'Contrapartida')}:** {x['tradeoff']}")
         for t in x.get("tools") or []:
             lines.append(f"- **{tr('With', 'Con qué')}:** {t['n']} ({t['k']}): {t['why']} · {t['cost']}")
         if x.get("prompt"):
@@ -2012,13 +2240,17 @@ def digest(monday, as_json=False):
             LEFT JOIN titles t ON t.session=m.session WHERE m.day >= ? AND m.day <= ? GROUP BY m.session ORDER BY cost DESC LIMIT 5""", a)
         br = branches(con, w, a, C)[:5]
         fx = fixed_cost(con, w, a, T, now_["c"])
-        st = {}
-        for d, rid, status in con.execute("SELECT day, id, status FROM recs_hist WHERE day <= ? ORDER BY day", [sun.isoformat()]):
+        st, rh = {}, {}
+        for d, rid, status, impact in con.execute("SELECT day, id, status, impact FROM recs_hist WHERE day <= ? ORDER BY day",
+                                                  [sun.isoformat()]):
             st.setdefault(rid, {})["after" if d >= monday.isoformat() else "before"] = status
+            rh.setdefault(rid, []).append((d, status, impact))
         models = q(con, f"SELECT model, SUM({C}) cost FROM msgs WHERE {w} GROUP BY model", a)
     finally:
         con.close()
     changed = [(rid, v) for rid, v in st.items() if v.get("after") and v.get("after") != v.get("before")]
+    bench = [(rid, bm) for rid, rows in rh.items() if rows[-1][1] in ("warn", "ok")
+             for bm in [_bench_rows(rows)] if bm]
     miss = unpriced(models, prices)
     if as_json:
         return json.dumps({
@@ -2030,6 +2262,9 @@ def digest(monday, as_json=False):
             "branches": [{"branch": r["branch"], "task": r["task"], "repos": r["repos"], "cost_usd": round(r["cost"] or 0, 4)} for r in br],
             "fixed_cost": {"tokens": fx["base"], "cost_usd": round(fx["cost"], 4), "share_pct": round(fx["share"], 1)} if fx["measured"] else None,
             "recommendations_changed": [{"id": rid, "before": v.get("before"), "after": v["after"]} for rid, v in changed],
+            "improvements_benchmark": [{"id": rid, "verdict": bm["verdict"], "before_usd": round(bm["before"], 4) if bm["before"] is not None else None,
+                                         "after_usd": round(bm["after"], 4), "change_pct": round(bm["pct"], 1) if bm["pct"] is not None else None,
+                                         "days": bm["days"], "since": bm["day"]} for rid, bm in bench],
             "unpriced_models": [m["model"] for m in miss],
         }, ensure_ascii=False, indent=2) + "\n"
     diff = now_["c"] - before["c"]
@@ -2053,6 +2288,9 @@ def digest(monday, as_json=False):
     if changed:
         L += [tr("## Recommendations that changed", "## Recomendaciones que cambiaron"), ""]
         L += [f"- {rid}: {names.get(v.get('before'), '-')} → {names.get(v['after'], v['after'])}" for rid, v in changed] + [""]
+    if bench:
+        L += [tr("## Improvements benchmark", "## Benchmark de las mejoras"), ""]
+        L += [f"- {rid}: {benchmark_text(bm)}" for rid, bm in bench] + [""]
     if miss:
         L += [tr("## Models without a price", "## Modelos sin precio"), ""]
         L += [tr(f"- {m['model']}: valued at _default; add it to prices.json.", f"- {m['model']}: valorado a _default; añádelo a prices.json.")
@@ -2084,11 +2322,12 @@ def snapshot_recs():
     r = data(7, ALL)
     con = connect()
     day = datetime.now().strftime("%Y-%m-%d")
-    con.executemany("INSERT OR REPLACE INTO recs_hist VALUES(?,?,?,?,?)",
+    con.executemany("INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric) VALUES(?,?,?,?,?)",
                     [(day, x["id"], x["status"], x["impact"], x.get("metric")) for x in r["recs"]])
     con.commit()
     con.close()
     write_recs_file(r["recs"], r["kpi_range"])
+    auto_apply(r["recs"])
 
 
 STUDY_DAYS, STUDY_SESSIONS, STUDY_SHARE, STUDY_FLOOR, STUDY_CAP = 3, 3, 0.01, 0.25, 2.0
@@ -2149,7 +2388,7 @@ def dismiss_rec(rid):
     con = connect()
     try:
         row = con.execute("SELECT impact FROM recs_hist WHERE id=? ORDER BY day DESC LIMIT 1", (rid,)).fetchone()
-        con.execute("INSERT OR REPLACE INTO dismissed VALUES (?, ?, ?)",
+        con.execute("INSERT OR REPLACE INTO dismissed(id, day, impact) VALUES (?, ?, ?)",
                     (rid, date.today().isoformat(), row[0] if row else None))
         con.commit()
     finally:
@@ -2268,39 +2507,46 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
     gaps, gcost = pauses(w, a)
     hook_ts = seen_since(con, "gap_hook", cfg["gap_hook"])
     if hook_ts:
-        # The hook doesn't stop pauses, it stops paying for them: what counts is the weekly cost of pauses after
-        # it compared with the four weeks before. Judged after a full week, so one bad day doesn't decide it.
+        # The hook doesn't stop pauses, it stops paying for them: what counts is the share of the spend that goes to
+        # pauses after it compared with the four weeks before. Dollars per week mislead when total spend changes a lot.
         on = local(hook_ts)
         hook_day = on.strftime("%Y-%m-%d")
         days_on = (datetime.now(timezone.utc) - on).total_seconds() / 86400
         n_after, c_after = pauses("ts >= ?", [hook_ts])
+        tot_after = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ?", [hook_ts])[0]["c"]
+        share_after = c_after / tot_after if tot_after else 0.0
         first = local(con.execute("SELECT MIN(ts) FROM msgs WHERE sidechain=0").fetchone()[0] or hook_ts)
         span = min(28.0, (on - first).total_seconds() / 86400)
         frm = (on - timedelta(days=span)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         _, c_before = pauses("ts >= ? AND ts < ?", [frm, hook_ts]) if span >= 1 else (0, 0.0)
-        wk_after = c_after / max(days_on, 1) * 7
-        wk_before = c_before / span * 7 if span >= 1 else 0.0
-        good = wk_after <= max(wk_before * 0.5, 0.5)
+        tot_before = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ? AND ts < ?",
+                       [frm, hook_ts])[0]["c"] if span >= 1 else 0.0
+        share_before = c_before / tot_before if tot_before else 0.0
+        pct = lambda share: fnum(100 * share, 1 if share < 0.1 else 0) + "%"
+        # under half of before's share, or already negligible (1 % of the spend)
+        good = share_after <= max(share_before * 0.5, 0.01)
         ready = (on + timedelta(days=7)).strftime("%Y-%m-%d")
         status = "ok" if days_on >= 7 and good else "warn"
         if days_on < 7:
-            verdict = tr(f"It will count as working on {ready} if the weekly cost of pauses stays under half of before "
-                         f"(or under {money(0.5, 2)}).",
-                         f"Se dará por funcionando el {ready} si el coste semanal de las pausas queda por debajo de la mitad "
-                         f"que antes (o de {money(0.5, 2)}).")
+            verdict = tr(f"It will count as working on {ready} if pauses weigh less than half of what they weighed in "
+                         f"your spend before (or under 1 %).",
+                         f"Se dará por funcionando el {ready} si las pausas pesan menos de la mitad que antes en tu gasto "
+                         f"(o por debajo del 1 %).")
         elif good:
-            verdict = tr("Working: pauses now cost less than half of before.",
-                         "Funciona: las pausas cuestan ahora menos de la mitad que antes.")
+            verdict = tr("Working: pauses are now less than half of what they weighed in your spend before.",
+                         "Funciona: las pausas pesan ahora menos de la mitad en tu gasto que antes.")
         else:
             verdict = tr("Still high: when the warning shows, save the state and /clear instead of resending.",
                          "Sigue alto: cuando salte el aviso, guarda el estado y haz /clear en vez de reenviar.")
-        evidence = tr(f"Hook on since {hook_day}. Since then, {n_after} pause(s) over 1 h cost {money(c_after, 1)} "
-                      f"({money(wk_after, 1)}/week; before, {money(wk_before, 1)}/week). {verdict}",
+        evidence = tr(f"Hook on since {hook_day}. Since then, {n_after} pause(s) over 1 h cost {money(c_after, 1)}, "
+                      f"{pct(share_after)} of your spend; before the hook they were {pct(share_before)}. {verdict}",
                       f"Hook puesto desde el {hook_day}. Desde entonces, {n_after} pausa(s) de más de 1 h costaron "
-                      f"{money(c_after, 1)} ({money(wk_after, 1)}/semana; antes, {money(wk_before, 1)}/semana). {verdict}")
+                      f"{money(c_after, 1)}, el {pct(share_after)} de tu gasto; antes del hook eran el {pct(share_before)}. {verdict}")
         metric, label, impact = n_after, tr("pauses since the hook", "pausas desde el hook"), c_after
+        bench = _benchmark(100 * share_before if (tot_before and span >= 1) else None, 100 * share_after,
+                           int(days_on), hook_day, "percent")
     else:
-        status, metric, label, impact = "todo", gaps, tr("pauses over 1 h", "pausas de más de 1 h"), gcost
+        status, metric, label, impact, bench = "todo", gaps, tr("pauses over 1 h", "pausas de más de 1 h"), gcost, None
         evidence = tr(f"{gaps} time(s) you resumed a session after more than 1 h idle. The cache had expired, so the first reply had to "
                       f"save the whole conversation again: {money(gcost, 1)}.",
                       f"{gaps} vez(es) retomaste una sesión tras más de 1 h parada. La caché había caducado, así que la primera respuesta "
@@ -2308,7 +2554,7 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
     if gaps or hook_ts:
         recs.append({
             "id": "gaps", "title": tr("Pauses over 1 h make the cache expire", "Las pausas de más de 1 h hacen caducar la caché"),
-            "status": status, "impact": impact,
+            "status": status, "impact": impact, "benchmark": bench,
             "impact_note": tr("measured: cache write of the first turn after each pause",
                               "medido: escritura de caché del primer turno tras cada pausa"),
             "confidence": tr("high", "alta"),
@@ -2317,8 +2563,8 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
                          "Resuming a huge session the next day is the most expensive case.",
                          "Antes de irte (comida, reunión, fin del día): /compact, o guarda el estado en memoria y al volver /clear. "
                          "Retomar una sesión enorme al día siguiente es lo más caro."),
-            "verify": tr("A week after adding the hook, the weekly cost of pauses is under half of the four weeks before.",
-                         "Una semana después de poner el hook, el coste semanal de las pausas queda en menos de la mitad que en las "
+            "verify": tr("A week after adding the hook, pauses weigh under half in your weekly spend compared with the four weeks before.",
+                         "Una semana después de poner el hook, las pausas pesan en el gasto semanal menos de la mitad que en las "
                          "cuatro semanas anteriores."),
             "tradeoff": tr("None to speak of; /clear requires leaving the state written down.",
                            "Ninguna relevante; /clear exige dejar el estado apuntado."),
@@ -2351,16 +2597,19 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
         by_type[t] = by_type.get(t, 0) + (x["cost"] or 0)
     if cfg["subagent_model"] and (by_type or cfg["opus_plugin_agents"]):
         tot = sum(by_type.values())
+        pending = cfg["opus_plugin_agents"][:6]
+        listing = ", ".join(pending)
+        cost_line = (tr(f"Since {cut}: ", f"Desde el {cut}: ")
+                     + ", ".join(f"{t} {money(c, 1)}" for t, c in sorted(by_type.items(), key=lambda x: -x[1]))
+                     + ". ") if by_type else ""
         recs.append({
             "id": "opus-agents", "title": tr("Helper agents still use Opus, the priciest model", "Hay subagentes que siguen usando Opus, el modelo más caro"),
             "status": "todo" if by_type else "info", "impact": tot * 0.5,
             "impact_note": tr("Sonnet costs half of Opus (prices.json)", "Sonnet cuesta la mitad que Opus (prices.json)"),
             "confidence": tr("medium", "media"),
-            "evidence": ((tr(f"Since {cut}: ", f"Desde el {cut}: ") + ", ".join(f"{t} {money(c, 1)}" for t, c in sorted(by_type.items(), key=lambda x: -x[1]))
-                         + ". ") if by_type else "") +
-                        tr(f"These agents set model: opus in their own definition, which overrides CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ",
-                           f"Estos agentes fijan model: opus en su definición, lo que anula CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ")
-                        + ", ".join(cfg["opus_plugin_agents"][:6]) + ".",
+            "evidence": cost_line + (tr(f"These agents set model: opus in their own definition, which overrides CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ",
+                                        f"Estos agentes fijan model: opus en su definición, lo que anula CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ")
+                                     + listing + "." if pending else ""),
             "action": tr("Do not edit the plugin cache (it is overwritten on update). Either ask in the global CLAUDE.md to pass "
                          "model: sonnet when launching those agents, or copy the agent to ~/.claude/agents/ with model: sonnet and use the copy.",
                          "No editar la caché del plugin (se pisa al actualizar). O bien pedir en el CLAUDE.md global que al lanzar "
@@ -2376,14 +2625,25 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
                        "why": tr("a copy with model: sonnet is not overwritten when the plugin updates",
                                  "una copia con model: sonnet no se pisa al actualizar el plugin"),
                        "cost": tr("half per call", "la mitad por llamada")}],
-            "prompt": tr("Copy these agents to ~/.claude/agents/ from the latest version of the plugin cache: "
-                         + ", ".join(cfg["opus_plugin_agents"][:6]) + ". In each copy change model: opus to "
-                         "model: sonnet in the frontmatter and add the suffix -sonnet to the name. Do not touch the plugin cache. "
-                         "Then add a line to ~/.claude/CLAUDE.md so the -sonnet copies are used unless I ask for Opus, and tell me how to invoke them.",
-                         "Copia a ~/.claude/agents/ estos agentes desde la última versión de la caché de plugins: "
-                         + ", ".join(cfg["opus_plugin_agents"][:6]) + ". En cada copia cambia en el frontmatter model: opus por "
-                         "model: sonnet y añade el sufijo -sonnet al name. No toques la caché del plugin. Después añade una "
-                         "línea a ~/.claude/CLAUDE.md para que se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas."),
+            "prompt": (tr("Copy these agents to ~/.claude/agents/ from the latest version of the plugin cache: "
+                          + listing + ". In each copy change model: opus to "
+                          "model: sonnet in the frontmatter and add the suffix -sonnet to the name. Do not touch the plugin cache. "
+                          "Then add a line to ~/.claude/CLAUDE.md so the -sonnet copies are used unless I ask for Opus, and tell me how to invoke them.",
+                          "Copia a ~/.claude/agents/ estos agentes desde la última versión de la caché de plugins: "
+                          + listing + ". En cada copia cambia en el frontmatter model: opus por "
+                          "model: sonnet y añade el sufijo -sonnet al name. No toques la caché del plugin. Después añade una "
+                          "línea a ~/.claude/CLAUDE.md para que se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas.")
+                       if pending else
+                       tr("These subagents spent Opus since " + cut + ": " + ", ".join(sorted(by_type)) + ". Find each one's "
+                          "definition (plugin cache or ~/.claude/agents/). Without editing the plugin cache, copy the ones "
+                          "that set model: opus to ~/.claude/agents/ with model: sonnet and a -sonnet suffix in the name "
+                          "(skip those that already have a -sonnet copy), then add a line to ~/.claude/CLAUDE.md so the "
+                          "-sonnet copies are used unless I ask for Opus, and tell me how to invoke them.",
+                          "Estos subagentes gastaron Opus desde el " + cut + ": " + ", ".join(sorted(by_type)) + ". Busca la "
+                          "definición de cada uno (caché de plugins o ~/.claude/agents/). Sin tocar la caché del plugin, copia "
+                          "a ~/.claude/agents/ los que fijan model: opus con model: sonnet y el sufijo -sonnet en el name "
+                          "(salta los que ya tengan copia -sonnet) y después añade una línea a ~/.claude/CLAUDE.md para que "
+                          "se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas.")),
         })
 
     # 3b) No default model for subagents: they inherit the main one, often Opus
@@ -2426,7 +2686,8 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
     guard_ts = seen_since(con, "read_guard", cfg["read_guard"])
     big_after = q(con, f"""SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}
                            AND msg_id IN (SELECT id FROM msgs WHERE ts >= ?)""", list(a) + [guard_ts])[0]["n"] if guard_ts else 0
-    if rr or big["n"]:
+    # With the hook on the card stays even with nothing big in the period: it then says that the hook works.
+    if rr or big["n"] or guard_ts:
         rep_tok = sum(x["ch"] for x in rr) / 4
         ex = rr[0] if rr else None
         guard_day = local(guard_ts).strftime("%Y-%m-%d") if guard_ts else None
@@ -2447,22 +2708,34 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
         else:
             action = tr("Nothing to do: your hook already stops whole-file reads. Keep using Grep and offset/limit.",
                         "Nada que hacer: tu hook ya corta las lecturas enteras. Sigue con Grep y offset/limit.")
+        if guard_ts and not big["n"] and not rr:
+            evidence = tr(f"Read hook on since {guard_day}: no read of over ~10K tokens since then, so it works.",
+                          f"Hook sobre Read puesto desde el {guard_day}: ninguna lectura de más de ~10K tokens desde entonces, así que funciona.")
+        else:
+            evidence = tr((f"Read hook on since {guard_day}: {big_after} read(s) of over ~10K tokens since then. " if guard_ts else "")
+                          + f"{big['n']} read(s) of over ~10K tokens (~{fmt_tok(big['ch']/4)} in total); each one stays in the conversation and is resent on every reply. "
+                          f"{len(rr)} large file(s) were read several times in the same session (~{fmt_tok(rep_tok)})"
+                          + (f", e.g. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
+                          + (" The read-by-range rule is already in your global CLAUDE.md and it still happens." if cfg["read_rule"] and not guard_ts else ""),
+                          (f"Hook sobre Read puesto desde el {guard_day}: desde entonces, {big_after} lectura(s) de más de ~10K tokens. " if guard_ts else "")
+                          + f"{big['n']} lectura(s) de más de ~10K tokens (~{fmt_tok(big['ch']/4)} en total); cada una se queda en la conversación y se reenvía en cada respuesta. "
+                          f"{len(rr)} fichero(s) grandes se leyeron varias veces en la misma sesión (~{fmt_tok(rep_tok)})"
+                          + (f", p. ej. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
+                          + (" La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." if cfg["read_rule"] and not guard_ts else ""))
+        bench = None
+        if guard_ts:  # big reads per day in the week before the hook against the days since
+            days_on = (datetime.now(timezone.utc) - local(guard_ts)).total_seconds() / 86400
+            lo = (date.fromisoformat(guard_day) - timedelta(days=7)).isoformat()
+            n_before = q(con, f"""SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}
+                                  AND day >= ? AND day < ?""", list(a) + [lo, guard_day])[0]["n"]
+            bench = _benchmark(n_before / 7.0, big_after / max(days_on, 1.0), int(days_on), guard_day, "rate")
         recs.append({
             "id": "reads", "title": tr("Reading whole files fills the context", "Leer ficheros enteros llena el contexto"),
-            "status": status, "impact": None,
+            "status": status, "impact": None, "benchmark": bench,
             "impact_note": tr("cannot be converted to money exactly: it fills the context and brings compaction forward",
                               "no se puede pasar a dinero con exactitud: llena el contexto y adelanta la compactación"),
             "confidence": tr("high", "alta"),
-            "evidence": tr((f"Read hook on since {guard_day}: {big_after} read(s) of over ~10K tokens since then. " if guard_ts else "")
-                           + f"{big['n']} read(s) of over ~10K tokens (~{fmt_tok(big['ch']/4)} in total); each one stays in the conversation and is resent on every reply. "
-                           f"{len(rr)} large file(s) were read several times in the same session (~{fmt_tok(rep_tok)})"
-                           + (f", e.g. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
-                           + (" The read-by-range rule is already in your global CLAUDE.md and it still happens." if cfg["read_rule"] and not guard_ts else ""),
-                           (f"Hook sobre Read puesto desde el {guard_day}: desde entonces, {big_after} lectura(s) de más de ~10K tokens. " if guard_ts else "")
-                           + f"{big['n']} lectura(s) de más de ~10K tokens (~{fmt_tok(big['ch']/4)} en total); cada una se queda en la conversación y se reenvía en cada respuesta. "
-                           f"{len(rr)} fichero(s) grandes se leyeron varias veces en la misma sesión (~{fmt_tok(rep_tok)})"
-                           + (f", p. ej. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
-                           + (" La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." if cfg["read_rule"] and not guard_ts else "")),
+            "evidence": evidence,
             "action": action,
             "verify": tr("«Calls that returned the most text» no longer has Reads of over 10K tokens.",
                          "«Llamadas que más texto devolvieron» deja de tener Read de más de 10K tokens."),
@@ -2545,6 +2818,113 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
         })
 
     return sorted(recs, key=lambda x: ({"todo": 0, "warn": 1, "info": 2, "ok": 3}[x["status"]], -(x["impact"] or 0)))
+
+
+DYN_MIN_TURNS, DYN_RATIO, DYN_FLOOR, DYN_MAX = 20, 1.5, 0.5, 3
+
+
+def dynamic_recs(con, w, a, C, T):
+    """Dynamic findings: instead of a fixed list of rules, this scans the user's own data for slices (project,
+    branch, client) whose cost per main turn stands out against the rest, names the cost component behind the gap
+    and benchmarks the slice (the last BENCH_DAYS days against the 21 before). Which cards appear depends on the
+    data and changes as the data changes. The id is stable per slice, so the study filter, the history, the
+    benchmark and «Not for me» work as with any other card."""
+    total = q(con, f"""SELECT COUNT(*) turns, COALESCE(SUM({C}),0) cost, COALESCE(SUM({T['inp']}),0) inp,
+        COALESCE(SUM({T['cw']}),0) cw, COALESCE(SUM({T['cr']}),0) cr, COALESCE(SUM({T['out']}),0) out
+        FROM msgs WHERE sidechain=0 AND {w}""", a)[0]
+    if not total["turns"] or not total["cost"]:
+        return []
+    dims = (("project", "project", tr("project", "el proyecto")),
+            ("branch", "COALESCE(branch, '')", tr("branch", "la rama")),
+            ("client", "client", tr("client", "el cliente")))
+    cand = []
+    for dim, expr, label in dims:
+        rows = q(con, f"""SELECT {expr} seg, COUNT(*) turns, SUM({C}) cost, SUM({T['inp']}) inp, SUM({T['cw']}) cw,
+            SUM({T['cr']}) cr, SUM({T['out']}) out, COUNT(DISTINCT session) sessions, COUNT(DISTINCT day) days
+            FROM msgs WHERE sidechain=0 AND {w} GROUP BY 1""", a)
+        for r in rows:
+            raw = r["seg"]
+            if (dim == "branch" and (not raw or raw == "HEAD")) or (dim == "client" and raw == OTHERS):
+                continue
+            rest = total["turns"] - r["turns"]
+            if r["turns"] < DYN_MIN_TURNS or rest < DYN_MIN_TURNS:
+                continue
+            cpt = (r["cost"] or 0) / r["turns"]
+            rest_cpt = (total["cost"] - (r["cost"] or 0)) / rest
+            if rest_cpt <= 0 or cpt < rest_cpt * DYN_RATIO:
+                continue
+            excess = (cpt - rest_cpt) * r["turns"]
+            if excess < DYN_FLOOR:
+                continue
+            ex = {k: ((r[k] or 0) / r["turns"] - (total[k] - (r[k] or 0)) / rest) * r["turns"]
+                  for k in ("inp", "cw", "cr", "out")}
+            comp = max(ex, key=lambda k: ex[k])
+            cand.append({"dim": dim, "expr": expr, "raw": raw, "label": label, "r": r, "turns": r["turns"], "cpt": cpt,
+                         "rest_cpt": rest_cpt, "excess": excess, "comp": comp, "comp_excess": ex[comp]})
+    cand.sort(key=lambda c: -c["excess"])
+    picked = []
+    for c in cand:
+        if len(picked) >= DYN_MAX:
+            break
+        # the same sessions seen through another dimension: one card is enough
+        if any(p["turns"] == c["turns"] and abs(p["excess"] - c["excess"]) <= 0.02 * p["excess"] for p in picked):
+            continue
+        picked.append(c)
+    today = date.today()
+    week_ago, month_ago = (today - timedelta(days=BENCH_DAYS)).isoformat(), (today - timedelta(days=4 * BENCH_DAYS)).isoformat()
+    comps = {"inp": tr("uncached input", "entrada sin caché"), "cw": tr("cache writes", "escrituras de caché"),
+             "cr": tr("cache reads", "lecturas de caché"), "out": tr("output", "salida")}
+    actions = {
+        "cw": tr("Shorter sessions and fewer changes mid-session there: /clear between tasks and keep the model, MCP "
+                 "servers and CLAUDE.md stable so the cache is not rewritten.",
+                 "Sesiones más cortas y menos cambios a mitad de sesión ahí: /clear entre tareas y mantén estables el "
+                 "modelo, los servidores MCP y CLAUDE.md para que no se reescriba la caché."),
+        "cr": tr("The conversations there get big: /compact or /clear earlier, and read files by ranges.",
+                 "Ahí las conversaciones se hacen grandes: /compact o /clear antes y lee los ficheros por rangos."),
+        "out": tr("Answers there are long: ask for shorter answers and check how much of it is thinking.",
+                  "Ahí las respuestas son largas: pide respuestas más cortas y mira cuánto es thinking."),
+        "inp": tr("There is a lot of new uncached text: reuse context and keep the prompt prefix stable so it hits the cache.",
+                  "Ahí hay mucho texto nuevo sin caché: reutiliza contexto y mantén estable el prefijo para que entre en caché."),
+    }
+    out = []
+    for c in picked:
+        r, raw = c["r"], c["raw"]
+        name = short_path(raw) if c["dim"] == "project" else raw
+        ratio = c["cpt"] / c["rest_cpt"]
+        br = {af: (n, co) for af, n, co in con.execute(f"""SELECT CASE WHEN day >= ? THEN 1 ELSE 0 END af, COUNT(*), SUM({C})
+            FROM msgs WHERE sidechain=0 AND day >= ? AND day <= ? AND {c['expr']} = ? GROUP BY 1""",
+            [week_ago, month_ago, today.isoformat(), raw])}
+        b, af = br.get(0), br.get(1)
+        bm = _benchmark(b[1] / b[0] if b and b[0] else None, af[1] / af[0] if af and af[0] else None,
+                        BENCH_DAYS, week_ago, "money")
+        share = 100 * c["excess"] / total["cost"]
+        out.append({
+            "id": "dyn-%08x" % (zlib.crc32((c["dim"] + ":" + raw).encode("utf-8")) & 0xffffffff),
+            "title": tr(f"{fnum(ratio, 1)}× more per turn in {c['label']} {name}",
+                        f"{fnum(ratio, 1)}× más por turno en {c['label']} {name}"),
+            "status": "todo", "impact": c["excess"], "benchmark": bm,
+            "impact_note": tr("excess over the cost per turn of the rest, in the period",
+                              "exceso sobre el coste por turno del resto, en el periodo"),
+            "confidence": tr("medium: automatic scan of your data", "media: escaneo automático de tus datos"),
+            "evidence": tr(f"{r['turns']} main turn(s) in {name} cost {money(r['cost'], 2)} ({money(c['cpt'], 2)} per turn); "
+                           f"the rest cost {money(c['rest_cpt'], 2)} per turn. Most of the gap is {comps[c['comp']]}: "
+                           f"{money(c['comp_excess'], 2)} more in the period. Excess in total: ≈{money(c['excess'], 2)} "
+                           f"({fnum(share, 0)}% of the period's cost).",
+                           f"{r['turns']} turno(s) principal(es) en {name} costaron {money(r['cost'], 2)} ({money(c['cpt'], 2)} por turno); "
+                           f"el resto costó {money(c['rest_cpt'], 2)} por turno. La mayor parte de la diferencia es {comps[c['comp']]}: "
+                           f"{money(c['comp_excess'], 2)} más en el periodo. Exceso total: ≈{money(c['excess'], 2)} "
+                           f"({fnum(share, 0)}% del coste del periodo)."),
+            "action": actions[c["comp"]],
+            "verify": tr("Its cost per turn gets close to the rest and this card disappears.",
+                         "Su coste por turno se acerca al del resto y esta tarjeta desaparece."),
+            "tradeoff": tr("Work there may be longer or harder: a higher cost per turn is not always waste.",
+                           "Puede que ahí el trabajo sea más largo o difícil: más coste por turno no siempre es desperdicio."),
+            "metric": round(c["cpt"], 2), "metric_money": True,
+            "metric_label": tr("per main turn", "por turno principal"),
+            "sample": {"sessions": r["sessions"], "days": r["days"]},
+            "tools": [], "prompt": "",
+        })
+    return out
 
 
 def fmt_tok(n):
@@ -2764,6 +3144,10 @@ th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-off
 .rec .hist{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 8px;font-size:12px;color:var(--mut)}
 .rec .hist .sq{display:inline-flex;gap:3px;flex:none}.rec .hist>span:last-child{flex:1;min-width:0}.rec .hist i{width:9px;height:9px;border-radius:2px;background:var(--line)}
 .rec .hist i.h-todo{background:var(--f)}.rec .hist i.h-warn{background:var(--a)}.rec .hist i.h-ok{background:var(--b)}.rec .hist i.h-info{background:var(--c)}
+.rec .bench{margin:0 0 8px;font-size:12px;color:var(--mut)}.rec .bench b{font-weight:600;color:var(--fg)}
+.rec .bench.b-better{color:color-mix(in srgb,var(--b) 72%,var(--fg))}.rec .bench.b-worse{color:color-mix(in srgb,var(--f) 72%,var(--fg))}
+#s-recs h2 label.auto{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font:500 12px var(--fb);color:var(--mut);cursor:pointer;white-space:nowrap}
+#s-recs h2 label.auto input{accent-color:var(--a);margin:0}
 .rec dd.tools{display:flex;flex-direction:column;gap:3px}.rec dd.tools b{font-weight:600}.rec dd.tools em{font-style:normal;color:var(--mut);font-size:12px}
 .rec div.pr{margin-top:10px;border:1px solid var(--line);border-radius:10px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--mut)}
 .rec div.pr code{font-size:11.5px;color:var(--fg,inherit);overflow-wrap:anywhere}.rec div.pr .cp,.rec div.pr .ap{flex:none}
@@ -2827,7 +3211,7 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="plan_note"></p></section>
 <section class="card wide" id="s-summary"><h2 data-i18n="summary">Period summary</h2><div class="kpis" id="kpis"></div>
 <p class="note"><span id="eqn"></span> <span data-i18n="eq_rest"></span></p></section>
-<section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span></h2><div class="recs" id="recs"></div><div id="recs_more"></div>
+<section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span><label class="auto" data-i18n-title="auto_apply_tip"><input type="checkbox" id="autoap"><span data-i18n="auto_apply">Autopilot</span></label></h2><div class="recs" id="recs"></div><div id="recs_more"></div>
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="recs_legend"></p></section>
 <section class="card wide" id="s-daily"><h2 data-i18n="daily_title"></h2><div class="leg" id="leg"></div><div id="daily"></div>
 <p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="daily_note"></p></section>
@@ -2859,8 +3243,10 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  plan_nopct:'{n} tokens. The plan % only exists with a subscription (with the API there is no 5 h or weekly limit) and Claude Code only gives it to the statusLine and plugins: enable statusline.py (see README) or the sub-meter plugin and the % and the estimated cap will show up here.',
  plan_src:'Your plan usage (from {src}, read at {at})',plan_ago:', {t} ago',five_h:'5 hours',week:'Week',
  eta:'At the current pace you reach 100 % on {eta}, before it resets.',noeta:'At the current pace you will not run out before it resets ({reset}).',resets:'resets in {t} ({at})',
- copied:'Copied',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
+ copied:'Copied',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',bm:'Benchmark',bm_tip:'Automatic: average of what the card says you are wasting in the 14 days before the change (the day it was applied or stopped being pending) against the days since, from the daily snapshots. Judged after 7 days; a change of 25 % or more counts as better or worse.',
+ auto_apply:'Autopilot',auto_apply_tip:'Applies by itself the improvements with a one-click fix once they pass the study filter, one at a time. After 7 days, the ones whose benchmark does not improve are undone and not tried again.',applied_auto:'Applied automatically by the autopilot on {d} ({c}).',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
  al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.json to fix it yourself.',
+ al_ingest:'{n} file(s) could not be ingested',al_ingest_tip:'The database rejected the data read from your transcripts (first file: {f}): {e}. Those files are retried on every refresh and their usage is missing from the dashboard until it works.',
  al_unpriced:'Estimated prices for <code>{m}</code>: not in prices.json, so they are valued at the <code>_default</code> price. Add them to prices.json for exact figures.',
  csv_hint:'Monthly report to share or bill: tokens and cost per session or per client.',csv_sessions:'CSV by session',csv_clients:'CSV by client',month_label:'Month of the CSV report',
  load_err:'Could not refresh: is Tokenometro still running? Showing the last data received.',sess_err:'Could not load this session.',retry:'Retry',cut_label:'Cut-off date for before / after',
@@ -2889,8 +3275,10 @@ es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos
  plan_nopct:'{n} tokens. El % del plan solo existe con suscripción (con API no hay límite de 5 h ni semanal) y Claude Code solo se lo da a la statusLine y a los plugins: activa statusline.py (ver README) o el plugin sub-meter y aquí saldrá el % y el techo estimado.',
  plan_src:'Uso de tu plan (dato de {src}, leído a las {at})',plan_ago:', hace {t}',five_h:'5 horas',week:'Semana',
  eta:'Al ritmo actual llegarás al 100 % el {eta}, antes de que se reinicie.',noeta:'Al ritmo actual no lo agotarás antes de que se reinicie ({reset}).',resets:'se reinicia en {t} ({at})',
- copied:'Copiado',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
+ copied:'Copiado',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',bm:'Benchmark',bm_tip:'Automático: media de lo que la tarjeta dice que desperdicias en los 14 días antes del cambio (el día que se aplicó o dejó de estar pendiente) frente a los días desde entonces, según las fotos diarias. Se juzga a los 7 días; un cambio del 25 % o más cuenta como mejora o empeoramiento.',
+ auto_apply:'Piloto automático',auto_apply_tip:'Aplica solo las mejoras con arreglo de un clic cuando pasan el filtro de estudio, de una en una. A los 7 días, las que no mejoran en el benchmark se deshacen y no se vuelven a intentar.',applied_auto:'Aplicada automáticamente por el piloto automático el {d} ({c}).',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
  al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.json para fijarlo tú.',
+ al_ingest:'{n} fichero(s) no se pudieron ingerir',al_ingest_tip:'La base de datos rechazó los datos leídos de tus transcripts (primer fichero: {f}): {e}. Esos ficheros se reintentan en cada refresco y su uso falta en el panel hasta que funcione.',
  al_unpriced:'Precios estimados para <code>{m}</code>: no están en prices.json y se valoran al precio de <code>_default</code>. Añádelos a prices.json para tener cifras exactas.',
  csv_hint:'Informe mensual para compartir o repercutir: tokens y coste por sesión o por cliente.',csv_sessions:'CSV por sesión',csv_clients:'CSV por cliente',month_label:'Mes del informe CSV',
  load_err:'No se pudo actualizar: ¿sigue en marcha Tokenometro? Se muestran los últimos datos recibidos.',sess_err:'No se pudo cargar esta sesión.',retry:'Reintentar',cut_label:'Fecha de corte para antes / después',
@@ -2987,6 +3375,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('.dm,.rs');
 document.addEventListener('click',async e=>{const b=e.target.closest('.cp');if(!b)return;e.preventDefault();e.stopPropagation();
  const x=(RECS[+b.dataset.i]||{}).prompt||'';try{await navigator.clipboard.writeText(x)}catch(_){const a=document.createElement('textarea');a.value=x;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}
  const o=b.textContent;b.textContent=t('copied');b.classList.add('ok');setTimeout(()=>{b.textContent=o;b.classList.remove('ok')},1600)});
+$('autoap').onchange=async e=>{const on=e.target.checked;let res;try{res=await fetch('/api/auto-apply',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:on?'1':'0'})});res=await res.json()}catch(_){res={ok:false}}
+ if(!res.ok){e.target.checked=!on;alert(t('apply_failed')+(res.error?': '+res.error:''));return}
+ load()};
 // daily chart legend: a click shows that cost alone, on its own scale; another click (or "All") shows them all again
 let DSEL=null,DROWS=[],DKEYS=[],SSEL=null,SDRAW=()=>{};
 function legend(el,keys,sel,rows){el.innerHTML=keys.map(k=>'<button type="button" class="lg'+(sel&&sel!=k.k?' off':'')+'" data-k="'+k.k+'" aria-pressed="'+(sel==k.k)+'" title="'+esc(t(sel==k.k?'leg_tip_all':'leg_tip'))+'"><i style="background:'+css(k.c)+'"></i>'+k.n+(sel==k.k?' · '+usd(rows.reduce((a,r)=>a+(r[k.k]||0),0)):'')+'</button>').join('')
@@ -3023,6 +3414,8 @@ function alerts(r){const a=[];
   a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_lit',{n:r.litellm.length})+'</span>')}
  if(r.update){const tip=t('al_update_tip',{c:r.update.current,n:r.update.latest,h:r.update.how});
   a.push('<a class="chip" href="'+esc(r.update.url)+'" target="_blank" rel="noopener" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_update',{n:esc(r.update.latest)})+'</a>')}
+ if(r.ingest_errors&&r.ingest_errors.n){const tip=t('al_ingest_tip',{f:r.ingest_errors.file,e:r.ingest_errors.error});
+  a.push('<span class="chip odd" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_ingest',{n:r.ingest_errors.n})+'</span>')}
  const o=r.pace&&r.pace.odd;if(o){const d=o.day.slice(8,10)+'-'+o.day.slice(5,7),tip=t('odd_tip',{d:d,c:usd(o.cost),x:num(o.ratio,1),m:usd(o.median),s:o.title||(o.session||'').slice(0,8),sc:usd(o.session_cost)});
   a.push('<a class="chip odd" href="#s-sessions" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+esc(t('odd',{d:d}))+'</a>')}
  $('alerts').innerHTML=a.join('')}
@@ -3043,7 +3436,7 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
  const L=r.limits;$('livehint').textContent=t('live_hint',{n:L.live_min});
  {const hm={};r.today_hours.forEach(h=>hm[h.hour]=h.cost);const mx=Math.max(...Object.values(hm),1e-9),nh=new Date().getHours();
   $('spark').className='spark'+(FIRST?' grow':'');$('spark').innerHTML=[...Array(24)].map((_,h)=>{const v=hm[h]||0;return '<i class="'+(h==nh?'now':v?'':'z')+'" style="height:'+Math.max(3,100*v/mx)+'%;animation-delay:'+(h*25)+'ms" title="'+t('h_title',{h:String(h).padStart(2,'0'),v:usd(v)})+'"></i>'}).join('')}
- $('pulse').classList.toggle('on',r.live.length>0);plan(r.plan);alerts(r);csvLinks();gauges($('live'),r.live,L);odometer($('odo'),r.kpi_today.cost);
+ $('pulse').classList.toggle('on',r.live.length>0);$('autoap').checked=!!r.auto_apply;plan(r.plan);alerts(r);csvLinks();gauges($('live'),r.live,L);odometer($('odo'),r.kpi_today.cost);
  const tt0=r.kpi_today,k=r.kpi_range;
  $('todaysub').innerHTML=t('today_sub',{tok:tok(tt0.tokens),n:tt0.prompts,c:usd(k.cost)});
  {const p=r.pace;$('pace').innerHTML=p&&p.month>0.01?t('pace',{m:usd(p.month),p:usd(p.proj)})+(p.last_month>0.01?t('pace_last',{l:usd(p.last_month)}):''):''}$('gen').textContent=t('updated',{t:r.generated.slice(11,16)});
@@ -3082,11 +3475,12 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
   const tr=x.trend&&x.trend.m!=null&&x.metric!=null?(x.trend.m==x.metric?t('same_as',{d:dm(x.trend.d)}):(x.trend.m>x.metric?'▼':'▲')+' '+t('trend',{a:fm(x.trend.m),b:fm(x.metric),d:dm(x.trend.d)})):'';
   return '<div class="rec st-'+x.status+(chg?' chg':'')+'"><h3><span>'+esc(x.title)+'<span class="badge">'+(short?t('observing'):stl[x.status])+'</span></span>'+(x.impact?'<span class="imp'+(x.status=='ok'?' mut':'')+'" title="'+esc(x.impact_note)+'">'+(x.status=='ok'?t('before_approx'):'≈')+usd(x.impact)+'</span>':'')+'</h3>'+
   '<div class="hist">'+(hist?'<span class="sq">'+hist+'</span>':'')+'<span>'+esc([x.metric!=null?fm(x.metric_money?x.metric*CUR.rate:x.metric)+' '+x.metric_label:'',since,tr,short?t('short_sample',{n:x.sample_days}):''].filter(Boolean).join(' · ')||t('hist_start'))+'</span></div>'+
+  (x.benchmark?'<div class="bench b-'+esc(x.benchmark.verdict)+'" title="'+esc(t('bm_tip'))+'"><b>'+t('bm')+'</b> '+esc(x.benchmark.text)+'</div>':'')+
   '<dl><dt>'+t('evidence')+'</dt><dd>'+esc(x.evidence)+'</dd><dt>'+t('what_to_do')+'</dt><dd>'+esc(x.action)+'</dd>'+
   ((x.tools||[]).length?'<dt>'+t('with_')+'</dt><dd class="tools">'+x.tools.map(o=>'<span><b>'+esc(o.n)+'</b> <em>'+esc(o.k)+'</em> '+esc(o.why)+' <em>· '+esc(o.cost)+'</em></span>').join('')+'</dd>':'')+
   '<dt>'+t('check')+'</dt><dd>'+esc(x.verify)+'</dd></dl>'+
   (x.can_apply?'<div class="pr ap-row"><span>'+t('apply_hint',{c:'<code>'+esc(x.change)+'</code>'})+'</span><button type="button" class="ap" data-id="'+esc(x.id)+'">'+t('apply')+'</button></div>':'')+
-  (x.applied?'<div class="pr ap-row"><span>'+t('applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:fm(x.metric_money?x.applied.before*CUR.rate:x.applied.before),b:fm(x.metric_money?x.applied.after*CUR.rate:x.applied.after),n:x.applied.days}):' '+t('applied_wait'))+'</span><button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button></div>':'')+
+  (x.applied?'<div class="pr ap-row"><span>'+t(x.applied.auto?'applied_auto':'applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:fm(x.metric_money?x.applied.before*CUR.rate:x.applied.before),b:fm(x.metric_money?x.applied.after*CUR.rate:x.applied.after),n:x.applied.days}):' '+t('applied_wait'))+'</span><button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button></div>':'')+
   (x.prompt?'<div class="pr"><span>'+t('prompt_for')+' <code>'+esc(FILE)+'</code></span><button type="button" class="cp" data-i="'+ix+'">'+t('copy_prompt')+'</button></div>':'')+
   '<details data-k="d-'+x.id+'"'+(openK.has('d-'+x.id)?' open':'')+'><summary>'+t('tradeoff_h')+'</summary><dl><dt>'+t('tradeoff')+'</dt><dd>'+esc(x.tradeoff)+'</dd>'+(x.impact_note?'<dt>'+t('calc')+'</dt><dd>'+esc(x.impact_note)+'</dd>':'')+'<dt>'+t('confidence')+'</dt><dd>'+esc(x.confidence)+'</dd></dl></details>'+(x.status=='todo'?'<button type="button" class="dm" data-id="'+esc(x.id)+'" title="'+esc(t('dismiss_tip'))+'">'+t('dismiss')+'</button>':'')+'</div>'}).join('')||'<p class="mut">'+(ST.length?t('nothing_yet',{n:ST.length}):t('nothing'))+'</p>';
  const mo=(k,h,hint,list,row)=>list.length?'<details class="more" data-k="'+k+'"'+(openK.has(k)?' open':'')+'><summary>'+h+'</summary><p class="mut">'+hint+'</p><ul>'+list.map(row).join('')+'</ul></details>':'';
@@ -3164,7 +3558,8 @@ class H(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not ok or (origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1")):
             return self.send_error(403)
-        act = {"/api/apply": apply_rec, "/api/undo": undo_rec, "/api/dismiss": dismiss_rec, "/api/restore": restore_rec}
+        act = {"/api/apply": apply_rec, "/api/undo": undo_rec, "/api/dismiss": dismiss_rec, "/api/restore": restore_rec,
+               "/api/auto-apply": set_auto_apply}
         if u.path not in act:
             return self.send_error(404)
         try:
@@ -3173,12 +3568,17 @@ class H(BaseHTTPRequestHandler):
             act[u.path](str(rid))
             self._send(json.dumps({"ok": True}), "application/json")
         except (ValueError, OSError, AttributeError) as e:
-            self.send_response(400)
-            b = json.dumps({"ok": False, "error": str(e)}).encode()
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(b)))
-            self.end_headers()
-            self.wfile.write(b)
+            self._json_error(400, str(e))
+        except Exception as e:  # e.g. a database error: answer anyway, so the page shows it instead of hanging
+            self._json_error(500, str(e)[:200])
+
+    def _json_error(self, code, msg):
+        b = json.dumps({"ok": False, "error": msg}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
 
     def do_GET(self):
         if not self._local():
@@ -3287,7 +3687,7 @@ def loop():
     last_snap = 0
     while True:
         try:
-            ingest()
+            maybe_ingest(INGEST_EVERY)  # skips when the panel's refresh just did it
         except Exception as e:
             print("ingest error:", e, file=sys.stderr)
         if time.time() - last_snap > 3600:

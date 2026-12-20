@@ -227,10 +227,22 @@ recs = sorted(tracker.data(7, tracker.ALL)["recs"], key=lambda x: x["impact"] or
 con = tracker.connect()
 for i, x in enumerate(recs):
     for d in range(1 if i == 0 and len(recs) > 1 else 7):
-        con.execute("INSERT OR REPLACE INTO recs_hist VALUES(?,?,?,?,?)",
+        con.execute("INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric) VALUES(?,?,?,?,?)",
                     ((date.today() - timedelta(days=d)).isoformat(), x["id"], x["status"], x["impact"], x.get("metric")))
 con.commit()
 """
+
+
+def child_env(home, port, lang, currency):
+    """Environment for the demo's child processes: a fake ~ on every OS. On Windows expanduser('~') reads
+    USERPROFILE, not HOME; CLAUDE_CONFIG_DIR and the WSL variables would point the tracker at the real folders;
+    and the TOKENOMETRO_* / CLAUDE_TOKENS_* set by the user must not leak into the demo."""
+    drop = ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")
+    env = {k: v for k, v in os.environ.items()
+           if k not in drop and not k.startswith(("CLAUDE_TOKENS_", "TOKENOMETRO_"))}
+    env.update(HOME=home, USERPROFILE=home, TOKENOMETRO_PORT=str(port), TOKENOMETRO_LANG=lang,
+               TOKENOMETRO_CURRENCY=currency)
+    return env
 
 
 def main():
@@ -256,10 +268,7 @@ def main():
         json.dump({}, f)
     n = generate(home)
     plan_reading(app)
-    env = dict(os.environ, HOME=home, TOKENOMETRO_PORT=str(a.port), TOKENOMETRO_LANG=a.lang,
-               TOKENOMETRO_CURRENCY=a.currency)
-    for k in [k for k in env if k.startswith("CLAUDE_TOKENS_")]:
-        del env[k]
+    env = child_env(home, a.port, a.lang, a.currency)
     subprocess.run([sys.executable, os.path.join(app, "tracker.py"), "ingest"], env=env,
                    stdout=subprocess.DEVNULL, check=True)
     subprocess.run([sys.executable, "-c", SEED_HISTORY], env=env, cwd=app, stdout=subprocess.DEVNULL, check=True)
