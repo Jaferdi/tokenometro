@@ -1886,9 +1886,13 @@ def auto_apply(recs=None):
                 con.execute("UPDATE auto_applied SET verdict='kept' WHERE id=?", (a["id"],))
                 con.commit()
             elif bm.get("verdict") in ("worse", "same") and bm.get("days", 0) >= BENCH_DAYS:
+                try:
+                    undo_rec(a["id"])
+                except Exception as e:  # still applied: leave it pending so the next pass tries again, and apply nothing new
+                    print(f"auto-undo error ({a['id']}): {e}", file=sys.stderr)
+                    return actions + ["error:" + a["id"]]
                 con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
                 con.commit()
-                undo_rec(a["id"])
                 actions.append("undo:" + a["id"])
         cut = (date.today() - timedelta(days=BENCH_DAYS)).isoformat()
         if con.execute("SELECT 1 FROM applied WHERE day > ? LIMIT 1", (cut,)).fetchone():
