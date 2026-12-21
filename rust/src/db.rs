@@ -5,7 +5,12 @@ use crate::pyfmt::{val_i, val_s, Obj};
 use rusqlite::types::{Assign, ToSql, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Number of times the schema DDL has actually run (exposed for the schema-cache test).
+#[doc(hidden)]
+pub static ENSURE_SCHEMA_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug)]
 pub enum SqlArg {
@@ -164,6 +169,7 @@ pub fn seen_since(con: &Connection, key: &str, on: bool) -> Result<Option<String
 }
 
 pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
+    ENSURE_SCHEMA_CALLS.fetch_add(1, Ordering::SeqCst);
     let _: String = con
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(err_str)?;

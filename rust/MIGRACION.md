@@ -610,6 +610,12 @@ documento; rama subida a `origin` y jobs `rust` de GitHub Actions en Ubuntu, mac
 - Equivalencia de tests: los 137 casos `test_*` de Python no excluidos tienen una función Rust con el mismo nombre
   y las mismas entradas/comprobaciones (`rust/tests/test_*.rs`), 137 + 7 unitarios = 144 tests en verde. Los 6 casos
   excluidos son los de la migración única de precios 0.7→0.8 descrita en la sección 11.
+  - `test_the_schema_is_checked_once_per_database_and_version` cuenta las DDL con
+    `db::ENSURE_SCHEMA_CALLS` (`AtomicUsize`): 1 tras dos conexiones, 2 cuando otro proceso cambia el esquema y 3
+    tras borrar la base de datos, igual que el contador de `_ensure_schema` de Python.
+  - Los avisos de stderr se capturan con un `Write` inyectado: `ingest::ingest_with` (una sola línea
+    `ingest error: …s.jsonl: boom` en dos ingestas) y `recs::auto_apply_with` (`auto-apply error (ctx)`,
+    `auto-undo error (ctx)` en los tres tests del autopiloto); los envoltorios públicos siguen escribiendo a stderr.
 - CI de GitHub Actions en verde para el commit `abfba4f` (run `50711824362`): `Rust ubuntu-latest`,
   `Rust macos-latest` y `Rust windows-latest`, con `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
   y `cargo test`; en Ubuntu además `extract_page.py --check` y el arnés completo `demo,edge` (3 zonas horarias).

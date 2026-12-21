@@ -634,6 +634,18 @@ pub fn set_auto_apply(app: &App, v: &str) -> Result<bool, String> {
 
 /// Autopilot (opt-in): applies by itself the one-click improvements that passed the study filter and benchmarks them.
 pub fn auto_apply(app: &App, ctx: &Ctx, recs: Option<&[Rec]>) -> Result<Vec<String>, String> {
+    auto_apply_with(app, ctx, recs, &mut std::io::stderr(), &in_apply)
+}
+
+/// Same as auto_apply(), writing the "auto-apply/auto-undo error" warnings to `log` and asking
+/// `has_apply(id)` whether this version can still undo a change (tests capture stderr and drop a change this way).
+pub fn auto_apply_with<W: std::io::Write + ?Sized>(
+    app: &App,
+    ctx: &Ctx,
+    recs: Option<&[Rec]>,
+    log: &mut W,
+    has_apply: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
     if !auto_apply_on(None, app)? {
         return Ok(Vec::new());
     }
@@ -689,14 +701,15 @@ pub fn auto_apply(app: &App, ctx: &Ctx, recs: Option<&[Rec]>) -> Result<Vec<Stri
                 &[s(&id)],
             )?;
         } else if (verdict == "worse" || verdict == "same") && bm_days >= BENCH_DAYS {
-            if !in_apply(&id) {
+            if !has_apply(&id) {
                 // a later version dropped this change, so it can never be undone from here
                 db::exec(
                     &con,
                     "UPDATE auto_applied SET verdict='undone' WHERE id=?",
                     &[s(&id)],
                 )?;
-                eprintln!(
+                let _ = writeln!(
+                    log,
                     "auto-undo error ({}): this version can no longer undo it",
                     id
                 );
@@ -704,7 +717,7 @@ pub fn auto_apply(app: &App, ctx: &Ctx, recs: Option<&[Rec]>) -> Result<Vec<Stri
                 continue;
             }
             if let Err(e) = settings::undo_rec(app, &id) {
-                eprintln!("auto-undo error ({}): {}", id, e);
+                let _ = writeln!(log, "auto-undo error ({}): {}", id, e);
                 actions.push(format!("error:{}", id));
                 failed = true;
                 continue;
@@ -777,7 +790,7 @@ pub fn auto_apply(app: &App, ctx: &Ctx, recs: Option<&[Rec]>) -> Result<Vec<Stri
             "UPDATE auto_applied SET verdict='undone' WHERE id=?",
             &[s(&pick_id)],
         )?;
-        eprintln!("auto-apply error ({}): {}", pick_id, e);
+        let _ = writeln!(log, "auto-apply error ({}): {}", pick_id, e);
         actions.push(format!("error:{}", pick_id));
         return Ok(actions);
     }

@@ -3,12 +3,13 @@ mod support;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use support::*;
 use tokenometro::config::{App, Ctx, ALL};
 use tokenometro::data::{branches_from_commands, data, fixed_cost, task_of};
 use tokenometro::db;
-use tokenometro::ingest::{ingest, input_head, maybe_ingest};
+use tokenometro::ingest::{ingest, ingest_with, input_head, maybe_ingest};
 use tokenometro::paths;
 use tokenometro::prices::{cost_expr, cost_terms, load_prices};
 use tokenometro::pyfmt::*;
@@ -237,9 +238,14 @@ fn test_a_database_error_is_reported_once_and_shown_in_the_panel() {
     )
     .unwrap();
     drop(con);
-    ingest(&app).unwrap();
-    ingest(&app).unwrap();
-    assert_eq!(count_msgs(&app), 0);
+    let mut err = Vec::new();
+    ingest_with(&app, &mut err).unwrap();
+    ingest_with(&app, &mut err).unwrap(); // the retry must not print the same failure again
+    let err_text = String::from_utf8_lossy(&err).into_owned();
+    assert_eq!(count_msgs(&app), 0); // nothing of the rejected file was saved
+    assert_eq!(err_text.matches("ingest error").count(), 1, "{}", err_text);
+    assert!(err_text.contains("s.jsonl"), "{}", err_text);
+    assert!(err_text.contains("boom"), "{}", err_text);
     let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
     assert_eq!(
         (
@@ -289,33 +295,24 @@ fn test_the_schema_is_checked_once_per_database_and_version() {
     let _g = lock();
     let env = Env::new();
     let app = App::new();
+    db::ENSURE_SCHEMA_CALLS.store(0, Ordering::SeqCst);
     for _ in 0..2 {
         drop(db::connect(&app).unwrap());
     }
-    let con = db::connect(&app).unwrap();
-    assert!(db::q(&con, "PRAGMA table_info(msgs)", &[])
-        .unwrap()
-        .iter()
-        .any(|r| str_of(r, "name") == "branch"));
-    drop(con);
-    // another process changing the schema is noticed (and harmless)
+    assert_eq!(db::ENSURE_SCHEMA_CALLS.load(Ordering::SeqCst), 1); // second connection: one PRAGMA schema_version, no DDL
+                                                                   // another process changing the schema (any DDL moves schema_version) is noticed
     let raw = rusqlite::Connection::open(env.app_path("usage.db")).unwrap();
     raw.execute_batch("ALTER TABLE msgs ADD COLUMN extra TEXT")
         .unwrap();
     drop(raw);
     drop(db::connect(&app).unwrap());
-    let con = db::connect(&app).unwrap();
-    let cols: Vec<String> = db::q(&con, "PRAGMA table_info(msgs)", &[])
-        .unwrap()
-        .iter()
-        .map(|r| str_of(r, "name"))
-        .collect();
-    assert!(cols.iter().any(|c| c == "extra") && cols.iter().any(|c| c == "branch"));
-    drop(con);
+    assert_eq!(db::ENSURE_SCHEMA_CALLS.load(Ordering::SeqCst), 2);
+    // a database file that was deleted is created again
     for f in ["usage.db", "usage.db-wal", "usage.db-shm"] {
         std::fs::remove_file(env.app_path(f)).ok();
     }
     let con = db::connect(&app).unwrap();
+    assert_eq!(db::ENSURE_SCHEMA_CALLS.load(Ordering::SeqCst), 3);
     assert!(db::q(
         &con,
         "SELECT name FROM sqlite_master WHERE type='table'",

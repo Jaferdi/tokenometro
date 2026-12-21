@@ -466,11 +466,20 @@ fn walk_jsonl(root: &str, out: &mut Vec<String>) {
 
 /// ingest(): the public entry point that takes the ingest lock.
 pub fn ingest(app: &App) -> Result<i64, String> {
+    ingest_with(app, &mut std::io::stderr())
+}
+
+/// Same as ingest(), writing the "ingest error" warnings to `log` (tests capture stderr this way).
+pub fn ingest_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Result<i64, String> {
     let _g = app.ingest_lock.lock().unwrap();
-    ingest_locked(app)
+    ingest_locked_with(app, log)
 }
 
 pub fn ingest_locked(app: &App) -> Result<i64, String> {
+    ingest_locked_with(app, &mut std::io::stderr())
+}
+
+fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Result<i64, String> {
     let con = db::connect(app)?;
     let known = read_known(&con)?;
     let mut n_lines = 0i64;
@@ -551,7 +560,7 @@ pub fn ingest_locked(app: &App) -> Result<i64, String> {
             } else {
                 String::new()
             };
-            eprintln!("ingest error: {}: {}{}", ps[0], err, more);
+            let _ = writeln!(log, "ingest error: {}: {}{}", ps[0], err, more);
         }
         let need_reclassify = n_lines != 0 || st.last_ingest == 0.0;
         if need_reclassify {
@@ -572,7 +581,7 @@ pub fn maybe_ingest(app: &App, max_age: f64) -> Result<i64, String> {
     if db::_now_epoch() - last < max_age {
         return Ok(0);
     }
-    ingest_locked(app)
+    ingest_locked_with(app, &mut std::io::stderr())
 }
 
 /// glob */<session>/subagents/agent-<id>.meta.json across the projects folders.

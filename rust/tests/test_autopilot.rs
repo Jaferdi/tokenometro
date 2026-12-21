@@ -284,9 +284,20 @@ fn test_an_undo_that_fails_is_not_taken_as_done() {
         ),
         with(&card("subagent-model"), "impact", val_f(8.0)),
     ];
-    assert_eq!(
-        recs::auto_apply(&app, &Ctx::new(), Some(&recs2)).unwrap(),
-        vec!["error:ctx"]
+    let mut err = Vec::new();
+    let actions = recs::auto_apply_with(
+        &app,
+        &Ctx::new(),
+        Some(&recs2),
+        &mut err,
+        &settings::in_apply,
+    )
+    .unwrap();
+    assert_eq!(actions, vec!["error:ctx"]);
+    assert!(
+        String::from_utf8_lossy(&err).contains("auto-undo error (ctx)"),
+        "{}",
+        String::from_utf8_lossy(&err)
     );
     assert_eq!(auto_rows(&app), vec![("ctx".to_string(), None)]);
     assert_eq!(applied_ids(&app), vec!["ctx"]);
@@ -311,23 +322,15 @@ fn test_a_change_that_can_no_longer_be_undone_does_not_block_the_autopilot() {
     let _g = lock();
     let (env, app) = setup();
     pref(&app, true);
-    let con = db::connect(&app).unwrap();
-    db::exec(
-        &con,
-        "INSERT INTO applied(id, at, day, prev, backup) VALUES('gone', ?, ?, '{}', '')",
-        &[db::s("2026-01-01T00:00:00"), db::s(&d(8))],
-    )
-    .unwrap();
-    db::exec(
-        &con,
-        "INSERT INTO auto_applied(id, day, verdict) VALUES('gone', ?, NULL)",
-        &[db::s(&d(8))],
-    )
-    .unwrap();
+    assert_eq!(
+        recs::auto_apply(&app, &Ctx::new(), Some(&[card("ctx")])).unwrap(),
+        vec!["apply:ctx"]
+    );
+    age(&app, "ctx", 8);
     let recs2 = vec![
         with(
             &with(
-                &with(&card("gone"), "status", val_s("warn")),
+                &with(&card("ctx"), "status", val_s("warn")),
                 "can_apply",
                 Value::Bool(false),
             ),
@@ -336,15 +339,24 @@ fn test_a_change_that_can_no_longer_be_undone_does_not_block_the_autopilot() {
         ),
         with(&card("subagent-model"), "impact", val_f(8.0)),
     ];
-    let actions = recs::auto_apply(&app, &Ctx::new(), Some(&recs2)).unwrap();
+    // a later version dropped "ctx" from its APPLY table
+    let has_apply = |id: &str| id != "ctx";
+    let mut err = Vec::new();
+    let actions =
+        recs::auto_apply_with(&app, &Ctx::new(), Some(&recs2), &mut err, &has_apply).unwrap();
     assert_eq!(
         actions,
-        vec!["error:gone".to_string(), "apply:subagent-model".to_string()]
+        vec!["error:ctx".to_string(), "apply:subagent-model".to_string()]
+    );
+    assert!(
+        String::from_utf8_lossy(&err).contains("auto-undo error (ctx)"),
+        "{}",
+        String::from_utf8_lossy(&err)
     );
     assert_eq!(
         auto_rows(&app),
         vec![
-            ("gone".to_string(), Some("undone".to_string())),
+            ("ctx".to_string(), Some("undone".to_string())),
             ("subagent-model".to_string(), None)
         ]
     );
@@ -382,9 +394,20 @@ fn test_a_broken_settings_file_does_not_wedge_the_autopilot() {
     let (env, app) = setup();
     env.write_settings("{oops");
     pref(&app, true);
-    assert_eq!(
-        recs::auto_apply(&app, &Ctx::new(), Some(&[card("ctx")])).unwrap(),
-        vec!["error:ctx"]
+    let mut err = Vec::new();
+    let actions = recs::auto_apply_with(
+        &app,
+        &Ctx::new(),
+        Some(&[card("ctx")]),
+        &mut err,
+        &settings::in_apply,
+    )
+    .unwrap();
+    assert_eq!(actions, vec!["error:ctx"]);
+    assert!(
+        String::from_utf8_lossy(&err).contains("auto-apply error (ctx)"),
+        "{}",
+        String::from_utf8_lossy(&err)
     );
     assert_eq!(
         auto_rows(&app),
