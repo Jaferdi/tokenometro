@@ -1,0 +1,937 @@
+mod support;
+
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use support::*;
+use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::data::{branches_from_commands, data, fixed_cost, task_of};
+use tokenometro::db;
+use tokenometro::ingest::{ingest, input_head, maybe_ingest};
+use tokenometro::paths;
+use tokenometro::prices::{cost_expr, cost_terms, load_prices};
+use tokenometro::pyfmt::*;
+
+fn count_msgs(app: &App) -> i64 {
+    let con = db::connect(app).unwrap();
+    i_of(
+        &db::q(&con, "SELECT COUNT(*) c FROM msgs", &[]).unwrap()[0],
+        "c",
+    )
+}
+
+fn ids(app: &App) -> HashSet<String> {
+    let con = db::connect(app).unwrap();
+    db::q(&con, "SELECT id FROM msgs", &[])
+        .unwrap()
+        .iter()
+        .map(|r| str_of(r, "id"))
+        .collect()
+}
+
+fn model_cost(app: &App, model: &str) -> f64 {
+    let con = db::connect(app).unwrap();
+    let prices = load_prices(&app.paths);
+    let c = cost_expr(&prices);
+    let rows = db::q(
+        &con,
+        &format!("SELECT SUM({}) s FROM msgs WHERE model=?", c),
+        &[db::s(model)],
+    )
+    .unwrap();
+    f_of(&rows[0], "s")
+}
+
+// ---------------------------------------------------------------- PricesTest
+
+const FIELDS: [&str; 5] = [
+    "input",
+    "output",
+    "cache_read",
+    "cache_write_5m",
+    "cache_write_1h",
+];
+
+#[test]
+fn test_every_model_has_every_field() {
+    let _g = lock();
+    let env = Env::new();
+    let prices: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.app_path("prices.json")).unwrap())
+            .unwrap();
+    let mut n = 0;
+    for (name, p) in prices.as_object().unwrap() {
+        if name.starts_with('_') {
+            continue;
+        }
+        for f in FIELDS {
+            let v = p.get(f).and_then(|x| x.as_f64()).unwrap_or(-1.0);
+            assert!(v >= 0.0, "{}.{}", name, f);
+        }
+        n += 1;
+    }
+    assert!(n > 0);
+}
+
+#[test]
+fn test_currency_block() {
+    let _g = lock();
+    let env = Env::new();
+    let prices: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.app_path("prices.json")).unwrap())
+            .unwrap();
+    let c = prices["_currency"].as_object().unwrap();
+    assert!(["USD", "EUR"].contains(&str_of(c, "default").as_str()));
+    assert!(f_of(c, "eur_per_usd") > 0.0);
+}
+
+// ---------------------------------------------------------------- CostTest
+
+#[test]
+fn test_longest_model_name_wins() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+    env.write(
+        "s.jsonl",
+        &[
+            rec_model("claude-opus-5-5", &now, "m1"),
+            rec_model("claude-opus-5", &now, "m2"),
+        ],
+    );
+    ingest(&app).unwrap();
+    let prices = load_prices(&app.paths);
+    assert!(
+        (model_cost(&app, "claude-opus-5-5")
+            - f_of(prices["claude-opus-5-5"].as_object().unwrap(), "input"))
+        .abs()
+            < 1e-9
+    );
+    let five = model_cost(&app, "claude-opus-5");
+    assert!((five - f_of(prices["claude-opus-5"].as_object().unwrap(), "input")).abs() < 1e-9);
+    assert!((model_cost(&app, "claude-opus-5-5") - 4.0).abs() < 1e-9);
+}
+
+fn rec_model(model: &str, ts: &str, mid: &str) -> String {
+    record("s1", ts, mid, model, 1_000_000, 0, 0, "/work/demo")
+}
+
+#[test]
+fn test_unknown_model_uses_default() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+    env.write("s.jsonl", &[rec_model("some-future-model", &now, "m1")]);
+    ingest(&app).unwrap();
+    let prices = load_prices(&app.paths);
+    let default = prices["_default"].as_object().unwrap();
+    assert!((model_cost(&app, "some-future-model") - f_of(default, "input")).abs() < 1e-9);
+}
+
+#[test]
+fn test_money_converts_only_for_display() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let _ = env;
+    let mut ctx = Ctx::new();
+    assert!(ctx.money(&app, 10.0, 0).contains('$'));
+    let rate = tokenometro::prices::currency_cfg(&app.paths).0;
+    ctx.set_currency("EUR", &app);
+    assert!(ctx.money(&app, 10.0, 0).contains('€'));
+    assert!(ctx.money(&app, 10.0, 0).starts_with(&pf(10.0 * rate, 0)));
+    assert!((model_cost(&app, "claude-opus-5-5")).abs() < 1e-12);
+}
+
+// ---------------------------------------------------------------- IngestTest
+
+#[test]
+fn test_partial_line_waits_for_its_end() {
+    let _g = lock();
+    let env = Env::new();
+    let ts = "2026-11-25T09:00:00.000Z";
+    let mut content = rec("s1", ts, "m1");
+    content.push('\n');
+    content.push_str("{\"type\":\"assistant\",\"sessionId\":\"s1\"");
+    std::fs::create_dir_all(env.proj()).unwrap();
+    std::fs::write(std::path::Path::new(&env.proj()).join("s.jsonl"), &content).unwrap();
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(count_msgs(&app), 1);
+    env.write("s.jsonl", &[rec("s1", ts, "m1"), rec("s1", ts, "m2")]);
+    ingest(&app).unwrap();
+    assert_eq!(count_msgs(&app), 2);
+}
+
+#[test]
+fn test_type_first_and_spaces() {
+    let _g = lock();
+    let env = Env::new();
+    let ts = "2026-11-25T09:00:00.000Z";
+    let line = record_first_type("s1", ts, "m1").replace("\":\"", "\": \"");
+    env.write(
+        "s.jsonl",
+        &[
+            line,
+            "{\"type\":\"api-request-blob\",\"body\":{\"type\":\"user\"}}".to_string(),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(count_msgs(&app), 1);
+}
+
+#[test]
+fn test_rewritten_file_is_read_again() {
+    let _g = lock();
+    let env = Env::new();
+    let ts = "2026-11-25T09:00:00.000Z";
+    env.write("a.jsonl", &[rec("aaaa", ts, "a1"), rec("aaaa", ts, "a2")]);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let lines: Vec<String> = (0..4)
+        .map(|i| rec("bbbb", ts, &format!("b{}", i)))
+        .collect();
+    env.write("s.jsonl", &lines);
+    std::fs::remove_file(std::path::Path::new(&env.proj()).join("a.jsonl")).ok();
+    ingest(&app).unwrap();
+    let got = ids(&app);
+    for i in 0..4 {
+        assert!(got.contains(&format!("b{}", i)));
+    }
+}
+
+#[test]
+fn test_malformed_lines_are_skipped() {
+    let _g = lock();
+    let env = Env::new();
+    let ts = "2026-11-25T09:00:00.000Z";
+    env.write(
+        "s.jsonl",
+        &[
+            "{\"type\":\"assistant\", broken".to_string(),
+            "{\"type\":\"assistant\",\"message\":\"not a dict\"}".to_string(),
+            rec("s1", ts, "m1"),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(count_msgs(&app), 1);
+}
+
+#[test]
+fn test_a_database_error_is_reported_once_and_shown_in_the_panel() {
+    let _g = lock();
+    let env = Env::new();
+    let ts = "2026-11-25T09:00:00.000Z";
+    env.write("s.jsonl", &[rec("s1", ts, "m1")]);
+    let app = App::new();
+    let con = db::connect(&app).unwrap();
+    db::exec(
+        &con,
+        "CREATE TRIGGER no_files BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        &[],
+    )
+    .unwrap();
+    drop(con);
+    ingest(&app).unwrap();
+    ingest(&app).unwrap();
+    assert_eq!(count_msgs(&app), 0);
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    assert_eq!(
+        (
+            i_of(r["ingest_errors"].as_object().unwrap(), "n"),
+            str_of(r["ingest_errors"].as_object().unwrap(), "file"),
+            str_of(r["ingest_errors"].as_object().unwrap(), "error")
+        ),
+        (1, "s.jsonl".to_string(), "boom".to_string())
+    );
+    let con = db::connect(&app).unwrap();
+    db::exec(&con, "DROP TRIGGER no_files", &[]).unwrap();
+    drop(con);
+    ingest(&app).unwrap();
+    assert_eq!(count_msgs(&app), 1);
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    assert_eq!(i_of(r["ingest_errors"].as_object().unwrap(), "n"), 0);
+}
+
+#[test]
+fn test_maybe_ingest_skips_when_recent_and_concurrent_callers_scan_once() {
+    let _g = lock();
+    let env = Env::new();
+    let ts = "2026-11-25T09:00:00.000Z";
+    env.write("s.jsonl", &[rec("s1", ts, "m1")]);
+    let app = Arc::new(App::new());
+    let handles: Vec<_> = (0..3)
+        .map(|_| {
+            let a = app.clone();
+            std::thread::spawn(move || maybe_ingest(&a, 20.0).unwrap())
+        })
+        .collect();
+    let scanned: i64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(scanned, 1); // one scan for all three callers
+    assert_eq!(count_msgs(&app), 1);
+    assert_eq!(maybe_ingest(&app, 20.0).unwrap(), 0);
+    env.write("s.jsonl", &[rec("s1", ts, "m1"), rec("s1", ts, "m2")]);
+    assert_eq!(maybe_ingest(&app, 20.0).unwrap(), 0);
+    assert_eq!(count_msgs(&app), 1);
+    assert_eq!(maybe_ingest(&app, 0.0).unwrap(), 1);
+    assert_eq!(count_msgs(&app), 2);
+}
+
+// ---------------------------------------------------------------- SchemaCacheTest
+
+#[test]
+fn test_the_schema_is_checked_once_per_database_and_version() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    for _ in 0..2 {
+        drop(db::connect(&app).unwrap());
+    }
+    let con = db::connect(&app).unwrap();
+    assert!(db::q(&con, "PRAGMA table_info(msgs)", &[])
+        .unwrap()
+        .iter()
+        .any(|r| str_of(r, "name") == "branch"));
+    drop(con);
+    // another process changing the schema is noticed (and harmless)
+    let raw = rusqlite::Connection::open(env.app_path("usage.db")).unwrap();
+    raw.execute_batch("ALTER TABLE msgs ADD COLUMN extra TEXT")
+        .unwrap();
+    drop(raw);
+    drop(db::connect(&app).unwrap());
+    let con = db::connect(&app).unwrap();
+    let cols: Vec<String> = db::q(&con, "PRAGMA table_info(msgs)", &[])
+        .unwrap()
+        .iter()
+        .map(|r| str_of(r, "name"))
+        .collect();
+    assert!(cols.iter().any(|c| c == "extra") && cols.iter().any(|c| c == "branch"));
+    drop(con);
+    for f in ["usage.db", "usage.db-wal", "usage.db-shm"] {
+        std::fs::remove_file(env.app_path(f)).ok();
+    }
+    let con = db::connect(&app).unwrap();
+    assert!(db::q(
+        &con,
+        "SELECT name FROM sqlite_master WHERE type='table'",
+        &[]
+    )
+    .unwrap()
+    .iter()
+    .any(|r| str_of(r, "name") == "msgs"));
+}
+
+// ---------------------------------------------------------------- ClaudeConfigDirTest
+
+#[test]
+fn test_defaults_include_dot_config_claude() {
+    let _g = lock();
+    let env = Env::new();
+    let newer = paths::join(&env.home, ".config/claude");
+    std::fs::create_dir_all(std::path::Path::new(&newer).join("projects")).unwrap();
+    assert_eq!(
+        paths::claude_dirs(&env.home),
+        vec![newer, paths::join(&env.home, ".claude")]
+    );
+}
+
+#[test]
+fn test_env_list_replaces_defaults_and_skips_empty_folders() {
+    let _g = lock();
+    let env = Env::new();
+    let tmp = env.tmp.path().to_string_lossy().into_owned();
+    let a: String = paths::join(&tmp, "a");
+    let b: String = paths::join(&tmp, "b");
+    let empty: String = paths::join(&tmp, "empty");
+    for d in [&a, &b] {
+        std::fs::create_dir_all(std::path::Path::new(d).join("projects")).unwrap();
+    }
+    std::fs::create_dir_all(&empty).unwrap();
+    std::env::set_var("CLAUDE_CONFIG_DIR", format!("{}, {} ,{}", a, empty, b));
+    assert_eq!(paths::claude_dirs(&env.home), vec![a, b]);
+}
+
+fn wsl_root(env: &Env, users: &[&str]) -> String {
+    let root = paths::join(&env.tmp.path().to_string_lossy(), "mnt");
+    for u in users {
+        std::fs::create_dir_all(paths::join(
+            &root,
+            &format!("c/Users/{}/.claude/projects", u),
+        ))
+        .unwrap();
+    }
+    std::fs::create_dir_all(paths::join(&root, "c/Users/Public")).unwrap();
+    root
+}
+
+#[test]
+fn test_wsl_also_reads_the_windows_folder() {
+    let _g = lock();
+    let env = Env::new();
+    let root = wsl_root(&env, &["ana"]);
+    std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
+    let got = paths::windows_dirs_from_wsl(&env.home, &root);
+    let expect = paths::join(
+        &paths::join(&paths::join(&paths::join(&root, "c"), "Users"), "ana"),
+        ".claude",
+    );
+    assert_eq!(got, vec![expect]);
+}
+
+#[test]
+fn test_wsl_skips_windows_when_several_users_have_claude_or_not_in_wsl() {
+    let _g = lock();
+    let env = Env::new();
+    let root = wsl_root(&env, &["ana", "luis"]);
+    std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
+    assert!(paths::windows_dirs_from_wsl(&env.home, &root).is_empty());
+    std::env::remove_var("WSL_DISTRO_NAME");
+    let root2 = wsl_root(&env, &["ana"]);
+    assert!(paths::windows_dirs_from_wsl(&env.home, &root2).is_empty());
+}
+
+#[test]
+fn test_ingest_reads_every_folder() {
+    let _g = lock();
+    let env = Env::new();
+    let other_projects = paths::join(&env.tmp.path().to_string_lossy(), "other/projects");
+    std::fs::create_dir_all(paths::join(&other_projects, "-work-other")).unwrap();
+    let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+    env.write("s.jsonl", &[rec_model("claude-opus-5-5", &ts, "m1")]);
+    std::fs::write(
+        paths::join(&paths::join(&other_projects, "-work-other"), "o.jsonl"),
+        format!(
+            "{}\n",
+            record(
+                "s2",
+                &ts,
+                "m2",
+                "claude-opus-5-5",
+                1_000_000,
+                0,
+                0,
+                "/work/demo"
+            )
+        ),
+    )
+    .unwrap();
+    std::env::set_var(
+        "CLAUDE_CONFIG_DIR",
+        format!(
+            "{},{}",
+            paths::join(&env.home, ".claude"),
+            paths::join(&env.tmp.path().to_string_lossy(), "other")
+        ),
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let con = db::connect(&app).unwrap();
+    let r = db::q(&con, "SELECT COUNT(DISTINCT session) n FROM msgs", &[]).unwrap();
+    assert_eq!(i_of(&r[0], "n"), 2);
+}
+
+// ---------------------------------------------------------------- ClientsFileTest
+
+#[test]
+fn test_notes_are_ignored_and_a_single_path_is_a_list() {
+    let _g = lock();
+    let env = Env::new();
+    std::fs::write(
+        env.app_path("clients.json"),
+        r#"{"clients": {"_note": "x", "acme": "/work/acme", "beta": ["/work/beta", "/x"]}}"#,
+    )
+    .unwrap();
+    let app = App::new();
+    assert_eq!(
+        app.clients,
+        vec![
+            ("acme".to_string(), vec!["/work/acme".to_string()]),
+            (
+                "beta".to_string(),
+                vec!["/work/beta".to_string(), "/x".to_string()]
+            ),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------- SecretsTest
+
+#[test]
+fn test_masks() {
+    let cases = [
+        ("curl -u admin:hunter2 https://x", "hunter2"),
+        ("git clone https://bob:s3cr3t@github.com/x", "s3cr3t"),
+        ("curl -H \"Cookie: sid=abc123\" x", "abc123"),
+        ("mysql -psecretpw db", "secretpw"),
+        ("export API_KEY=sk-live-1234567890", "sk-live-1234567890"),
+        (
+            "curl -H 'Authorization: Bearer eyJhbGciOi.payload.sig'",
+            "eyJhbGciOi",
+        ),
+    ];
+    for (cmd, secret) in cases {
+        let got = input_head(&json!("Bash"), &json!({"command": cmd}));
+        assert!(!got.contains(secret), "{} -> {}", cmd, got);
+    }
+    assert_eq!(
+        input_head(&json!("Bash"), &json!({"command": "ls -la"})),
+        "ls -la"
+    );
+}
+
+// ---------------------------------------------------------------- BranchAndFixedCostTest
+
+#[test]
+fn test_task_comes_from_the_branch_name() {
+    for (branch, task) in [
+        ("feature/7067", Some("7067")),
+        ("fix/ABC-123-login", Some("ABC-123")),
+        ("task/18499-ui", Some("18499")),
+        ("main", None),
+        ("feature/v2", None),
+        ("release/1.10", None),
+        ("", None),
+    ] {
+        assert_eq!(task_of(branch), task.map(|s| s.to_string()), "{}", branch);
+    }
+}
+
+fn turn_n(
+    sid: &str,
+    mid: &str,
+    cwd: &str,
+    branch: Option<&str>,
+    ctx: i64,
+    minutes_ago: i64,
+    tools: &[(&str, Value)],
+) -> String {
+    turn(sid, mid, cwd, branch, ctx, minutes_ago, tools)
+}
+
+fn ts_now_z() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+}
+
+fn branches_map(app: &App) -> std::collections::HashMap<String, Obj> {
+    let r = data(app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    r["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_object())
+        .map(|x| {
+            let t = x
+                .get("task")
+                .filter(|v| py_truthy(v))
+                .map(py_str_value)
+                .unwrap_or_else(|| str_of(x, "branch"));
+            (t, x.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn test_a_task_spans_repos_and_other_branches_keep_their_name() {
+    let _g = lock();
+    let env = Env::new();
+    env.write(
+        "a.jsonl",
+        &[
+            turn_n(
+                "s1",
+                "m1",
+                "/work/front",
+                Some("feature/7067"),
+                40_000,
+                0,
+                &[],
+            ),
+            turn_n(
+                "s2",
+                "m2",
+                "/work/back",
+                Some("feature/7067"),
+                40_000,
+                1,
+                &[],
+            ),
+            turn_n("s3", "m3", "/work/front", Some("main"), 40_000, 2, &[]),
+            turn_n("s4", "m4", "/work/nogit", None, 40_000, 3, &[]),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let rows = branches_map(&app);
+    let keys: HashSet<String> = rows.keys().cloned().collect();
+    assert_eq!(
+        keys,
+        HashSet::from(["7067".to_string(), "main".to_string()])
+    );
+    assert_eq!(rows["7067"]["repos"], json!(["back", "front"]));
+    assert_eq!(rows["7067"]["sessions"], 2);
+}
+
+#[test]
+fn test_branch_comes_from_git_commands_outside_a_repo() {
+    let f = |cmds: &[&str]| -> (Option<String>, HashSet<String>) {
+        let v: Vec<String> = cmds.iter().map(|s| s.to_string()).collect();
+        branches_from_commands(&v)
+    };
+    let set = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+    assert_eq!(
+        f(&["cd /w/front && git fetch -q && git switch -c feature/7118 origin/develop"]),
+        (Some("feature/7118".into()), set(&["front"]))
+    );
+    assert_eq!(
+        f(&["git -C api-docs switch -q -c feature/7067 origin/develop --no-track"]),
+        (Some("feature/7067".into()), set(&["api-docs"]))
+    );
+    assert_eq!(
+        f(&["git push -u origin HEAD:feature/7174"]).0,
+        Some("feature/7174".into())
+    );
+    assert_eq!(
+        f(&["git branch -m feature/7144 feature/7174"]).0,
+        Some("feature/7174".into())
+    );
+    assert_eq!(
+        f(&[
+            "git show origin/feature/7067:a.txt",
+            "git switch develop",
+            "git checkout -- a.py"
+        ]),
+        (None, set(&[]))
+    );
+    assert_eq!(
+        f(&[
+            "git push -u origin",
+            "git checkout -q package-lock.json",
+            "git checkout 29683599d7",
+            "git checkout --theirs apps/web/src/routes.ts",
+            "git checkout src/app.ts"
+        ]),
+        (None, set(&[]))
+    );
+    assert_eq!(
+        f(&["git checkout feature/7067"]).0,
+        Some("feature/7067".into())
+    );
+    assert_eq!(
+        f(&["git checkout feature/7067", "git checkout -b fix-login"]).0,
+        Some("fix-login".into())
+    );
+    assert_eq!(
+        f(&[
+            "git checkout apps/web/src",
+            "git checkout docker/Dockerfile",
+            "git push origin v1.2.0",
+            "git commit -m \"fix: git checkout feature/old\"",
+            "git push origin refs/tags/v2"
+        ]),
+        (None, set(&[]))
+    );
+    assert_eq!(
+        f(&["git checkout -qb feature/7067"]).0,
+        Some("feature/7067".into())
+    );
+    assert_eq!(
+        f(&["git switch -t origin/feature/7067"]).0,
+        Some("feature/7067".into())
+    );
+    assert_eq!(
+        f(&["git worktree add -b feature/12 ../wt origin/develop"]).0,
+        Some("feature/12".into())
+    );
+    assert_eq!(
+        f(&["git switch -c feature/1", "git push origin feature/2"]).0,
+        Some("feature/1".into())
+    );
+    assert_eq!(
+        f(&[
+            "cd \"../my repo\" && git switch -c feature/7",
+            "cd .. && git switch feature/7"
+        ]),
+        (Some("feature/7".into()), set(&["my repo"]))
+    );
+    assert_eq!(
+        f(&["git switch -c feature/8"]),
+        (Some("feature/8".into()), set(&[]))
+    );
+    assert_eq!(
+        f(&[
+            "git switch feature/1",
+            "git push origin feature/2",
+            "git push origin feature/2"
+        ])
+        .0,
+        Some("feature/2".into())
+    );
+}
+
+#[test]
+fn test_sessions_outside_a_repo_join_their_task() {
+    let _g = lock();
+    let env = Env::new();
+    let bash = |c: &str| vec![("Bash".to_string(), json!({"command": c}))];
+    let t = |c: &str| -> Vec<(&str, Value)> {
+        bash(c)
+            .into_iter()
+            .map(|(k, v)| (Box::leak(k.into_boxed_str()) as &str, v))
+            .collect()
+    };
+    env.write(
+        "a.jsonl",
+        &[
+            turn_n(
+                "s1",
+                "m1",
+                "/work/front",
+                Some("feature/7067"),
+                40_000,
+                0,
+                &[],
+            ),
+            turn_n(
+                "s2",
+                "m2",
+                "/work",
+                None,
+                40_000,
+                1,
+                &t("cd /work/back && git switch -c feature/7067 origin/develop"),
+            ),
+            turn_n(
+                "s3",
+                "m3",
+                "/work",
+                None,
+                40_000,
+                2,
+                &t("git -C /work/x push origin feature/9001"),
+            ),
+            turn_n("s4", "m4", "/work", None, 40_000, 3, &t("git status")),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let rows = branches_map(&app);
+    let keys: HashSet<String> = rows.keys().cloned().collect();
+    assert_eq!(
+        keys,
+        HashSet::from(["7067".to_string(), "9001".to_string()])
+    );
+    assert_eq!(rows["7067"]["repos"], json!(["back", "front"]));
+    assert_eq!(rows["7067"]["sessions"], 2);
+    assert_eq!(rows["9001"]["repos"], json!(["x"]));
+}
+
+#[test]
+fn test_a_session_with_a_logged_branch_is_not_counted_twice() {
+    let _g = lock();
+    let env = Env::new();
+    let cmd: &'static str = "git switch -c feature/500 origin/develop";
+    env.write(
+        "a.jsonl",
+        &[
+            turn_n(
+                "s1",
+                "m1",
+                "/work",
+                None,
+                40_000,
+                0,
+                &[("Bash", json!({"command": cmd}))],
+            ),
+            turn_n(
+                "s1",
+                "m2",
+                "/work/front",
+                Some("feature/600"),
+                40_000,
+                1,
+                &[],
+            ),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let tasks: Vec<Value> = r["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["task"].clone())
+        .collect();
+    assert_eq!(tasks, vec![json!("600")]);
+}
+
+#[test]
+fn test_git_commands_keep_a_longer_head() {
+    let cmd = format!(
+        "cd /{}repo && git fetch -q && git switch -c feature/7118 origin/develop",
+        "a".repeat(200)
+    );
+    assert!(input_head(&json!("Bash"), &json!({"command": cmd})).contains("feature/7118"));
+    assert_eq!(
+        input_head(
+            &json!("Bash"),
+            &json!({"command": format!("echo {}", "x".repeat(300))})
+        )
+        .chars()
+        .count(),
+        160
+    );
+}
+
+#[test]
+fn test_fixed_cost_parts_ignore_subagents_and_deferred_tools() {
+    let _g = lock();
+    let env = Env::new();
+    env.write(
+        "s1.jsonl",
+        &[
+            shape("s1", Some("docs"), 3, 8_000),
+            turn_n("s1", "m1", "/work/front", None, 40_000, 0, &[]),
+        ],
+    );
+    let sub = std::path::Path::new(&env.proj())
+        .join("s1")
+        .join("subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("agent-x.jsonl"),
+        format!("{}\n", shape("s1", None, 0, 10)),
+    )
+    .unwrap();
+    let app = App::new();
+    ingest(&app).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let fx = r["fixed"].as_object().unwrap();
+    let parts: std::collections::HashMap<String, i64> = fx["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_object())
+        .map(|p| (str_of(p, "k"), i_of(p, "tokens")))
+        .collect();
+    assert_eq!(parts["system"], 2_000);
+    assert!(parts.contains_key("mcp:docs"));
+    assert!(!parts.contains_key("mcp:later"));
+    assert_eq!(fx["deferred"], 3);
+    assert_eq!(fx["servers"]["docs"]["sessions"], 1);
+}
+
+#[test]
+fn test_fixed_cost_is_the_smallest_context_read_on_every_turn() {
+    let _g = lock();
+    let env = Env::new();
+    env.write(
+        "s1.jsonl",
+        &[
+            turn_n("s1", "m1", "/work/front", None, 50_000, 3, &[]),
+            turn_n("s1", "m2", "/work/front", None, 30_000, 2, &[]),
+            turn_n("s1", "m3", "/work/front", None, 90_000, 1, &[]),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let p = load_prices(&app.paths)["claude-opus-5-5"]
+        .as_object()
+        .unwrap()
+        .clone();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let fx = r["fixed"].as_object().unwrap();
+    assert_eq!(i_of(fx, "base"), 30_000);
+    let expect = 30_000.0 * (3.0 * f_of(&p, "cache_read") + f_of(&p, "cache_write_5m")) / 1e6;
+    assert!((f_of(fx, "cost") - expect).abs() < 1e-6);
+}
+
+#[test]
+fn test_heavy_unused_mcp_server_is_recommended() {
+    let _g = lock();
+    let env = Env::new();
+    let mut lines = Vec::new();
+    for i in 0..4 {
+        lines.push(shape(&format!("s{}", i), Some("docs"), 0, 8_000));
+        lines.push(turn_n(
+            &format!("s{}", i),
+            &format!("m{}", i),
+            "/work/front",
+            None,
+            40_000,
+            i,
+            &[],
+        ));
+    }
+    env.write("a.jsonl", &lines);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    assert!(r["recs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["id"] == "mcp"));
+    env.write(
+        "b.jsonl",
+        &(0..2)
+            .map(|i| {
+                turn_n(
+                    &format!("s{}", i),
+                    &format!("u{}", i),
+                    "/work/front",
+                    None,
+                    40_000,
+                    10 + i,
+                    &[("mcp__docs__a", json!({}))],
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    ingest(&app).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    assert!(!r["recs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["id"] == "mcp"));
+}
+
+#[test]
+fn test_old_database_gets_the_branch_and_reads_history_again() {
+    let _g = lock();
+    let env = Env::new();
+    let con = rusqlite::Connection::open(env.app_path("usage.db")).unwrap();
+    con.execute_batch(
+        "CREATE TABLE files(path TEXT PRIMARY KEY, offset INTEGER, size INTEGER);
+         CREATE TABLE msgs(id TEXT PRIMARY KEY, ts TEXT, day TEXT, hour INTEGER, session TEXT, project TEXT, client TEXT,
+           model TEXT, sidechain INTEGER, agent TEXT, inp INTEGER, cw5 INTEGER, cw1h INTEGER, cr INTEGER, out INTEGER,
+           think INTEGER, web INTEGER);
+         INSERT INTO files VALUES('x.jsonl', 500, 500);",
+    )
+    .unwrap();
+    drop(con);
+    let app = App::new();
+    let con = db::connect(&app).unwrap();
+    let cols: Vec<String> = db::q(&con, "PRAGMA table_info(msgs)", &[])
+        .unwrap()
+        .iter()
+        .map(|r| str_of(r, "name"))
+        .collect();
+    assert!(cols.contains(&"branch".to_string()));
+    assert_eq!(
+        i_of(
+            &db::q(&con, "SELECT offset FROM files", &[]).unwrap()[0],
+            "offset"
+        ),
+        0
+    );
+    let _ = ts_now_z();
+    let _ = cost_terms(&load_prices(&app.paths));
+    let _ = fixed_cost;
+}

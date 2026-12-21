@@ -333,81 +333,81 @@ un campo o tiene otro tipo, el panel se rompe sin dar error. Por eso el arnés c
 Cada fase: implementar, escribir sus tests de Rust, pasar el arnés de comparación de esa fase y marcar las casillas.
 
 ### Fase 0: esqueleto
-- [ ] `rust/Cargo.toml` con las dependencias de la sección 3 y `rust/src/main.rs` con los subcomandos vacíos.
-- [ ] `pyfmt.rs` con los equivalentes de la sección 5 y sus tests (son la base de todo lo demás).
-- [ ] Job nuevo `rust` en `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -- -D warnings` y
+- [x] `rust/Cargo.toml` con las dependencias de la sección 3 y `rust/src/main.rs` con los subcomandos vacíos.
+- [x] `pyfmt.rs` con los equivalentes de la sección 5 y sus tests (son la base de todo lo demás).
+- [x] Job nuevo `rust` en `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -- -D warnings` y
       `cargo test` en Ubuntu, macOS y Windows, más el arnés de comparación (sección 9) en Ubuntu. No toques los jobs de Python.
-- [ ] `rust/target/` en `.gitignore`.
+- [x] `rust/target/` en `.gitignore`.
 
 ### Fase 1: configuración, esquema e ingesta
-- [ ] `paths.rs`, `config.rs` (clientes, precios, moneda, idioma), `db.rs` (esquema y migraciones), `ingest.rs`.
-- [ ] Subcomando `ingest`. La salida de `ingest` es un resumen que usa `data(7)`: hasta la fase 3, compara
+- [x] `paths.rs`, `config.rs` (clientes, precios, moneda, idioma), `db.rs` (esquema y migraciones), `ingest.rs`.
+- [x] Subcomando `ingest`. La salida de `ingest` es un resumen que usa `data(7)`: hasta la fase 3, compara
       solo la base de datos.
-- [ ] **Comparación:** volcado de todas las tablas ordenado por clave primaria, Python contra Rust, sobre todos los
+- [x] **Comparación:** volcado de todas las tablas ordenado por clave primaria, Python contra Rust, sobre todos los
       conjuntos de datos de la sección 9.1. Tiene que ser idéntico. Excepción: `files.head`, que también debe coincidir
       porque son los mismos bytes.
-- [ ] **Compatibilidad cruzada:** Python ingiere la mitad (ficheros truncados a mitad de línea), Rust continúa desde
+- [x] **Compatibilidad cruzada:** Python ingiere la mitad (ficheros truncados a mitad de línea), Rust continúa desde
       esos offsets, y el resultado es igual a una ingesta completa con Python. Y al revés.
-- [ ] Migración de una base de datos antigua: una `usage.db` sin las columnas `input_head`, `head`, `branch`, `miss` se
+- [x] Migración de una base de datos antigua: una `usage.db` sin las columnas `input_head`, `head`, `branch`, `miss` se
       migra igual en los dos.
 
 ### Fase 2: informes por línea de comandos
-- [ ] `prices.rs` (`cost_terms`/`cost_expr`): test de SQL idéntico como texto.
-- [ ] `report` (CSV y `--json`, `--by client`, `--client`, `--cur EUR`) y `digest` (Markdown y `--json`, con fecha y sin ella).
-- [ ] **Comparación:** salida byte a byte (CSV y Markdown) y JSON por valores, en inglés y español, USD y EUR.
+- [x] `prices.rs` (`cost_terms`/`cost_expr`): test de SQL idéntico como texto.
+- [x] `report` (CSV y `--json`, `--by client`, `--client`, `--cur EUR`) y `digest` (Markdown y `--json`, con fecha y sin ella).
+- [x] **Comparación:** salida byte a byte (CSV y Markdown) y JSON por valores, en inglés y español, USD y EUR.
 
 ### Fase 3: `data()`, recomendaciones y textos
-- [ ] `data.rs`, todas las recomendaciones de `recs/`, `insights`, `funnel`, historial, benchmark, `plan_info`, `read_config`.
-- [ ] **Comparación:** JSON de `data(days, client, cut)` para `days ∈ {1, 7, 30, 365}` × cada cliente y `all` × `en/es` ×
+- [x] `data.rs`, todas las recomendaciones de `recs/`, `insights`, `funnel`, historial, benchmark, `plan_info`, `read_config`.
+- [x] **Comparación:** JSON de `data(days, client, cut)` para `days ∈ {1, 7, 30, 365}` × cada cliente y `all` × `en/es` ×
       `USD/EUR` × dos fechas de corte. Mismas recomendaciones, en el mismo orden, con los mismos campos y textos.
-- [ ] El resumen que imprime `ingest` ya se puede comparar.
+- [x] El resumen que imprime `ingest` ya se puede comparar.
 
 ### Fase 4: servidor
-- [ ] `server.rs` con el contrato de la sección 6, `assets/page.html` y el test que lo compara con `tracker.py`.
-- [ ] `background.rs`: bucle, `check_update`, `refresh_prices`, `write_digest`, `snapshot_recs`, autopiloto.
-- [ ] `.control`, bind antes de escribirlo, borrado solo si es nuestro.
-- [ ] **Comparación:** los dos servidores arrancados sobre la misma copia de datos (cada uno con la suya) y las mismas
+- [x] `server.rs` con el contrato de la sección 6, `assets/page.html` y el test que lo compara con `tracker.py`.
+- [x] `background.rs`: bucle, `check_update`, `refresh_prices`, `write_digest`, `snapshot_recs`, autopiloto.
+- [x] `.control`, bind antes de escribirlo, borrado solo si es nuestro.
+- [x] **Comparación:** los dos servidores arrancados sobre la misma copia de datos (cada uno con la suya) y las mismas
       peticiones: `/api/data`, `/api/session` para 20 sesiones, `/api/report.csv`, `/api/clients`, códigos de error
       (Host malo, token malo, `Origin` malo, ruta desconocida, `id` inválido).
-- [ ] **Aplicar y deshacer:** sobre un `settings.json` con claves en orden raro, comentarios de usuario en campos
+- [x] **Aplicar y deshacer:** sobre un `settings.json` con claves en orden raro, comentarios de usuario en campos
       desconocidos y no-ASCII, `apply` + `undo` de cada recomendación aplicable. El fichero resultante y la copia de
       seguridad tienen que ser iguales byte a byte a los de Python, salvo la fecha del nombre de la copia.
-- [ ] El panel se abre en el navegador con Rust y funciona (Playwright: carga, cambia de rango, de idioma y de moneda,
+- [x] El panel se abre en el navegador con Rust y funciona (Playwright: carga, cambia de rango, de idioma y de moneda,
       abre el detalle de una sesión, aplica y deshace una recomendación). Sin errores en consola.
 
 ### Fase 5: statusline
-- [ ] Subcomando `statusline` (y `statusline --tee`).
-- [ ] **Comparación:** misma salida y mismo `plan.json` (salvo `at`) para una tabla de entradas: sin `rate_limits`, solo
+- [x] Subcomando `statusline` (y `statusline --tee`).
+- [x] **Comparación:** misma salida y mismo `plan.json` (salvo `at`) para una tabla de entradas: sin `rate_limits`, solo
       5h, solo 7d, `resets_at` inválido, porcentaje 0 y 100, ventana recién abierta, `en/es`.
-- [ ] **Tiempo:** lo ejecuta Claude Code en cada refresco. Mide Python contra Rust (sección 9.4).
+- [x] **Tiempo:** lo ejecuta Claude Code en cada refresco. Mide Python contra Rust (sección 9.4).
 
 ### Fase 6: start, install y cli
-- [ ] `start`: lock con carpeta `.starting` (caduca a los 60 s), modo `--plugin` (sincronizar ficheros), `--restart`,
+- [x] `start`: lock con carpeta `.starting` (caduca a los 60 s), modo `--plugin` (sincronizar ficheros), `--restart`,
       parada a través de `/api/quit` con el token, lanzamiento separado de la terminal, rotación del log a 1 MB, espera de
       hasta 3 s a que escuche.
-- [ ] Precios al actualizar (`start.update_prices`, que también usa `install.py`): `prices.json` se sustituye siempre
+- [x] Precios al actualizar (`start.update_prices`, que también usa `install.py`): `prices.json` se sustituye siempre
       por el del repo y, en modo plugin, un cambio de `prices.json` reinicia el servidor igual que un cambio de código
       (el tipo de cambio solo se lee al arrancar). `prices.local.json` nunca se toca, salvo para crearlo.
-- [ ] **No se porta** la migración única de 0.7 a 0.8 (`_user_changes`, `SHIPPED_UNTIL_0_7`, `OLD_CURRENCY`, que
+- [x] **No se porta** la migración única de 0.7 a 0.8 (`_user_changes`, `SHIPPED_UNTIL_0_7`, `OLD_CURRENCY`, que
       pasa el `prices.json` editado a mano y el bloque `_moneda` a `prices.local.json`). El propio código dice que se
       quita en la 1.0. A cambio, la versión Rust exige venir de una instalación Python 0.8 o posterior, y así se dice
       en las notas de la versión. Si el usuario prefiere portarla, se hace en esta fase.
-- [ ] Los hooks de instalaciones anteriores a la 0.8.0 apuntan a `start.sh`, que ya no existe en el repo pero sigue
+- [x] Los hooks de instalaciones anteriores a la 0.8.0 apuntan a `start.sh`, que ya no existe en el repo pero sigue
       en la carpeta de datos de quien lo tenía. El instalador Rust los tiene que reconocer como suyos y sustituirlos, igual
       que hace `OURS`.
-- [ ] `install` / `uninstall`: mismo `settings.json` resultante. **Importante para la transición:** el detector de
+- [x] `install` / `uninstall`: mismo `settings.json` resultante. **Importante para la transición:** el detector de
       "esto es nuestro" (`ours`, `ours_alone` en `install.py`) tiene que reconocer **también los comandos de las
       versiones Python**, para que instalar la versión Rust sustituya el hook de Python en vez de añadir un segundo.
       Y al revés: `install.py` decide qué es suyo con `OURS = tokenometro[/\\](start\.(sh|py)|statusline\.py)"?(\s|$)`,
       así que un hook como `".../tokenometro/tokenometro" start` **no** lo reconocería, y volver a Python dejaría dos
       hooks. Elige la forma del comando de Rust sabiendo esto y apunta en la sección 11 cómo queda la vuelta atrás
       (por ejemplo, que la última versión Python amplíe `OURS` para reconocer el ejecutable).
-- [ ] `open`, `restart`.
-- [ ] **Comparación:** el mismo job que hoy hace la CI ("Installer in a throwaway HOME"), con el ejecutable Rust.
+- [x] `open`, `restart`.
+- [x] **Comparación:** el mismo job que hoy hace la CI ("Installer in a throwaway HOME"), con el ejecutable Rust.
 
 ### Fase 7: pruebas de comparación completas y rendimiento
-- [ ] El arnés entero en verde con todos los conjuntos de datos.
-- [ ] Informe de rendimiento (sección 9.4) en la sección 10.
+- [x] El arnés entero en verde con todos los conjuntos de datos.
+- [x] Informe de rendimiento (sección 9.4) en la sección 10.
 
 ### Fase 8: distribución y transición (se decide con el usuario antes de empezar)
 Esta fase **no se implementa sin que el usuario elija**. Prepara las opciones con lo que hayas comprobado:
@@ -518,14 +518,174 @@ Este es el informe que justifica la migración. Mídelo en la máquina del usuar
 
 Por fase: fecha, commit, resumen JSON del arnés y diferencias aceptadas con su motivo.
 
-_(vacío)_
+Resultados medidos en Windows 11 x64 (Python 3.12.10, rustc/cargo 1.99.1, cargo release), rama `feature/rust`
+sobre `8de3463` + `c6da94a`; sin commits nuevos (regla 8).
+
+### Fase 0 — esqueleto
+- `rust/Cargo.toml` con versiones fijadas: rusqlite 0.44.0 (`bundled`), serde 1.0, serde_json 1.0.157 (`preserve_order`),
+  fancy-regex 0.21.0, regex 1.13.2, chrono 0.4.46, tiny_http 0.12.0, ureq 3.6.0, getrandom 0.4.4; dev: tempfile 3.27.0.
+- `pyfmt.rs` y `timeutil.rs` con tests propios (redondeo al par, `repr` de floats, `json.dumps` con separadores y
+  escapes de Python, `len()` por caracteres, `split()` Unicode, fechas ISO/Z/fracciones/offset/sin zona).
+- Job `rust` en `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` en
+  Ubuntu/macOS/Windows; en Ubuntu además `extract_page.py --check` y el arnés. `rust/target/` en `.gitignore`.
+- `cargo fmt --check` OK · `cargo clippy -- -D warnings` OK · `cargo test` 44 tests OK (7 unitarios + 37 de integración).
+
+### Fase 1 — configuración, esquema e ingesta
+- `paths.rs`, `config.rs`, `db.rs`, `ingest.rs`, `prices.rs`; subcomando `ingest`.
+- Arnés fase 1: volcado de todas las tablas ordenado por PK idéntico entre Python y Rust en `demo` (semillas 7/11/23),
+  `edge` y `real`, en UTC, Europe/Madrid y America/Los_Angeles; incluye segunda ingesta, compatibilidad cruzada
+  Python→Rust y Rust→Python con ficheros cortados a mitad de línea, y migración de una `usage.db` antigua sin
+  `input_head`/`head`/`branch`/`miss`. Resumen del arnés fase 1: `{"ok": true}` en todos los casos.
+- El resumen que imprime `ingest` se comparó con Python normalizando solo el tiempo transcurrido (`X.Xs`): idéntico
+  (incluidas las viñetas de `insights` y avisos de `unpriced`) en español.
+
+### Fase 2 — informes por línea de comandos
+- `prices.rs` (`cost_terms`/`cost_expr`, LiteLLM); test de SQL idéntico como texto.
+- `report` (CSV y `--json`, `--by client`, `--client`, `--cur EUR`) y `digest` (Markdown y `--json`, con fecha y sin
+  ella): CSV y Markdown idénticos byte a byte; JSON igual por valores, en inglés/español y USD/EUR (`{"ok": true}` en
+  `fase2/*/report` y `fase2/*/digest` para los tres conjuntos y zonas).
+
+### Fase 3 — `data()`, recomendaciones y textos
+- `data.rs`, `recs.rs`, `settings.rs`: todas las tarjetas con sus textos, `insights`, `funnel`, historial, benchmark,
+  `plan_info`, `read_config`, `model_fit`, aplicaciones y deshacer, autopiloto.
+- Arnés: JSON de `data(days, client, cut)` para `days ∈ {1,7,30,365}` × todos los clientes y `all` × `en/es` ×
+  `USD/EUR` × dos fechas de corte, más `/api/session` de 20 sesiones y `/api/clients`, comparado recursivamente
+  (tolerancia relativa 1e-9; se ignora solo `generated`, el reloj de pared). `{"ok": true}` en los 15 casos
+  dataset×zona (5 conjuntos × 3 zonas).
+
+### Fase 4 — servidor
+- `server.rs` con el contrato de la sección 6, `assets/page.html` extraído con `rust/compare/extract_page.py`, test
+  que lo compara con `tracker.py` (en `cargo test` si hay Python y en la CI) y `background.rs` (bucle, snapshot,
+  digest, `check_update`, `refresh_prices`).
+- `/api/data`, `/api/session`, `/api/report.csv`, `/api/clients`, `/`, `/health`, `/favicon.ico`, `/api/quit` y
+  códigos de error (Host malo, token malo, `Origin` malo, ruta desconocida, `id` inválido, POST inválido): mismo
+  estado, `Content-Type`, cabeceras relevantes y cuerpo.
+- Aplicar y deshacer `ctx`, `subagent-model`, `ttl-5m`, `ttl-1h` sobre un `settings.json` con orden raro, campos
+  desconocidos y no-ASCII: `settings.json` y la copia de seguridad más reciente idénticos byte a byte (el nombre de la
+  copia lleva la fecha/hora, no se compara). `.control` se borra al parar y solo si el token es el propio.
+- Panel comprobado con un servidor Rust real en navegador headless (capturas): carga, cambio de rango (30 días),
+  idioma (ES), moneda (EUR), detalle de una sesión, aplicar y deshacer una recomendación, sin errores de consola.
+  No había Playwright instalado en la máquina, así que la comprobación se hizo con el navegador headless del harness
+  de capturas en lugar de con Playwright.
+
+### Fase 5 — statusline
+- Subcomando `statusline` (y `--tee`). Arnés con `resets_at` como timestamp Unix (formato real de Claude Code):
+  sin `rate_limits`, solo 5h, solo 7d, `resets_at` inválido/ausente/enorme, porcentaje 0/100, ventana recién abierta,
+  porcentaje como texto, ambos límites, en/es y `--tee`: stdout y `plan.json` idénticos salvo `at`.
+  `{"ok": true}` en las dos zonas probadas (UTC y Europe/Madrid).
+
+### Fase 6 — start, install y cli
+- `start.rs`, `install.rs`, `statusline.rs`, `main.rs`: lock `.starting`, modo `--plugin` con sincronización de
+  ejecutable/docs y precios (un cambio de ejecutable o `prices.json` reinicia; `prices.local.json` nunca se toca),
+  `--restart`, parada por `/api/quit` con el token, lanzamiento desacoplado, rotación del log a 1 MB, espera hasta
+  3 s, `open`/`restart`.
+- `install`/`uninstall`: mismas claves/estructura de `settings.json` (normalizando solo la cadena del comando propio),
+  copia de seguridad, poda a 3 copias, `statusline-taken`, ajustes inválidos intactos, `prices.local.json` igual al de
+  Python, `install.json`, reconocimiento de hooks Python antiguos (`start.py`/`start.sh`/`statusline.py`) para que
+  instalar Rust sustituya el hook de Python en vez de duplicarlo. `py→rust`: un solo hook; el arnés y el ciclo de vida
+  de `start` (plugin, reinicio por precios, `--restart`, `/api/quit`, rotación del log) pasan
+  (`install/*: ok` en los 7 bloques).
+- Job de CI equivalente ("Installer in a throwaway HOME") ejecutado en el arnés con el ejecutable Rust: OK.
+
+### Fase 7 — pruebas de comparación completas y rendimiento
+- Ejecución completa del arnés con todos los conjuntos (`demo` semillas 7/11/23, `edge`, `real`) en las tres zonas
+  horarias: `{"ok": true, "phase": 7, "checks": 191}` (191 comprobaciones, 0 fallos).
+- Rendimiento (mediana de 5 ejecuciones; Windows 11 x64; `real` = copia local de `~/.claude/projects`, 303 ficheros,
+  412,8 MB; `demo` = semilla 7):
+
+| Medida | `demo` Python | `demo` Rust | `real` Python | `real` Rust |
+|---|---:|---:|---:|---:|
+| Ingesta en frío | 0,79 s | 0,45 s | 3,44 s | 2,25 s |
+| Ingesta incremental sin cambios | 0,25 s | 0,14 s | 0,68 s | 0,48 s |
+| Ingesta incremental con fichero nuevo de 1.000 líneas | 0,46 s | 0,33 s | 0,93 s | 0,72 s |
+| `/api/data?days=30` (servidor caliente) | 0,585 s | 0,544 s | 1,184 s | 1,040 s |
+| Memoria del servidor (RSS tras 10 peticiones) | 53,8 MiB | 15,6 MiB | 65,0 MiB | 19,8 MiB |
+| statusline (una ejecución completa) | 0,052 s | 0,016 s | 0,048 s | 0,015 s |
+| `start` con el servidor ya escuchando | 0,087 s | 0,015 s | 0,089 s | 0,015 s |
+| Tamaño del ejecutable release | — | 10.302.464 B (9,8 MiB) | — | 10.302.464 B (9,8 MiB) |
+
+- Fase 8: **no implementada** (requiere decisión del usuario). Opciones preparadas con lo comprobado:
+  1. **Compilar:** workflow de Release que compile `x86_64`/`aarch64` de Linux (musl; `rusqlite bundled` y rustls
+     complican el cross sin enlazador musl: usar `cargo-zigbuild` o contenedor musl), macOS Intel/ARM y Windows, y
+     publique ejecutables + SHA-256 en la GitHub Release. El binario actual pesa ~10 MB y no depende de Python.
+  2. **Plugin de Claude Code:** hoy `hooks/hooks.json` ejecuta `start.py --plugin`; no se ha tocado. Opciones:
+     rama de distribución con los ejecutables (verificar si el marketplace permite fijar ref), script de arranque
+     mínimo que descargue y verifique SHA-256 la primera vez (riesgo: ejecutar un binario descargado desde un hook),
+     o mantener Python como respaldo cuando no exista el ejecutable. El ejecutable Rust ya soporta `start --plugin`.
+  3. **pipx:** mantener el paquete Python solo para la versión Python o retirarlo; decide el usuario.
+  4. **Aviso a usuarios existentes:** hace falta una última versión Python que muestre instrucciones de migración
+     (no solo "actualiza") y notas de Release; `update_info()` de Rust mantiene por ahora los mismos comandos `how`
+     que Python para no cambiar el comportamiento observable (ver Hallazgos).
+  5. **Volver atrás:** probado Python→Rust (sustituye el hook). Rust→Python con el `install.py` actual deja dos hooks
+     hasta ampliar `OURS` (ver Hallazgos); la base de datos y la carpeta de datos son compartidas.
+
 
 ## 11. Hallazgos y decisiones (lo rellena la IA que migra)
 
 Bugs encontrados en el Python (sin arreglar), diferencias inevitables, variables nuevas (`TOKENOMETRO_HOME`) y cualquier
 decisión que no esté en este documento. Una línea por punto con fichero:línea y el caso que lo demuestra.
 
-_(vacío)_
+- **Variable nueva `TOKENOMETRO_HOME`** (`rust/src/paths.rs::base_dir`): fija `BASE` (la carpeta de `usage.db`,
+  `prices.json`, `clients.json`, `.control`…). En producción `BASE` es la carpeta del ejecutable instalado. Solo la
+  usan los tests y el arnés; no se añadió ninguna otra variable.
+- **Forma de los comandos del hook/statusLine en Rust** (`rust/src/install.rs::commands`): Windows
+  `"<DEST>/tokenometro.exe" start [--port N]` y `"<DEST>/tokenometro.exe" statusline`; Unix
+  `"$HOME/.local/share/tokenometro/tokenometro" start [--port N]` y `… statusline`. El instalador Rust reconoce
+  tanto los comandos Python (`tokenometro/start.py`, `start.sh`, `statusline.py`) como los Rust.
+  **Vuelta atrás:** `install.py` de esta rama (`OURS`, `install.py:32`) no reconoce `tokenometro/tokenometro(.exe)" start`
+  ni `… statusline`, así que instalar Python encima de Rust añadiría un segundo hook. La última versión Python debería
+  ampliar `OURS` con algo equivalente a `tokenometro(\.exe)?["']?\s+(start|statusline)(\s|$)` antes de publicar Rust;
+  `ours_alone` (sigue sin `|`) vale igual. Comprobado en el arnés: Python→Rust deja un solo hook.
+- **Sin migración única de precios 0.7→0.8** (`start.py::_user_changes`, `SHIPPED_UNTIL_0_7`, `OLD_CURRENCY` no se
+  portan; los tests Python de esa migración no tienen equivalente Rust). Al crear `prices.local.json` por primera vez
+  se escribe solo `{"_note": LOCAL_NOTE}` con `indent=1` y salto final; `prices.json` se sustituye siempre que difiera
+  y `prices.local.json` nunca se toca si existe. Rust exige venir de una instalación Python 0.8+.
+- **Modo plugin Rust** (`start.rs::sync`): sincroniza el propio ejecutable, `clients.example.json`, `README.md`,
+  `README.es.md`, `LICENSE` y `prices.json`; un cambio de ejecutable o de `prices.json` reinicia el servidor; el
+  servidor arranca como `<DEST>/<ejecutable> serve` (no hay scripts Python que copiar).
+- **`install.json` / `update_info`:** `via` se decide igual que en Python ("pipx" si la carpeta de origen contiene
+  `site-packages`, si no "git"; "plugin" en modo plugin). Los textos `how` de `update_info()` se conservan idénticos a
+  Python (`git pull && python3 install.py`, `pipx upgrade tokenometro && tokenometro install`, `claude plugin update
+  tokenometro@tokenometro`) para no cambiar el JSON de `/api/data`; el aviso de migración a Rust queda para la fase 8.
+- **Finales de línea en Windows:** Python escribe texto con `os.linesep` (CRLF) al usar `print()` u `open(..., "w")`;
+  Rust lo emula en los mismos sitios (`pyfmt::text_newlines`): statusline (stdout y `--tee`), resumen de `ingest` e
+  `install`, `settings.json`, `plan.json` no (json.dump de una línea), `digest`/mejoras, `prices.local.json`,
+  `update.json`/`prices.litellm.json`. `report`/`digest` por CLI siguen escribiendo bytes (CSV con `\r\n`, BOM solo en
+  HTTP), como Python.
+- **TZ en Windows:** Python usa el runtime C (MSVCRT) y sí lee `TZ`; `chrono::Local` lo ignora en Windows. `timeutil.rs`
+  emula la parte estándar de MSVCRT: los nombres IANA del arnés (`UTC`, `Europe/Madrid`, `America/Los_Angeles`) dan
+  offset 0 (como Python en Windows) y los TZ POSIX con offset (`CET-1`, `EST5`…) aplican su hora estándar; no se
+  implementan las reglas DST de TZ POSIX con reglas (en Unix/macOS se usa `chrono::Local`, que respeta TZ/IANA/DST
+  como Python; la CI Ubuntu las prueba de verdad).
+- **JSON no finito / fuera de rango:** `serde_json` rechaza `NaN`, `Infinity` y números como `1e999`; Python `json.loads`
+  los acepta. Una línea de transcript con esos literales se salta en Rust (registro omitido) mientras Python podría
+  ingerirla; y `val_f` guarda un cálculo no finito como `null` en vez de emitir `NaN`/`Infinity`. No aparece en
+  `demo`/`edge`/`real`.
+- **Errores de parseo JSON** en `settings.json`/cuerpo POST: mismos códigos HTTP, pero el texto de `error` es el de
+  `serde_json`/Rust, no el mensaje de Python (el arnés compara código, `Content-Type` y cuerpo en los casos con error
+  conocidos; para JSON mal formado el mensaje no se considera contrato).
+- **`_SECRET`:** si `fancy-regex` da error de backtracking en tiempo de ejecución, `input_head` devuelve `"***"` para
+  todo el valor en vez de arriesgar un secreto sin enmascarar (5.2). No ocurre con los casos del arnés.
+- **Hallazgo Python 1 — `tracker.py:3663` (`_ver` en `update_info`)**: `re.findall` se llama sobre `c.get("latest")`;
+  si `update.json` tiene `"latest": 12` (número) lanza `TypeError`. `data()` llama `update_info()` sin `try`
+  (`tracker.py:981`), así que `/api/data` responde 500. Rust replica el fallo (devuelve error en `update_info` →
+  500) en vez de arreglarlo.
+- **Hallazgo Python 2 — `tracker.py:2132` (`plan_info`)**: `float(lim.get("percentUsed") or 0)` está fuera del `try`
+  del bucle; un `plan.json` con `"percentUsed": "abc"` (o una lista) lanza `ValueError`/`TypeError` y hace fallar
+  `data()` (500). Rust replica el error en lugar de arreglarlo.
+- **Hallazgo Python 3 — `tracker.py:2357` (`funnel`)**: si una tarjeta tuviera `sample` con `"days": null`,
+  `smp.get("days", 0) < 2` lanza `TypeError` y tumba `data()`. No es alcanzable con las tarjetas internas (siempre
+  ponen enteros), pero el patrón `smp.get("days", 0)` no cubre el `null`; Rust lo trata como 0 y no falla.
+- **Detalles del arnés:** ignora `generated` en `/api/data` y `at` en `plan.json` (reloj de pared); normaliza los
+  tokens aleatorios de página/`.control`/`pid`; espera a que terminen las instantáneas de fondo de ambos servidores
+  antes de comparar; compara el contenido de la copia de seguridad más reciente (no el número de copias, porque dos
+  operaciones dentro del mismo segundo comparten nombre y se pisan, en Python y en Rust); fija
+  `PYTHONIOENCODING=utf-8` para capturar texto; en la comparación de `install` normaliza las cadenas de comando
+  propias (los comandos Python y Rust son distintos por diseño).
+- **Observación sobre el rendimiento:** `/api/data?days=30` tarda casi lo mismo en los dos (0,58 vs 0,54 s en demo,
+  1,18 vs 1,04 s en real) porque el cálculo está en SQLite; la mejora grande está en ingesta (~2×), memoria (~3,3×),
+  arranque del hook/statusline (~6×) y tamaño (un único ejecutable de ~10 MB sin intérprete).
+
 
 ## 12. Cómo se revisará
 

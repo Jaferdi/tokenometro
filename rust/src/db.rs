@@ -1,0 +1,268 @@
+//! SQLite connection, schema, migrations and the q() helper. The SQL text is copied literally from tracker.py.
+
+use crate::config::App;
+use crate::pyfmt::{val_i, val_s, Obj};
+use rusqlite::types::{Assign, ToSql, ValueRef};
+use rusqlite::{params_from_iter, Connection};
+use serde_json::Value;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+pub enum SqlArg {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl ToSql for SqlArg {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            SqlArg::Null => a.assign_null(),
+            SqlArg::Int(i) => a.assign_int(*i),
+            SqlArg::Real(f) => a.assign_real(*f),
+            SqlArg::Text(s) => a.assign_transient_text(s),
+            SqlArg::Blob(b) => a.assign_transient_blob(b),
+        }
+    }
+}
+
+pub fn s(x: &str) -> SqlArg {
+    SqlArg::Text(x.to_string())
+}
+
+pub fn i(x: i64) -> SqlArg {
+    SqlArg::Int(x)
+}
+
+pub fn f(x: f64) -> SqlArg {
+    SqlArg::Real(x)
+}
+
+pub fn n() -> SqlArg {
+    SqlArg::Null
+}
+
+pub fn b(x: &[u8]) -> SqlArg {
+    SqlArg::Blob(x.to_vec())
+}
+
+/// Bind a JSON value the way sqlite3 binds the equivalent Python object.
+pub fn from_json(v: &Value) -> SqlArg {
+    match v {
+        Value::Null => SqlArg::Null,
+        Value::Bool(x) => SqlArg::Int(if *x { 1 } else { 0 }),
+        Value::Number(num) => {
+            if let Some(iv) = num.as_i64() {
+                SqlArg::Int(iv)
+            } else if let Some(u) = num.as_u64() {
+                SqlArg::Int(u as i64)
+            } else {
+                SqlArg::Real(num.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(x) => SqlArg::Text(x.clone()),
+        // sqlite3 raises InterfaceError for lists/dicts, which is a sqlite error for _ingest_file.
+        Value::Array(_) | Value::Object(_) => SqlArg::Text(crate::pyfmt::dumps_ascii(v)),
+    }
+}
+
+pub fn err_str(e: impl std::fmt::Display) -> String {
+    let s = e.to_string();
+    if s.is_empty() {
+        "sqlite error".to_string()
+    } else {
+        s
+    }
+}
+
+pub fn exec(con: &Connection, sql: &str, args: &[SqlArg]) -> Result<usize, String> {
+    con.execute(sql, params_from_iter(args.iter()))
+        .map_err(err_str)
+}
+
+pub fn exec_batch(con: &Connection, sql: &str) -> Result<(), String> {
+    con.execute_batch(sql).map_err(err_str)
+}
+
+pub fn q(con: &Connection, sql: &str, args: &[SqlArg]) -> Result<Vec<Obj>, String> {
+    let mut stmt = con.prepare(sql).map_err(err_str)?;
+    let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
+    let mut rows = stmt.query(params_from_iter(args.iter())).map_err(|e| {
+        format!(
+            "{} [SQL: {}]",
+            err_str(e),
+            sql.chars().take(300).collect::<String>()
+        )
+    })?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(err_str)? {
+        let mut m = Obj::new();
+        for (idx, name) in cols.iter().enumerate() {
+            let v = match row.get_ref(idx).map_err(err_str)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(x) => val_i(x),
+                ValueRef::Real(x) => crate::pyfmt::val_f(x),
+                ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
+                ValueRef::Blob(t) => {
+                    // Python returns bytes; no consumer of q() needs a blob, keep it as text for safety.
+                    Value::String(String::from_utf8_lossy(t).into_owned())
+                }
+            };
+            m.insert(name.clone(), v);
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
+/// One scalar value (first column of the first row) if with a plain query; helper for internal SQL.
+pub fn q_first_i(con: &Connection, sql: &str, args: &[SqlArg]) -> Result<Option<i64>, String> {
+    let rows = q(con, sql, args)?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.values().next())
+        .and_then(|v| v.as_i64()))
+}
+
+fn table_columns(con: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let rows = q(con, &format!("PRAGMA table_info({})", table), &[])?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            r.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect())
+}
+
+pub fn timestamp_utc_ms() -> String {
+    let now = chrono::Utc::now();
+    now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+}
+
+pub fn seen_since(con: &Connection, key: &str, on: bool) -> Result<Option<String>, String> {
+    if !on {
+        exec(con, "DELETE FROM seen WHERE key=?", &[s(key)])?;
+        return Ok(None);
+    }
+    let now = timestamp_utc_ms();
+    exec(
+        con,
+        "INSERT OR IGNORE INTO seen(key, ts) VALUES (?, ?)",
+        &[s(key), s(&now)],
+    )?;
+    let rows = q(con, "SELECT ts FROM seen WHERE key=?", &[s(key)])?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.get("ts"))
+        .and_then(|v| v.as_str())
+        .map(|x| x.to_string()))
+}
+
+pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
+    let _: String = con
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .map_err(err_str)?;
+    con.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER, size INTEGER);
+        CREATE TABLE IF NOT EXISTS msgs(id TEXT PRIMARY KEY, ts TEXT, day TEXT, hour INTEGER,
+          session TEXT, project TEXT, client TEXT, model TEXT, sidechain INTEGER, agent TEXT,
+          inp INTEGER, cw5 INTEGER, cw1h INTEGER, cr INTEGER, out INTEGER, think INTEGER, web INTEGER);
+        CREATE TABLE IF NOT EXISTS tools(id TEXT PRIMARY KEY, msg_id TEXT, day TEXT, session TEXT,
+          client TEXT, name TEXT, sidechain INTEGER, result_chars INTEGER DEFAULT 0, is_error INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS prompts(uuid TEXT PRIMARY KEY, day TEXT, session TEXT, client TEXT, chars INTEGER);
+        CREATE TABLE IF NOT EXISTS titles(session TEXT PRIMARY KEY, title TEXT);
+        CREATE TABLE IF NOT EXISTS compacts(uuid TEXT PRIMARY KEY, day TEXT, session TEXT);
+        CREATE TABLE IF NOT EXISTS plan_hist(at TEXT, kind TEXT, pct REAL, cost REAL, PRIMARY KEY(at, kind));
+        CREATE TABLE IF NOT EXISTS recs_hist(day TEXT, id TEXT, status TEXT, impact REAL, metric REAL, PRIMARY KEY(day, id));
+        CREATE INDEX IF NOT EXISTS i_msgs_day ON msgs(day);
+        CREATE INDEX IF NOT EXISTS i_msgs_session ON msgs(session);
+        CREATE INDEX IF NOT EXISTS i_tools_day ON tools(day);
+        CREATE INDEX IF NOT EXISTS i_tools_session ON tools(session);
+        CREATE INDEX IF NOT EXISTS i_msgs_agent ON msgs(agent);
+        CREATE INDEX IF NOT EXISTS i_prompts_session ON prompts(session);
+        "#,
+    )
+    .map_err(err_str)?;
+    if !table_columns(con, "tools")?
+        .iter()
+        .any(|c| c == "input_head")
+    {
+        con.execute("ALTER TABLE tools ADD COLUMN input_head TEXT", [])
+            .map_err(err_str)?;
+    }
+    if !table_columns(con, "files")?.iter().any(|c| c == "head") {
+        con.execute("ALTER TABLE files ADD COLUMN head BLOB", [])
+            .map_err(err_str)?;
+    }
+    con.execute_batch(
+        "CREATE TABLE IF NOT EXISTS shapes(session TEXT PRIMARY KEY, ts TEXT, system_chars INTEGER,
+        tools_chars INTEGER, deferred INTEGER, parts TEXT)",
+    )
+    .map_err(err_str)?;
+    if !table_columns(con, "msgs")?.iter().any(|c| c == "branch") {
+        con.execute("ALTER TABLE msgs ADD COLUMN branch TEXT", [])
+            .map_err(err_str)?;
+        con.execute("UPDATE files SET offset=0", [])
+            .map_err(err_str)?; // read the history again to fill the branch and the request shapes
+    }
+    if !table_columns(con, "msgs")?.iter().any(|c| c == "miss") {
+        con.execute("ALTER TABLE msgs ADD COLUMN miss TEXT", [])
+            .map_err(err_str)?;
+        con.execute("UPDATE files SET offset=0", [])
+            .map_err(err_str)?;
+    }
+    con.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY, at TEXT, day TEXT, prev TEXT, backup TEXT);
+        CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts TEXT);
+        CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, day TEXT, impact REAL);
+        CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS auto_applied(id TEXT PRIMARY KEY, day TEXT, verdict TEXT);
+        "#,
+    )
+    .map_err(err_str)?;
+    Ok(())
+}
+
+pub fn connect(app: &App) -> Result<Connection, String> {
+    let con = Connection::open(&app.paths.db).map_err(err_str)?;
+    con.busy_timeout(Duration::from_secs(30)).map_err(err_str)?;
+    let ver: i64 = con
+        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+        .map_err(err_str)?;
+    let cached = app.schema.lock().unwrap().clone();
+    let same = matches!(&cached, Some((db, v)) if db == &app.paths.db && *v == ver);
+    if !same {
+        let mut guard = app.schema.lock().unwrap();
+        let ver: i64 = con
+            .query_row("PRAGMA schema_version", [], |r| r.get(0))
+            .map_err(err_str)?;
+        let same = matches!(&*guard, Some((db, v)) if db == &app.paths.db && *v == ver);
+        if !same {
+            _ensure_schema(&con)?;
+            let ver: i64 = con
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .map_err(err_str)?;
+            *guard = Some((app.paths.db.clone(), ver));
+        }
+    }
+    Ok(con)
+}
+
+pub fn _now_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[allow(dead_code)]
+pub fn _val_s(s: &str) -> Value {
+    val_s(s)
+}
