@@ -146,6 +146,23 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.hooks(), ["echo mine"])
 
+    def test_install_replaces_the_hooks_of_the_rust_executable(self):
+        rust = ['"$HOME/.local/share/tokenometro/tokenometro" start',
+                '"C:/Users/x/AppData/tokenometro/tokenometro.exe" start --port 7999']
+        with open(self.settings, "w", encoding="utf-8") as f:
+            json.dump({"hooks": {"SessionStart": [
+                {"hooks": [{"type": "command", "command": c}]} for c in rust] + [
+                {"hooks": [{"type": "command", "command": "echo tokenometro starts"}]}]},
+                "statusLine": {"type": "command", "command": '"$HOME/.local/share/tokenometro/tokenometro" statusline'}}, f)
+        r = self.install("--statusline")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        hooks = self.hooks()
+        self.assertEqual(len(hooks), 2, hooks)
+        self.assertIn("echo tokenometro starts", hooks)
+        self.assertIn("statusline.py", read(self.settings)["statusLine"]["command"])
+        self.install("--uninstall")
+        self.assertEqual(self.hooks(), ["echo tokenometro starts"])
+
     def test_statusline_is_ours_when_free(self):
         self.assertEqual(self.install("--statusline").returncode, 0)
         self.assertIn("statusline.py", read(self.settings)["statusLine"]["command"])
