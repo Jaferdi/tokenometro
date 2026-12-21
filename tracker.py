@@ -74,7 +74,7 @@ def _env(name, default):
 
 
 PORT = int(_env("PORT", "7878"))
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 REPO = "Jaferdi/tokenometro"
 # From this release on Tokenometro is a single executable (no Python, pipx or plugin): updating is downloading it
 RUST_FROM = "0.9.0"
