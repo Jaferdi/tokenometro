@@ -28,7 +28,10 @@ jobs:
       - name: The tag matches the crate version
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
-          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} but Cargo.toml says $v"; exit 1; }
+          case "${GITHUB_REF_NAME}" in
+            "v$v"|"v$v-"*) ;;
+            *) echo "tag ${GITHUB_REF_NAME} but Cargo.toml says $v"; exit 1 ;;
+          esac
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -60,9 +63,15 @@ jobs:
           fi
           (cd out && { sha256sum "$(basename $f)" 2>/dev/null || shasum -a 256 "$(basename $f)"; } > "$(basename $f).sha256")
           ls -l out
+      - name: Linux binary is static
+        if: matrix.zig
+        run: |
+          file stage/tokenometro
+          file stage/tokenometro | grep -Eq "statically linked|static-pie linked"
       - name: A binary of this platform starts
         if: matrix.target != 'aarch64-unknown-linux-musl'
         run: |
+          uname -m
           ./stage/tokenometro* --help > /dev/null
       - uses: actions/upload-artifact@v4
         with:
@@ -81,11 +90,49 @@ jobs:
           path: dist
           merge-multiple: true
       - name: One SHA256SUMS file
-        run: cd dist && cat *.sha256 > SHA256SUMS && ls -l
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS
+          rm -f *.sha256
+          test "$(ls *.tar.gz *.zip 2>/dev/null | wc -l)" -eq 5
+          ls -l
       - name: Draft release (you publish it after reading the notes)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft \
+          cat > notes.md <<'EOF'
+          Tokenometro is now a single executable: no Python, no pipx and no plugin.
+
+          ## What changes
+          - One `tokenometro` executable per platform does everything: ingest, database, dashboard, hook and statusLine.
+          - Your data stays in the same folder and format: `usage.db`, `prices.json`, `prices.local.json`, `clients.json` and `plan.json`.
+          - Plans, tokens, prices and the dashboard are the same as in 0.8.0.
+
+          ## Coming from the Python version
+          1. Download the archive for your system, check it against `SHA256SUMS` and unpack it.
+          2. Run `./tokenometro install` from the unpacked folder (on Windows: `.\tokenometro.exe install`).
+             Add `--statusline` if you use the plan usage line in Claude Code.
+          3. The installer replaces the Python hook and statusLine in `~/.claude/settings.json` without duplicating them,
+             stops the running Python server if it finds it on the port and starts the new one. Your `usage.db` is reused.
+          4. Optional cleanup of the old Python copy: `pipx uninstall tokenometro`, `/plugin uninstall tokenometro@tokenometro`
+             or delete the old clone.
+
+          ## Where the data lives
+          - Linux/macOS/WSL: `~/.local/share/tokenometro/`
+          - Windows: `%LOCALAPPDATA%\tokenometro\`
+
+          ## Uninstall
+          Run `tokenometro uninstall` (removes the hook and our statusLine, keeps your data). Delete the folder above to erase everything.
+
+          ## First run on Windows and macOS
+          - Windows SmartScreen may say "Windows protected your PC": click **More info → Run anyway**
+            (*Más información → Ejecutar de todos modos*). The executable is not code-signed.
+          - macOS Gatekeeper may block a binary downloaded with a browser. After unpacking, run
+            `xattr -d com.apple.quarantine ./tokenometro` or open it with right click → Open.
+          - Verify the SHA-256 with `SHA256SUMS` in this release.
+          EOF
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft $pre \
             --title "Tokenometro ${GITHUB_REF_NAME#v}" \
-            --notes "Executable of each platform with its SHA-256 (SHA256SUMS). Unpack it and run: tokenometro install"
+            --notes-file notes.md
