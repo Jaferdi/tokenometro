@@ -30,7 +30,9 @@ PORT = start.port_from(sys.argv[1:])
 FILES = ("tracker.py", "start.py", "statusline.py", "install.py", "clients.example.json")
 DOCS = ("README.md", "README.es.md", "LICENSE")
 # any hook or statusLine that runs one of these is ours, on any OS (start.sh: the hook of installs before 0.8.0)
-OURS = re.compile(r"tokenometro[/\\](start\.(sh|py)|statusline\.py)\"?(\s|$)")
+# and the executable of the Rust version (`tokenometro start`, `tokenometro.exe statusline`), so going back leaves no duplicates
+OURS = re.compile(r"tokenometro[/\\](start\.(sh|py)|statusline\.py)\"?(\s|$)"
+                  r"|(^|[/\\\"'\s])tokenometro(\.exe)?[\"']?\s+(start|statusline)(\s|$)")
 
 
 def q(path):
