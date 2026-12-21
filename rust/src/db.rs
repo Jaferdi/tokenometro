@@ -239,6 +239,12 @@ pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
 pub fn connect(app: &App) -> Result<Connection, String> {
     let con = Connection::open(&app.paths.db).map_err(err_str)?;
     con.busy_timeout(Duration::from_secs(30)).map_err(err_str)?;
+    if crate::demo::is_demo() {
+        // one commit per file: not waiting for the disk halves the demo's ingest, and its database is
+        // thrown away anyway
+        con.execute_batch("PRAGMA synchronous=OFF")
+            .map_err(err_str)?;
+    }
     let ver: i64 = con
         .query_row("PRAGMA schema_version", [], |r| r.get(0))
         .map_err(err_str)?;

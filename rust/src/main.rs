@@ -17,6 +17,7 @@ const USAGE: &str = "usage: tokenometro <command> [options]
   uninstall                           remove the hook and our statusLine (keeps your data)
   open                                open the dashboard in the browser
   restart                             restart the dashboard
+  demo [--port N] [--lang en|es] [--currency USD|EUR] [--no-open]   try the dashboard with made-up data
 ";
 
 fn fullmatch(pat: &str, s: &str) -> bool {
@@ -250,6 +251,18 @@ fn main() {
             a.extend(rest.iter().cloned());
             let code = tokenometro::start::run_cli(&a, Some(tokenometro::paths::data_dir()));
             std::process::exit(code);
+        }
+        "demo" => {
+            if let Err(e) = tokenometro::demo::run(&rest, open_browser) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
+        tokenometro::demo::CHILD => {
+            if let Err(e) = tokenometro::demo::serve() {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
         }
         "open" => {
             let port = tokenometro::start::port_from(&rest);

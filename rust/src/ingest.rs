@@ -432,7 +432,7 @@ fn read_known(
     Ok(known)
 }
 
-fn walk_jsonl(root: &str, out: &mut Vec<String>) {
+pub(crate) fn walk_jsonl(root: &str, out: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
