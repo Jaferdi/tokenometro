@@ -636,6 +636,7 @@ pub(crate) fn write_private(path: &str, bytes: &[u8]) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
+        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
