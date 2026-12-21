@@ -849,6 +849,46 @@ fn test_fixed_cost_is_the_smallest_context_read_on_every_turn() {
 }
 
 #[test]
+fn test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order() {
+    let _g = lock();
+    let env = Env::new();
+    // t3-code: 59 bytes / 4 = 14.75 -> 15 tokens; terminal: 61 bytes / 4 = 15.25 -> 15 tokens.
+    // Python sorts by the rounded token count with a stable sort, so t3-code stays first even though its raw value is smaller.
+    let shape = json!({
+        "type": "api-request-shape", "sessionId": "s1", "timestamp": now_ts(0),
+        "shape": {"system": [], "tools": [
+            {"name": "mcp__t3-code__a", "description": "d".repeat(13)},
+            {"name": "mcp__terminal__a", "description": "d".repeat(14)}
+        ]}
+    })
+    .to_string();
+    env.write(
+        "s1.jsonl",
+        &[
+            shape,
+            turn_n("s1", "m1", "/work/front", None, 40_000, 0, &[]),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let parts = r["fixed"]["parts"].as_array().unwrap();
+    let names: Vec<String> = parts
+        .iter()
+        .filter_map(|p| p.as_object())
+        .map(|p| str_of(p, "k"))
+        .collect();
+    let pos = |name: &str| names.iter().position(|n| n == name).unwrap();
+    assert!(pos("mcp:t3-code") < pos("mcp:terminal"), "{:?}", names);
+    for p in parts {
+        let p = p.as_object().unwrap();
+        if ["mcp:t3-code", "mcp:terminal"].contains(&str_of(p, "k").as_str()) {
+            assert_eq!(i_of(p, "tokens"), 15);
+        }
+    }
+}
+
+#[test]
 fn test_heavy_unused_mcp_server_is_recommended() {
     let _g = lock();
     let env = Env::new();

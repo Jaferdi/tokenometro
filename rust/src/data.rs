@@ -754,7 +754,9 @@ pub fn fixed_cost(
         );
     }
     let mut parts_sorted: Vec<(String, f64)> = parts.clone();
-    parts_sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Python sorts by -round(v) with a stable sort: when two parts round to the same token count,
+    // they keep their insertion order even if their raw decimals differ.
+    parts_sorted.sort_by_key(|x| std::cmp::Reverse(round_int(x.1)));
     let parts_out: Vec<Value> = parts_sorted
         .iter()
         .map(|(k, v)| obj! {"k" => val_s(k), "tokens" => val_i(round_int(*v))})

@@ -91,6 +91,8 @@ def main():
     ap.add_argument("--runs", type=int, default=5)
     args = ap.parse_args()
     rust = os.path.abspath(args.rust)
+    if not os.path.isfile(rust) and not rust.lower().endswith(".exe") and os.path.isfile(rust + ".exe"):
+        rust += ".exe"
     datasets = [x for x in args.datos.split(",") if x]
     out = {}
     for dataset in datasets:

@@ -446,7 +446,9 @@ compruebe lo mismo**. Marca cada una al portarla:
 Portados los 137 casos `test_*` de Python que no son de la migración de precios 0.7→0.8 (los 6 excluidos:
 los 5 de `shipped_prices`/`_user_changes` y `test_install_updates_prices_and_keeps_the_local_ones`, que depende
 de ese mismo movimiento automático de precios editados a `prices.local.json`). Cada caso tiene una función Rust con
-el mismo nombre en `rust/tests/test_*.rs` (7 unitarios propios + 137 de integración = 144 tests).
+el mismo nombre en `rust/tests/test_*.rs` (7 unitarios propios + 138 de integración = 145 tests: los 137
+equivalentes y `test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order`, añadido para el desempate
+de `fixed.parts`).
 
 `tests/support.py` tiene los generadores de registros (`record`, etc.): tradúcelos a un módulo de ayuda en `rust/tests/`.
 
@@ -537,8 +539,9 @@ documento; rama subida a `origin` y jobs `rust` de GitHub Actions en Ubuntu, mac
   `cargo test` en Ubuntu/macOS/Windows; en Ubuntu además `extract_page.py --check` y el arnés. `rust/target/` en
   `.gitignore`. Como la CI original solo se dispara en `main`/`develop` o en `pull_request`, se añadió `feature/rust`
   a `on.push.branches` para poder verificar esta rama por push (se puede quitar al abrir el PR; `pull_request` ya corre).
-- `cargo fmt --check` OK · `cargo clippy --all-targets -- -D warnings` OK · `cargo test` 144 tests OK
-  (7 unitarios + 137 de integración, equivalentes uno a uno a los 137 casos Python no excluidos).
+- `cargo fmt --check` OK · `cargo clippy --all-targets -- -D warnings` OK · `cargo test` 145 tests OK
+  (7 unitarios + 138 de integración: los 137 equivalentes uno a uno a los casos Python no excluidos, más el
+  desempate de `fixed.parts`).
 
 ### Fase 1 — configuración, esquema e ingesta
 - `paths.rs`, `config.rs`, `db.rs`, `ingest.rs`, `prices.rs`; subcomando `ingest`.
@@ -608,8 +611,10 @@ documento; rama subida a `origin` y jobs `rust` de GitHub Actions en Ubuntu, mac
   horarias: `{"ok": true, "phase": 7, "checks": 209}` (209 comprobaciones, 0 fallos; incluye `ingest-count` por
   caso, `edge-days` de HTTP en `edge` y los 7 bloques del instalador/ciclo de vida).
 - Equivalencia de tests: los 137 casos `test_*` de Python no excluidos tienen una función Rust con el mismo nombre
-  y las mismas entradas/comprobaciones (`rust/tests/test_*.rs`), 137 + 7 unitarios = 144 tests en verde. Los 6 casos
-  excluidos son los de la migración única de precios 0.7→0.8 descrita en la sección 11.
+  y las mismas entradas/comprobaciones (`rust/tests/test_*.rs`), 137 + 7 unitarios = 144 tests en verde, más
+  `test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order` (145 en total) y el caso de dos servidores
+  MCP con 14.75/15.25 tokens en la forma de `edge` (ambos redondean a 15 y conservan el orden de inserción). Los 6
+  casos excluidos son los de la migración única de precios 0.7→0.8 descrita en la sección 11.
   - `test_the_schema_is_checked_once_per_database_and_version` cuenta las DDL con
     `db::ENSURE_SCHEMA_CALLS` (`AtomicUsize`): 1 tras dos conexiones, 2 cuando otro proceso cambia el esquema y 3
     tras borrar la base de datos, igual que el contador de `_ensure_schema` de Python.
@@ -748,6 +753,17 @@ decisión que no esté en este documento. Una línea por punto con fichero:líne
   con un helper del propio test; el arnés aplica el contrato equivalente en `compare.py::base_env`. El cálculo de
   coste de `CostTest` y el benchmark de `BenchmarkTest` usan los mismos precios/entradas y comprueban los mismos
   valores que Python.
+- **Orden de `fixed.parts` (`tracker.py:1162` frente a `rust/src/data.rs::fixed_cost`):** Python ordena
+  `sorted(({"k": k, "tokens": round(v)} …), key=lambda x: -x["tokens"])`, por el entero ya redondeado y de forma
+  estable; Rust ordenaba por el `f64` sin redondear y desempataba con decimales que Python ya no ve (`mcp:t3-code`
+  14.75 y `mcp:terminal` 15.25 en `edge`, ambos 15; en `real`, dos servidores con 20 tokens). Corregido con
+  `sort_by_key(Reverse(round_int(x.1)))`, que también es estable. Revisadas las demás `sorted(` de `tracker.py`
+  (modelos por longitud, `past`, costes, causas/top, rereads por contador, loops, mtime, `caps`, `parts` de
+  insights, `recs` por `impact`/estado, cadenas, etc.): todas ordenan por valores enteros, cadenas o `f64` sin
+  redondear ya idénticos en ambos lados; `fixed.parts` era el único caso de clave redondeada antes de ordenar.
+- **Arnés: `--rust` sin `.exe` en Windows (`compare.py` y `perf.py`):** si la ruta no existe y no acaba en `.exe`,
+  el arnés prueba `ruta + ".exe"` antes de dar el error «rust executable not found»; el ejemplo de la cabecera
+  `--rust rust/target/release/tokenometro` funciona en Windows y en Unix.
 - **Detalles del arnés:** ignora `generated` en `/api/data` y `at` en `plan.json` (reloj de pared); normaliza los
   tokens aleatorios de página/`.control`/`pid`; espera a que terminen las instantáneas de fondo de ambos servidores
   antes de comparar; compara el contenido de la copia de seguridad más reciente (no el número de copias, porque dos

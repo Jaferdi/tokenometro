@@ -224,7 +224,10 @@ def make_edge(home):
                                 "tools": [{"name": "mcp__búsqueda__a", "description": "d" * 100},
                                           {"name": "mcp__x__y__z", "description": "q"},
                                           {"name": "mcp__a__b", "defer_loading": True},
-                                          {"name": "plain"}, 5, "x"]}}))
+                                          {"name": "plain"}, 5, "x",
+                                          # both round to 15 tokens (14.75 vs 15.25): Python keeps insertion order
+                                          {"name": "mcp__t3-code__a", "description": "d" * 13},
+                                          {"name": "mcp__terminal__a", "description": "d" * 14}]}}))
     write_jsonl(os.path.join(sd, "a-secrets.jsonl"), lines)
 
     # 5) huge record with "type":"user" inside the payload, but "type" not first
@@ -1307,6 +1310,8 @@ def main():
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     rust = os.path.abspath(args.rust)
+    if not os.path.isfile(rust) and not rust.lower().endswith(".exe") and os.path.isfile(rust + ".exe"):
+        rust += ".exe"
     if not os.path.isfile(rust):
         sys.exit(f"rust executable not found: {rust}")
     tzs = [x for x in args.tz.split(",") if x]
