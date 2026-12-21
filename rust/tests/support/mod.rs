@@ -6,6 +6,7 @@ use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use tokenometro::paths;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -13,20 +14,114 @@ pub fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Destinations the installer would use with the developer's own environment, captured before a
+/// test fakes HOME/USERPROFILE/LOCALAPPDATA so the guard can refuse to write there.
+fn real_destinations() -> Vec<String> {
+    let home = if cfg!(windows) {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("HOME").ok().filter(|v| !v.is_empty()))
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+    };
+    let mut out = Vec::new();
+    if let Some(h) = home {
+        out.push(paths::join(&h, ".claude"));
+        out.push(paths::join(&h, ".local/share/tokenometro"));
+        if cfg!(windows) {
+            out.push(paths::join(
+                &paths::join(&h, "AppData/Local"),
+                "tokenometro",
+            ));
+        }
+    }
+    if let Ok(l) = std::env::var("LOCALAPPDATA") {
+        if !l.is_empty() {
+            out.push(paths::join(&l, "tokenometro"));
+        }
+    }
+    if let Ok(t) = std::env::var("TOKENOMETRO_HOME") {
+        if !t.is_empty() {
+            out.push(t);
+        }
+    }
+    if let Ok(c) = std::env::var("CLAUDE_CONFIG_DIR") {
+        if let Some(first) = c.split(',').next().map(str::trim).filter(|x| !x.is_empty()) {
+            out.push(first.to_string());
+        }
+    }
+    out
+}
+
+fn resolve(p: &str) -> std::path::PathBuf {
+    let path = Path::new(p);
+    let mut missing = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            let mut out = c;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                missing.push(name.to_os_string());
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn norm(p: &str) -> String {
+    let mut s = resolve(p).to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    if cfg!(windows) {
+        s = s.to_lowercase();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn inside(child: &str, root: &str) -> bool {
+    let c = norm(child);
+    let r = norm(root);
+    c == r || c.starts_with(&format!("{}/", r))
+}
+
 pub struct Env {
     pub tmp: tempfile::TempDir,
     pub home: String,
     pub app: String,
+    pub localappdata: String,
+    real_dests: Vec<String>,
     saved: Vec<(String, Option<String>)>,
 }
 
 impl Env {
     pub fn new() -> Env {
+        let real_dests = real_destinations();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home").to_string_lossy().into_owned();
         let app = tmp.path().join("app").to_string_lossy().into_owned();
+        let localappdata = tmp
+            .path()
+            .join("localappdata")
+            .to_string_lossy()
+            .into_owned();
         std::fs::create_dir_all(Path::new(&home).join(".claude").join("projects")).unwrap();
         std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&localappdata).unwrap();
         let repo_prices = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -51,6 +146,7 @@ impl Env {
             saved.push((k.to_string(), std::env::var(k).ok()));
             std::env::set_var(k, &home);
         }
+        std::env::set_var("LOCALAPPDATA", &localappdata);
         for (k, v) in [
             ("TOKENOMETRO_HOME", app.as_str()),
             ("TOKENOMETRO_PRICE_REFRESH", "0"),
@@ -58,12 +154,63 @@ impl Env {
         ] {
             std::env::set_var(k, v);
         }
-        Env {
+        let env = Env {
             tmp,
             home,
             app,
+            localappdata,
+            real_dests,
             saved,
+        };
+        env.guard();
+        env
+    }
+
+    /// Why `dest` is not a safe test destination, or None when it is inside this test's temporary
+    /// folder and outside the developer's real profile.
+    pub fn destination_problem(&self, dest: &str) -> Option<String> {
+        let tmp = self.tmp.path().to_string_lossy().into_owned();
+        if !inside(dest, &tmp) {
+            return Some(format!("is outside the temporary folder {}", tmp));
         }
+        for real in &self.real_dests {
+            if inside(dest, real) {
+                return Some(format!("falls inside the real user folder {}", real));
+            }
+        }
+        None
+    }
+
+    pub fn assert_safe_dest(&self, what: &str, dest: &str) {
+        if let Some(problem) = self.destination_problem(dest) {
+            panic!("test guard: {} ({}) {}", what, dest, problem);
+        }
+    }
+
+    /// Aborts before install/uninstall/start writes anywhere outside this test's temporary folder,
+    /// in particular inside the developer's real user profile.
+    pub fn guard(&self) {
+        let claude = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+        assert!(
+            claude.is_empty(),
+            "test guard: CLAUDE_CONFIG_DIR={} is still pointing at a real folder",
+            claude
+        );
+        for k in ["HOME", "USERPROFILE", "LOCALAPPDATA", "TOKENOMETRO_HOME"] {
+            let v = std::env::var(k).unwrap_or_default();
+            assert!(!v.is_empty(), "test guard: {} is not set", k);
+            self.assert_safe_dest(k, &v);
+        }
+        self.assert_safe_dest("paths::data_dir", &paths::data_dir());
+        self.assert_safe_dest("paths::base_dir", &paths::base_dir());
+        self.assert_safe_dest(
+            "settings.json",
+            &paths::join(&paths::join(&self.home, ".claude"), "settings.json"),
+        );
+    }
+
+    pub fn real_dests(&self) -> &[String] {
+        &self.real_dests
     }
 
     pub fn projects(&self) -> String {

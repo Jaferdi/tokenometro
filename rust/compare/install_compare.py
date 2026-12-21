@@ -77,6 +77,7 @@ def env_install(home, port="7999"):
         "TOKENOMETRO_PORT": str(port),
         "TOKENOMETRO_NO_START": "1",
     })
+    C.guard_temp_env(e)
     return e
 
 

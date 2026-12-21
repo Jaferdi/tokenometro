@@ -14,7 +14,7 @@ from http.server import ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import read_text, read, Base, req, ROOT  # noqa: E402
+from support import read_text, read, Base, req, ROOT, guard_env  # noqa: E402
 import demo  # noqa: E402,F401  (needs ROOT on sys.path, set by support)
 
 
@@ -113,12 +113,17 @@ class InstallerTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(os.path.join(self.home, ".claude", "projects"))
-        self.env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, LOCALAPPDATA=os.path.join(self.home, "AppData"),
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")
+                    and not k.startswith("TOKENOMETRO_")}
+        self.env.update(HOME=self.home, USERPROFILE=self.home, LOCALAPPDATA=os.path.join(self.home, "AppData"),
                         TOKENOMETRO_NO_START="1", TOKENOMETRO_PORT="7998", PYTHONIOENCODING="utf-8")
+        guard_env(self.env, self.tmp)
         self.settings = os.path.join(self.home, ".claude", "settings.json")
 
     def install(self, *args):
         import subprocess
+        guard_env(self.env, self.tmp)
         return subprocess.run([sys.executable, os.path.join(ROOT, "install.py"), *args], env=self.env,
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
 

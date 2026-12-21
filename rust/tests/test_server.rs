@@ -49,6 +49,7 @@ fn demo_setup() -> (Env, App) {
 
 #[test]
 fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
+    let _g = lock();
     // demo.py is not migrated (section 1); this is the same environment contract the comparison harness builds.
     std::env::set_var("CLAUDE_CONFIG_DIR", "/real/claude");
     std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
@@ -225,13 +226,99 @@ fn test_quit_needs_the_token() {
 
 // ---------------------------------------------------------------- InstallerTest (price migration 0.7->0.8 cases excluded)
 
+struct FakeServer {
+    port: u16,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeServer {
+    fn start(port: u16, header: &'static str, token: Option<&'static str>) -> FakeServer {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        let handle = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let tok = text.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("X-Tokenometro-Token") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let (status, ctype, body): (&str, &str, &str) = if path.starts_with("/api/quit") {
+                    if token.is_some() && tok.as_deref() == token {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ("200 OK", "text/plain", "bye")
+                    } else {
+                        ("403 Forbidden", "text/html", "no")
+                    }
+                } else if path.starts_with("/api/data") {
+                    ("200 OK", "application/json", "{\"kpi_range\":{}}")
+                } else if path.starts_with("/health") {
+                    ("200 OK", "text/plain", "ok")
+                } else {
+                    ("404 Not Found", "text/html", "no")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nServer: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status, header, ctype, body.len(), body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        FakeServer {
+            port,
+            stopped,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn installer_env() -> Env {
     let env = Env::new();
-    if cfg!(windows) {
-        std::env::set_var("LOCALAPPDATA", paths::join(&env.home, "AppData"));
-    }
     std::env::set_var("TOKENOMETRO_NO_START", "1");
     std::env::set_var("TOKENOMETRO_PORT", "7998");
+    env.guard();
     env
 }
 
@@ -277,18 +364,17 @@ fn run_installer(
             cmd.arg(a);
         }
     }
+    env.guard();
     cmd.env_remove("TOKENOMETRO_HOME")
         .env_remove("TOKENOMETRO_AUTO_APPLY")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env("HOME", &env.home)
         .env("USERPROFILE", &env.home)
+        .env("LOCALAPPDATA", &env.localappdata)
         .env("TOKENOMETRO_NO_START", "1")
         .env("TOKENOMETRO_PORT", "7998")
         .env("TOKENOMETRO_UPDATE_CHECK", "0")
         .env("TOKENOMETRO_PRICE_REFRESH", "0");
-    if cfg!(windows) {
-        cmd.env("LOCALAPPDATA", paths::join(&env.home, "AppData"));
-    }
     let out = cmd.output().unwrap();
     (
         out.status.code().unwrap_or(-1),
@@ -380,6 +466,65 @@ fn test_statusline_is_ours_when_free() {
 }
 
 #[test]
+fn test_install_stops_a_python_server_started_from_the_hook_folder() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let py_dir = paths::join(
+        &paths::join(&env.tmp.path().to_string_lossy(), "python"),
+        "tokenometro",
+    );
+    std::fs::create_dir_all(&py_dir).unwrap();
+    std::fs::write(
+        paths::join(&py_dir, ".control"),
+        json!({"port": 7998, "pid": 1, "token": "python-token"}).to_string(),
+    )
+    .unwrap();
+    let hook = format!("python3 \"{}/start.py\"", py_dir.replace('\\', "/"));
+    env.write_settings(
+        &json!({
+            "hooks": {"SessionStart": [
+                {"matcher": "startup", "hooks": [{"type": "command", "command": hook}]},
+                {"matcher": "x", "hooks": [{"type": "command", "command": "echo mine"}]}
+            ]},
+            "statusLine": {"type": "command", "command": "mybar"}
+        })
+        .to_string(),
+    );
+    let server = FakeServer::start(7998, "BaseHTTP/0.6 Python/3.12", Some("python-token"));
+    let (rc, out, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    assert!(!out.contains("another program"), "{}", out);
+    assert!(!start::listening(&server.port.to_string()));
+    assert!(server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let hooks = hooks_of(&env);
+    assert!(hooks.iter().any(|h| h == "echo mine"), "{:?}", hooks);
+    assert!(
+        hooks
+            .iter()
+            .any(|h| install::is_ours_command(h) && h.contains("start")),
+        "{:?}",
+        hooks
+    );
+    assert!(!hooks.iter().any(|h| h.contains("start.py")), "{:?}", hooks);
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    assert_eq!(s["statusLine"]["command"], "mybar");
+}
+
+#[test]
+fn test_install_leaves_a_foreign_server_on_the_port_alone() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let server = FakeServer::start(7998, "nginx/1.27", None);
+    let (rc, out, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    assert!(out.contains("used by another program"), "{}", out);
+    assert!(start::listening(&server.port.to_string()));
+    assert!(!server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
 fn test_invalid_settings_is_left_alone() {
     let _g = lock();
     let env = installer_env();
@@ -420,11 +565,32 @@ fn test_only_the_three_newest_settings_backups_are_kept() {
 }
 
 #[test]
+fn test_harness_guard_refuses_destinations_outside_the_temporary_folder() {
+    let _g = lock();
+    let env = installer_env();
+    env.guard();
+    for k in ["HOME", "USERPROFILE", "LOCALAPPDATA"] {
+        let v = std::env::var(k).unwrap();
+        assert!(env.destination_problem(&v).is_none(), "{}={}", k, v);
+    }
+    let outside = format!("{}-outside", env.tmp.path().to_string_lossy());
+    assert!(env.destination_problem(&outside).is_some());
+    for real in env.real_dests() {
+        assert!(
+            env.destination_problem(real).is_some(),
+            "the guard must refuse the real destination {}",
+            real
+        );
+    }
+}
+
+#[test]
 fn test_plugin_sync_keeps_prices_current_and_reports_code_changes() {
     let _g = lock();
     let env = installer_env();
     let src = installer_src(&env);
     let dest = paths::join(&env.tmp.path().to_string_lossy(), "data");
+    env.assert_safe_dest("sync dest", &dest);
     assert!(start::sync(&src, &dest).unwrap());
     for f in [
         start::exe_name(),

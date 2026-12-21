@@ -32,6 +32,7 @@ def base_env(home, tz, extra=None):
     env = {k: v for k, v in os.environ.items() if k not in DROP_ENV and not k.startswith(DROP_ENV_PREFIX)}
     env["HOME"] = home
     env["USERPROFILE"] = home
+    env["LOCALAPPDATA"] = os.path.join(home, "AppData", "Local")
     if tz:
         env["TZ"] = tz
     env["PYTHONIOENCODING"] = "utf-8"
@@ -40,6 +41,36 @@ def base_env(home, tz, extra=None):
     if extra:
         env.update(extra)
     return env
+
+
+def guard_temp_env(env):
+    """Abort if an install/uninstall comparison test would write inside the real user profile."""
+    tmp = os.path.realpath(tempfile.gettempdir())
+
+    def inside(path, root):
+        path, root = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+        try:
+            return os.path.commonpath([path, root]) == root
+        except ValueError:
+            return False
+
+    for k in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
+        v = env.get(k)
+        if not v or not inside(v, tmp):
+            raise RuntimeError("test guard: %s=%r is outside the temporary folder %r" % (k, v, tmp))
+    real = [os.environ.get(k) for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA")]
+    data = os.path.join(env["LOCALAPPDATA"], "tokenometro") if os.name == "nt" else \
+        os.path.join(env["HOME"], ".local", "share", "tokenometro")
+    for d in (data, os.path.join(env["HOME"], ".claude", "settings.json")):
+        if not inside(d, tmp):
+            raise RuntimeError("test guard: destination %r is outside the temporary folder %r" % (d, tmp))
+        for r in real:
+            if not r:
+                continue
+            for real_dest in (os.path.join(r, "tokenometro"), os.path.join(r, ".claude"),
+                              os.path.join(r, ".local", "share", "tokenometro")):
+                if inside(d, real_dest):
+                    raise RuntimeError("test guard: destination %r falls inside the real user folder %r" % (d, real_dest))
 
 
 def copy_app(src_files, dest, clients=None, prices_local=None, extra=None):
