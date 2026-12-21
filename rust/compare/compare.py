@@ -873,7 +873,8 @@ def wait_snapshot(proc, home, env_extra, started, log_path, timeout=60):
 
 def norm_data(v):
     if isinstance(v, dict):
-        return {k: norm_data(x) for k, x in v.items() if k != "generated"}
+        # "savings" is only in the Rust version: Python is about to be removed
+        return {k: norm_data(x) for k, x in v.items() if k not in ("generated", "savings")}
     if isinstance(v, list):
         return [norm_data(x) for x in v]
     return v

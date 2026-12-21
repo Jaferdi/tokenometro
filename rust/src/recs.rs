@@ -188,15 +188,15 @@ pub fn _bench_rows(rows: &[(String, String, Option<f64>)], day: Option<&str>) ->
     ))
 }
 
-/// Benchmark of a card from its [(day, status, impact)] snapshots. None if there is nothing to compare.
-/// (Python's _bench_rows; kept separate from benchmark management code.)
-pub fn attach_benchmark(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<(), String> {
+type BenchHist = Vec<(String, Vec<(String, String, Option<f64>)>)>;
+
+fn bench_hist(con: &rusqlite::Connection) -> Result<BenchHist, String> {
     let rows = db::q(
         con,
         "SELECT id, day, status, impact FROM recs_hist ORDER BY day",
         &[],
     )?;
-    let mut hist: Vec<(String, Vec<(String, String, Option<f64>)>)> = Vec::new();
+    let mut hist: BenchHist = Vec::new();
     for r in &rows {
         let rid = str_of(r, "id");
         let entry = (
@@ -210,6 +210,13 @@ pub fn attach_benchmark(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<
             hist.push((rid, vec![entry]));
         }
     }
+    Ok(hist)
+}
+
+/// Benchmark of a card from its [(day, status, impact)] snapshots. None if there is nothing to compare.
+/// (Python's _bench_rows; kept separate from benchmark management code.)
+pub fn attach_benchmark(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<(), String> {
+    let hist = bench_hist(con)?;
     for x in recs.iter_mut() {
         if !x.contains_key("benchmark") {
             x.insert("benchmark".to_string(), Value::Null);
@@ -397,6 +404,65 @@ pub fn attach_applied(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Estimated savings of what was applied from the dashboard, in dollars. Each snapshot already covers 7 days,
+/// so the daily rate is a seventh of the drop and it is multiplied by calendar days: adding the snapshots up
+/// would count the same money up to 7 times.
+pub fn savings(con: &rusqlite::Connection, recs: &[Rec]) -> Result<Value, String> {
+    let hist = bench_hist(con)?;
+    let today = timeutil::today_local();
+    let mut items: Vec<Value> = Vec::new();
+    let (mut total, mut per_day, mut waiting) = (0.0, 0.0, 0);
+    let mut since = Value::Null;
+    for r in &db::q(con, "SELECT id, day FROM applied ORDER BY day, id", &[])? {
+        let id = str_of(r, "id");
+        let day = str_of(r, "day");
+        let Some(date) = parse_date(&day) else {
+            continue;
+        };
+        let bm = hist
+            .iter()
+            .find(|(rid, _)| *rid == id)
+            .and_then(|(_, h)| _bench_rows(h, Some(&day)));
+        // no snapshot since the change yet: it is still being measured
+        let verdict = bm
+            .as_ref()
+            .map_or("waiting".to_string(), |b| str_of(b, "verdict"));
+        let mean = |k: &str| bm.as_ref().and_then(|b| b.get(k)).and_then(num_f);
+        let rate = match (verdict.as_str(), mean("before"), mean("after")) {
+            ("better", Some(b), Some(a)) => (b - a) / 7.0,
+            _ => 0.0,
+        };
+        let saved = rate * timeutil::days_between(today, date).max(0) as f64;
+        if verdict == "better" && since.is_null() {
+            since = val_s(&day);
+        }
+        if verdict == "waiting" {
+            waiting += 1;
+        }
+        total += saved;
+        per_day += rate;
+        let title = recs
+            .iter()
+            .find(|x| str_of(x, "id") == id)
+            .map_or(id.clone(), |x| str_of(x, "title"));
+        items.push(obj! {
+            "id" => val_s(&id),
+            "title" => val_s(&title),
+            "day" => val_s(&day),
+            "total" => val_f(saved),
+            "per_day" => val_f(rate),
+            "verdict" => val_s(&verdict),
+        });
+    }
+    Ok(obj! {
+        "total" => val_f(total),
+        "per_day" => val_f(per_day),
+        "since" => since,
+        "waiting" => val_i(waiting),
+        "items" => Value::Array(items),
+    })
 }
 
 // ---------------------------------------------------------------- study funnel

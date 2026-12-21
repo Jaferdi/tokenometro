@@ -22,6 +22,12 @@ const DAYS: i64 = 365;
 /// The last days are busy; the older ones only feed the views that look back a year.
 const BUSY_DAYS: i64 = 30;
 const COMPACT_AT: i64 = 300_000;
+/// The compaction limit is the recommendation the demo already applied, so there are savings to show.
+const APPLIED: &str = "ctx";
+const APPLIED_DAYS: i64 = 20;
+/// What it wasted every 7 days before that, in dollars.
+const WASTED_BEFORE: f64 = 6.0;
+const COMPACTIONS_BEFORE: f64 = 2.0;
 const PREFIX: &str = "tokenometro-demo-";
 /// Command the child runs. It is not in the help and refuses to run outside a demo.
 pub const CHILD: &str = "demo-serve";
@@ -587,7 +593,10 @@ fn fill(folder: &Folder, prices: &str, now: DateTime<Utc>) -> std::io::Result<us
     fs::create_dir_all(home.join(".claude"))?;
     fs::create_dir_all(&app)?;
     fs::copy(prices, app.join("prices.json"))?;
-    fs::write(home.join(".claude").join("settings.json"), "{}")?;
+    fs::write(
+        home.join(".claude").join("settings.json"),
+        json!({"autoCompactWindow": COMPACT_AT}).to_string(),
+    )?;
     let cut = add_days(today_local(), -10).format("%Y-%m-%d").to_string();
     fs::write(
         app.join("clients.json"),
@@ -824,8 +833,23 @@ pub fn run(args: &[String], open_browser: fn(&str)) -> Result<(), String> {
 }
 
 /// A real install builds this hourly. The demo fakes a week of it so the cards have passed the study,
-/// except the cheapest one, left under study to show what that looks like.
+/// except the cheapest one, left under study to show what that looks like. The one already applied also gets
+/// the photos from before the change.
 fn seed_history(app: &App) -> Result<(), String> {
+    let con = db::connect(app)?;
+    let since = add_days(today_local(), -APPLIED_DAYS)
+        .format("%Y-%m-%d")
+        .to_string();
+    db::exec(
+        &con,
+        "INSERT OR REPLACE INTO applied(id, at, day, prev, backup) VALUES(?,?,?,?,'')",
+        &[
+            db::s(APPLIED),
+            db::s(&format!("{since}T10:00:00")),
+            db::s(&since),
+            db::s(&json!({"autoCompactWindow": crate::settings::absent()}).to_string()),
+        ],
+    )?;
     let mut ctx = Ctx::new();
     ctx.set_lang(&app.lang_default, app);
     let r = crate::data::data(app, &ctx, 7, ALL, &app.cut_default)?;
@@ -836,11 +860,18 @@ fn seed_history(app: &App) -> Result<(), String> {
         .unwrap_or_default();
     let impact = |x: &Map<String, Value>| x.get("impact").and_then(Value::as_f64).unwrap_or(0.0);
     recs.sort_by(|a, b| impact(a).total_cmp(&impact(b)));
-    let con = db::connect(app)?;
     for (i, x) in recs.iter().enumerate() {
-        let days = if i == 0 && recs.len() > 1 { 1 } else { 7 };
+        let applied = x.get("id").and_then(Value::as_str) == Some(APPLIED);
+        let days = if applied {
+            APPLIED_DAYS + 1 + 14
+        } else if i == 0 && recs.len() > 1 {
+            1
+        } else {
+            7
+        };
         let col = |k: &str| x.get(k).map_or(Sql::Null, db::from_json);
         for d in 0..days {
+            let before = applied && d > APPLIED_DAYS;
             let day = add_days(today_local(), -d).format("%Y-%m-%d").to_string();
             db::exec(
                 &con,
@@ -848,9 +879,21 @@ fn seed_history(app: &App) -> Result<(), String> {
                 &[
                     Sql::Text(day),
                     col("id"),
-                    col("status"),
-                    col("impact"),
-                    col("metric"),
+                    if before {
+                        db::s("todo")
+                    } else {
+                        col("status")
+                    },
+                    if before {
+                        Sql::Real(WASTED_BEFORE)
+                    } else {
+                        col("impact")
+                    },
+                    if before {
+                        Sql::Real(COMPACTIONS_BEFORE)
+                    } else {
+                        col("metric")
+                    },
                 ],
             )?;
         }

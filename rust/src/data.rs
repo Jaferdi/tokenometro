@@ -2733,6 +2733,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     recs::attach_applied(&con, &mut recs)?;
     recs::attach_benchmark(&con, &mut recs)?;
     recs::attach_benchmark_texts(ctx, app, &mut recs);
+    res.insert("savings".to_string(), recs::savings(&con, &recs)?);
     let rf = recs_file_path(app, None);
     let sep = crate::paths::sep();
     let prefix = format!("{}{}", app.paths.home, sep);

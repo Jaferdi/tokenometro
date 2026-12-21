@@ -172,6 +172,126 @@ fn test_the_text_is_translated() {
     assert!(text.contains("funciona"), "{}", text);
 }
 
+type Photos = Vec<(i64, Option<f64>)>;
+
+fn photos(days: std::ops::RangeInclusive<i64>, impact: f64) -> Photos {
+    days.map(|i| (i, Some(impact))).collect()
+}
+
+/// Savings of a recommendation "x" with those snapshots, applied that many days ago (None: never).
+fn run_savings(app: &App, applied: Option<i64>, photos: &Photos) -> Value {
+    let con = db::connect(app).unwrap();
+    for (days_ago, impact) in photos {
+        db::exec(
+            &con,
+            "INSERT INTO recs_hist(day, id, status, impact, metric) VALUES(?,'x','ok',?,1)",
+            &[db::s(&d(*days_ago)), impact.map_or(db::SqlArg::Null, db::f)],
+        )
+        .unwrap();
+    }
+    if let Some(days_ago) = applied {
+        db::exec(
+            &con,
+            "INSERT INTO applied(id, at, day, prev, backup) VALUES('x','',?,'{}','')",
+            &[db::s(&d(days_ago))],
+        )
+        .unwrap();
+    }
+    let mut rec = base_rec("ok");
+    rec.insert("title".into(), val_s("Card x"));
+    recs::savings(&con, &[rec]).unwrap()
+}
+
+fn near(v: &Value, want: f64) -> bool {
+    (v.as_f64().unwrap() - want).abs() < 1e-9
+}
+
+#[test]
+fn test_savings_are_a_seventh_of_the_drop_per_calendar_day() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let mut rows = photos(11..=24, 14.0);
+    rows.extend(photos(1..=10, 7.0));
+    let r = run_savings(&app, Some(10), &rows);
+    assert!(near(&r["per_day"], 1.0), "{}", r);
+    assert!(near(&r["total"], 10.0), "{}", r);
+    assert_eq!(r["since"], d(10));
+    assert_eq!(r["waiting"], 0);
+    let x = &r["items"][0];
+    assert_eq!((&x["id"], &x["title"]), (&json!("x"), &json!("Card x")));
+    assert_eq!(
+        (&x["day"], &x["verdict"]),
+        (&json!(d(10)), &json!("better"))
+    );
+    assert!(near(&x["total"], 10.0) && near(&x["per_day"], 1.0), "{}", r);
+}
+
+#[test]
+fn test_savings_with_missing_snapshots_still_count_calendar_days() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let mut rows = photos(21..=34, 14.0);
+    rows.extend(photos(14..=20, 7.0));
+    rows.extend((1..=5).map(|i| (i, None)));
+    let r = run_savings(&app, Some(20), &rows);
+    assert!(near(&r["per_day"], 1.0), "{}", r);
+    assert!(near(&r["total"], 20.0), "{}", r);
+}
+
+#[test]
+fn test_only_a_proven_improvement_adds_savings() {
+    let _g = lock();
+    let before = photos(11..=24, 14.0);
+    let with = |after: Photos| [before.clone(), after].concat();
+    let cases: Vec<(&str, i64, Photos)> = vec![
+        ("waiting", 10, with(photos(5..=10, 1.0))),
+        ("waiting", 10, before.clone()),
+        ("waiting", 10, with((1..=10).map(|i| (i, None)).collect())),
+        ("nobase", 10, photos(1..=10, 1.0)),
+        ("same", 10, with(photos(1..=10, 13.0))),
+        ("worse", 10, with(photos(1..=10, 28.0))),
+    ];
+    for (verdict, day, rows) in cases {
+        let _env = Env::new();
+        let r = run_savings(&App::new(), Some(day), &rows);
+        assert_eq!(r["items"][0]["verdict"], verdict, "{}", r);
+        assert_eq!(r["waiting"], i64::from(verdict == "waiting"), "{}", r);
+        assert!(near(&r["total"], 0.0) && near(&r["per_day"], 0.0), "{}", r);
+        assert!(near(&r["items"][0]["total"], 0.0), "{}", r);
+        assert!(r["since"].is_null(), "{}", r);
+    }
+}
+
+#[test]
+fn test_savings_ignore_what_was_not_applied_from_the_dashboard() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let mut rows = photos(11..=24, 14.0);
+    rows.extend(photos(1..=10, 7.0));
+    let r = run_savings(&app, None, &rows);
+    assert!(near(&r["total"], 0.0), "{}", r);
+    assert_eq!(r["items"], json!([]));
+}
+
+#[test]
+fn test_savings_stay_in_dollars_whatever_the_currency_period_or_client() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let mut rows = photos(11..=24, 14.0);
+    rows.extend(photos(1..=10, 7.0));
+    run_savings(&app, Some(10), &rows);
+    for (currency, days, client) in [("USD", 30, ALL), ("EUR", 7, "nobody")] {
+        let mut ctx = Ctx::new();
+        ctx.set_currency(currency, &app);
+        let r = data(&app, &ctx, days, client, &app.cut_default).unwrap();
+        assert!(near(&r["savings"]["total"], 10.0), "{}", r["savings"]);
+    }
+}
+
 fn write_hooks(env: &Env, hooks: Value) {
     env.write_settings(&json!({"hooks": hooks}).to_string());
 }
