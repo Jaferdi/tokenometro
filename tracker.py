@@ -3011,7 +3011,8 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
  --reel:#1B2338;--reel-fg:#F4F1E6;--dec:#B4352C;
  --fd:"Bahnschrift","DIN Alternate","Barlow Semi Condensed","Roboto Condensed",system-ui,sans-serif;
  --fb:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
- --ease:cubic-bezier(.2,.8,.2,1)}
+ --ease:cubic-bezier(.2,.8,.2,1);
+ --y0:color-mix(in srgb,var(--mut) 14%,var(--card));--y1:color-mix(in srgb,var(--a) 32%,var(--card));--y2:color-mix(in srgb,var(--a) 54%,var(--card));--y3:color-mix(in srgb,var(--a) 77%,var(--card));--y4:var(--a)}
 /* Light by default; dark follows the system unless the user forced light, or when forced dark. */
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
  --bg:#151C2E;--card:#1C2539;--sunk:#121828;--fg:#E7EBF5;--mut:#8D97B0;--line:#2B3550;
@@ -3033,6 +3034,7 @@ header.top>div:first-child{flex:1 1 320px;min-width:0}
 .topbar-in{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;justify-content:space-between;padding:10px 28px;max-width:1680px;margin:0 auto}
 .nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1 1 420px}.nav::-webkit-scrollbar{display:none}
 .nav a{flex:none;color:var(--mut);text-decoration:none;font-weight:600;font-size:13px;padding:6px 10px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;transition:color .15s,background .15s}
+.nav a[hidden]{display:none}
 .nav a:hover{color:var(--fg);background:var(--sunk)}
 .nav a[aria-current]{color:var(--fg);background:var(--card);box-shadow:inset 0 -2px 0 var(--a)}
 .nav .n{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--a);color:var(--card)}
@@ -3175,6 +3177,9 @@ th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-off
 .leg .lg.off{opacity:.45}.leg .lg.all{color:var(--fg);border-color:var(--line)}.leg .lg i{width:10px;height:10px;border-radius:3px;display:inline-block}
 .leg span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut)}.leg i{width:10px;height:10px;border-radius:3px;display:inline-block}
 svg text{fill:var(--mut);font-size:10px;font-family:var(--fb)}
+#heat{overflow-x:auto;padding:2px 0}#heat svg{display:block}#heat rect:focus{outline:none;stroke:var(--fg);stroke-width:2}
+.y0{fill:var(--y0);background:var(--y0)}.y1{fill:var(--y1);background:var(--y1)}.y2{fill:var(--y2);background:var(--y2)}.y3{fill:var(--y3);background:var(--y3)}.y4{fill:var(--y4);background:var(--y4)}
+.yn{fill:transparent;stroke:var(--mut);stroke-opacity:.5;stroke-dasharray:2 2}.leg i.yn{border:1px dashed var(--mut)}
 svg.grow rect{transform-box:fill-box;transform-origin:50% 100%;animation:grow .8s var(--ease) both}
 @keyframes grow{from{transform:scaleY(0)}}
 .cmp td:nth-child(4){font-weight:600}
@@ -3186,7 +3191,7 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 </style></head><body>
 <header class="top"><div><h1 data-i18n="title">Tokenometro</h1><p id="gen"></p><div id="alerts" class="chips" role="status" aria-live="polite"></div></div></header>
 <div class="topbar" id="topbar"><div class="topbar-in"><nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections">
-<a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
+<a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-year" id="nav_y" data-i18n="nav_year" hidden>Year</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
 <div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
 <select id="client" data-i18n-aria="client" aria-label="Client"><option value="all" data-i18n="allclients">All clients</option></select>
 <select id="cur" data-i18n-aria="currency" aria-label="Currency"><option value="EUR">€</option><option value="USD">$</option></select>
@@ -3207,6 +3212,9 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="recs_legend"></p></section>
 <section class="card wide" id="s-daily"><h2 data-i18n="daily_title"></h2><div class="leg" id="leg"></div><div id="daily"></div>
 <p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="daily_note"></p></section>
+<section class="card wide" id="s-year" hidden><h2 data-i18n="year_title"></h2><div id="heat"></div>
+<p id="heat_info" style="margin:8px 0 0"></p><div class="leg" id="heat_leg" style="margin:6px 0 0"></div>
+<p class="mut" id="heat_note" style="font-size:12px;margin:6px 0 0"></p></section>
 <section class="card wide" id="s-ba"><h2><span data-i18n="before_after"></span> <input type="date" id="cut" data-i18n-aria="cut_label"></h2><div id="cmp"></div>
 <p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="ba_note"></p></section>
 <section class="card" id="s-breakdown"><h2 data-i18n="by_model"></h2><div id="models"></div></section>
@@ -3227,6 +3235,7 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  summary:'Period summary',eq_rest:'With a subscription (Pro, Max, Team…) you do not pay this amount, but it lets you compare periods and habits; with the API it is roughly your real bill.',
  eq_usd:'"$ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json).',eq_eur:'"€ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json, in dollars), converted to euros at {rate} €/$',
  recs_title:'Recommended improvements',recs_badge:'based on your data and your settings.json',recs_legend:'Orange: pending · yellow: applied but no clear effect · green: applied and noticeable · blue: informational. The impact is for the selected period.',
+ nav_year:'Year',year_title:'Equivalent cost over the last year',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: no spending',year_none:'{d}: no records yet',year_sum:'{n} days with spending · {c} in total',year_aria:'Calendar of daily spending from {a} to {b}. Move between days with the arrow keys.',year_less:'Less',year_more:'More',year_norec:'No records yet',year_note:'Each color covers a quarter of the days with spending, from the cheapest to the most expensive.',year_since:'Records start on {d}: what was spent before that day is unknown.',
  daily_title:'Equivalent cost per day and token type',before_after:'Before / after',ba_note:'Same number of days on each side of the date. It follows the client filter, not the period one. Use it to see whether a change you made (e.g. a new setting) moved the numbers.',
  by_branch:'By branch / task',branch_badge:'from git',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions opened outside a git repo (say, a folder holding several repos) take the branch from the git commands they ran (switch, checkout, push); with none, they are not listed.',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_mcp:'MCP server {n}',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and the request shape Claude Code logs. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
  no_data:'No data',sort:'Sort',prev:'Previous',next:'Next',of:'of',last5:'in the last 5 h',of_plan:'of the plan',w5:'5 h',wk:'week',
@@ -3259,6 +3268,7 @@ es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos
  summary:'Resumen del periodo',eq_rest:'Con suscripción (Pro, Max, Team…) no pagas esta cantidad, pero sirve para comparar periodos y hábitos; con la API es, aproximadamente, tu factura real.',
  eq_usd:'«$ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json).',eq_eur:'«€ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json, en dólares), pasado a euros a {rate} €/$',
  recs_title:'Mejoras recomendadas',recs_badge:'según tus datos y tu settings.json',recs_legend:'Naranja: pendiente · amarillo: aplicada pero sin efecto claro · verde: aplicada y se nota · azul: informativa. El impacto es del periodo elegido.',
+ nav_year:'Año',year_title:'Coste equivalente del último año',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: sin gasto',year_none:'{d}: aún sin registros',year_sum:'{n} días con gasto · {c} en total',year_aria:'Calendario del gasto diario del {a} al {b}. Muévete entre los días con las flechas.',year_less:'Menos',year_more:'Más',year_norec:'Aún sin registros',year_note:'Cada color abarca una cuarta parte de los días con gasto, de los más baratos a los más caros.',year_since:'Los registros empiezan el {d}: lo que se gastó antes de ese día no se sabe.',
  daily_title:'Coste equivalente por día y tipo de token',before_after:'Antes / después del',ba_note:'Mismo número de días a cada lado de la fecha. Respeta el filtro de cliente, no el de periodo. Sirve para ver si un cambio que hiciste (p. ej. un ajuste nuevo) movió las cifras.',
  by_branch:'Por rama / tarea',branch_badge:'de git',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones abiertas fuera de un repo git (por ejemplo, una carpeta con varios repos) toman la rama de los comandos git que lanzaron (switch, checkout, push); si no hay ninguno, no aparecen.',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_mcp:'Servidor MCP {n}',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y la forma de la petición que registra Claude Code. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
  no_data:'Sin datos',sort:'Ordenar',prev:'Anterior',next:'Siguiente',of:'de',last5:'en las últimas 5 h',of_plan:'del plan',w5:'5 h',wk:'semana',
@@ -3382,6 +3392,36 @@ function stacked(el,rows,keys){const W=Math.max(el.clientWidth,320),H=180,P=28;
  rows.forEach((r,i)=>{let y=H;keys.forEach(k=>{const h=(H-10)*(r[k.k]||0)/max;y-=h;s+='<rect x="'+(P+i*bw+1)+'" y="'+y+'" width="'+Math.max(1,bw-2)+'" height="'+h+'" rx="'+(bw>12?2:0)+'" fill="'+css(k.c)+'" style="animation-delay:'+(i*40)+'ms"><title>'+r.day+' · '+k.n+': '+usd(r[k.k])+'</title></rect>'});
   if(rows.length<=31&&(i%Math.ceil(rows.length/10)==0))s+='<text x="'+(P+i*bw+bw/2)+'" y="'+(H+14)+'" text-anchor="middle">'+r.day.slice(5)+'</text>'});
  s+='<text x="0" y="12">'+usd(max)+'</text></svg>';el.innerHTML=s}
+async function loadYear(c,my){let y=null;
+ try{const res=await fetch('/api/year?client='+encodeURIComponent(c)+'&cur='+CUR.code);if(res.ok)y=await res.json()}catch(e){}
+ if(my!==SEQ)return;
+ $('s-year').hidden=$('nav_y').hidden=!y;if(y)drawYear(y)}
+function drawYear(y){const el=$('heat'),info=$('heat_info'),old=el.querySelector('svg')?el.scrollLeft:null;
+ info.textContent=$('heat_leg').innerHTML=$('heat_note').textContent='';
+ if(!y.days.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
+ // days are counted in UTC so that a clock change cannot repeat or skip one
+ const DAY=864e5,a=Date.parse(y.from),n=(Date.parse(y.to)-a)/DAY+1,mon=d=>(new Date(d).getUTCDay()+6)%7,off=mon(a);
+ const fmt=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',...o}),long=d=>fmt(d,{weekday:'long',day:'numeric',month:'long',year:'numeric'}),date=d=>fmt(d,{day:'numeric',month:'long',year:'numeric'});
+ const by={};y.days.forEach(r=>by[r.day]=r);
+ const paid=y.days.map(r=>r.cost||0).filter(v=>v>0).sort((p,q)=>p-q),cuts=[1,2,3].map(q=>paid[Math.ceil(q*paid.length/4)-1]);
+ const L=34,T=16,weeks=Math.ceil((off+n)/7),G=Math.max(14,Math.min(24,Math.floor((el.clientWidth-L)/weeks)));
+ let s='',lastX=-99;
+ for(let i=0;i<7;i+=2)s+='<text x="0" y="'+(T+i*G+G/2+2)+'">'+esc(fmt(a+(i-off)*DAY,{weekday:'short'}))+'</text>';
+ for(let i=0;i<n;i++){const d=a+i*DAY,k=new Date(d).toISOString().slice(0,10),r=by[k],x=L+Math.floor((i+off)/7)*G,v=r?r.cost||0:0;
+  if((i==0||k.endsWith('-01'))&&n-i>14){if(x-lastX<32)s=s.slice(0,s.lastIndexOf('<text'))+s.slice(s.lastIndexOf('</text>')+7);s+='<text x="'+x+'" y="10">'+esc(fmt(d,{month:'short'}))+'</text>';lastX=x}
+  const none=y.first&&k<y.first,lv=none?'n':v>0?1+cuts.filter(q=>v>q).length:0;
+  s+='<rect class="y'+lv+'" x="'+x+'" y="'+(T+mon(d)*G)+'" width="'+(G-3)+'" height="'+(G-3)+'" rx="3" tabindex="'+(i==n-1?0:-1)+'" role="img"><title>'+esc(t(none?'year_none':r?'year_day':'year_zero',{d:long(d),c:usd(v),n:tok(r&&r.tokens)}))+'</title></rect>'}
+ el.innerHTML='<svg width="'+(L+weeks*G)+'" height="'+(T+7*G)+'" role="group" aria-label="'+esc(t('year_aria',{a:date(a),b:date(Date.parse(y.to))}))+'">'+s+'</svg>';
+ el.scrollLeft=old===null?el.scrollWidth:old;
+ const cells=[...el.querySelectorAll('rect')],sum=t('year_sum',{n:paid.length,c:usd(paid.reduce((p,q)=>p+q,0))}),say=c=>info.textContent=c?c.textContent:sum,here=()=>cells.find(c=>c===document.activeElement);
+ say();
+ el.onmouseover=e=>say(e.target.closest('rect')||here());el.onmouseleave=()=>say(here());
+ cells.forEach(c=>{c.onfocus=()=>say(c);c.onblur=()=>say()});
+ el.onkeydown=e=>{const i=cells.indexOf(document.activeElement),to={ArrowLeft:i-7,ArrowRight:i+7,ArrowUp:i-1,ArrowDown:i+1,Home:0,End:n-1}[e.key];
+  if(i<0||to===undefined)return;e.preventDefault();if(!cells[to])return;cells[i].tabIndex=-1;cells[to].tabIndex=0;cells[to].focus()};
+ const cut=y.first>y.from;
+ $('heat_leg').innerHTML='<span>'+t('year_less')+[0,1,2,3,4].map(l=>'<i class="y'+l+'"></i>').join('')+t('year_more')+'</span>'+(cut?'<span><i class="yn"></i>'+t('year_norec')+'</span>':'');
+ $('heat_note').textContent=t('year_note')+(cut?' '+t('year_since',{d:date(Date.parse(y.first))}):'')}
 const pct=v=>(v||0).toFixed(0)+'%';
 const FITN={opus:'Opus',opusplan:'opusplan',sonnet:'Sonnet',haiku:'Haiku'};
 const fit=x=>{const f=x.fit;if(!f)return '<span class="mut">-</span>';return '<span class="fit fit-'+f.model+'" title="'+esc(f.why)+'">'+FITN[f.model]+'</span>'+(f.save>=0.5?'<br><span class="mut">−'+usd(f.save)+'</span>':'')};
@@ -3439,7 +3479,7 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
   [t('subagents'),(k.cost?100*k.sub_cost/k.cost:0).toFixed(0)+'%',t('of_cost'),'help_sub'],
   [t('cache_write'),usd(k.c_cw),t('pct_cost_comp',{p:(k.cost?100*k.c_cw/k.cost:0).toFixed(0),n:k.compacts}),'help_cw'],[t('over_k',{n:tok(L.ctx)}),'~'+usd(k.over),t('over_sub',{p:(k.cost?100*k.over/k.cost:0).toFixed(0),n:tok(L.ctx)}),'help_over']].map(x=>'<div class="k" title="'+esc(t(x[3],{n:tok(L.ctx)}))+'"><span>'+x[0]+'</span><b>'+x[1]+'</b><span>'+x[2]+'</span></div>').join('');
  const keys=[{k:'c_cr',n:t('cache_read'),c:'--b'},{k:'c_cw',n:t('cache_write'),c:'--c'},{k:'c_inp',n:t('input_nc'),c:'--e'},{k:'c_out',n:t('output_think'),c:'--d'}];
- DROWS=r.daily;DKEYS=keys;drawDaily();FIRST=false;
+ DROWS=r.daily;DKEYS=keys;drawDaily();FIRST=false;loadYear(c,my);
  tbl($('models'),r.models,[{h:t('model'),v:x=>x.model,f:esc},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('tokens'),v:x=>x.tokens,f:tok},{h:t('turns'),v:x=>x.turns,f:v=>v}]);
  if(r.branches.length)tbl($('branches'),r.branches,[{h:t('branch'),v:x=>x.branch,f:(v,x)=>'<b>'+esc(x.task||v)+'</b>'+(x.task?' <span class="mut">'+esc(v)+'</span>':'')+'<br><span class="mut">'+esc(x.repos.join(', '))+(x.clients.length?' · '+esc(x.clients.join(', ')):'')+'</span>'},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('sessions'),v:x=>x.sessions,f:v=>v},{h:t('last_day'),v:x=>x.last,f:v=>esc(v)}]);
  else $('branches').innerHTML='<p class="empty">'+t('no_branches')+'</p>';
@@ -3517,8 +3557,8 @@ legClick($('leg'),()=>DSEL,v=>DSEL=v,drawDaily);legClick($('sleg'),()=>SSEL,v=>S
   links.forEach(a=>a===cur?a.setAttribute('aria-current','true'):a.removeAttribute('aria-current'));
   if(cur){const n=$('nav'),l=cur.offsetLeft-n.offsetLeft;if(l<n.scrollLeft||l+cur.offsetWidth>n.scrollLeft+n.clientWidth)n.scrollLeft=l-16}};
  const ask=()=>{if(!tick)tick=requestAnimationFrame(mark)};addEventListener('scroll',ask,{passive:true});addEventListener('resize',ask);mark()}
-// the minute refresh waits while you have a session open or are moving through a table with the keyboard
-setInterval(()=>{const a=document.activeElement;if(!document.querySelector('tr.det')&&!(a&&a.closest&&a.closest('table,.pager')))load()},60000);
+// the minute refresh waits while you have a session open or are moving through a table or the calendar with the keyboard
+setInterval(()=>{const a=document.activeElement;if(!document.querySelector('tr.det')&&!(a&&a.closest&&a.closest('table,.pager,#heat')))load()},60000);
 </script></body></html>"""
 
 
