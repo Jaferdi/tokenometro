@@ -621,3 +621,98 @@ fn test_plugin_sync_keeps_prices_current_and_reports_code_changes() {
     );
     assert!(!start::sync(&src, &dest, "1").unwrap().0);
 }
+
+#[cfg(windows)]
+#[test]
+fn test_copy_file_waits_for_a_destination_that_is_still_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let (src, dest) = (paths::join(&dir, "new"), paths::join(&dir, "old"));
+    std::fs::write(&src, "new").unwrap();
+    std::fs::write(&dest, "old").unwrap();
+    // FILE_SHARE_READ only: like the image of a process that is still exiting, it cannot be replaced.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&dest)
+        .unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(held);
+    });
+    let copied = start::copy_file(&src, &dest);
+    holder.join().unwrap();
+    assert_eq!(copied, Ok(()));
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+}
+
+#[test]
+fn test_copy_file_leaves_nothing_behind_when_it_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let (src, dest) = (paths::join(&dir, "src"), paths::join(&dir, "dest"));
+    std::fs::write(&src, "x").unwrap();
+    std::fs::create_dir_all(paths::join(&dest, "inside")).unwrap();
+    assert!(start::copy_file(&src, &dest).is_err());
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["dest", "src"]);
+}
+
+// Not on macOS: the byte that makes the executable differ would break its code signature.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn test_plugin_start_brings_the_server_back_when_the_update_fails() {
+    struct Stop(String, String);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            start::stop(&self.0, &self.1);
+        }
+    }
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let exe = paths::join(&src, &start::exe_name());
+    let port = free_port().to_string();
+    let dest = if cfg!(windows) {
+        paths::join(&env.localappdata, "tokenometro")
+    } else {
+        paths::join(&env.home, ".local/share/tokenometro")
+    };
+    env.assert_safe_dest("plugin dest", &dest);
+    let run = || {
+        std::process::Command::new(&exe)
+            .args(["start", "--plugin", "--port", &port])
+            .env_remove("TOKENOMETRO_HOME")
+            .env_remove("TOKENOMETRO_NO_START")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("HOME", &env.home)
+            .env("USERPROFILE", &env.home)
+            .env("LOCALAPPDATA", &env.localappdata)
+            .env("TOKENOMETRO_AUTO_APPLY", "0")
+            .env("TOKENOMETRO_UPDATE_CHECK", "0")
+            .env("TOKENOMETRO_PRICE_REFRESH", "0")
+            .status()
+            .unwrap()
+    };
+    let _stop = Stop(dest.clone(), port.clone());
+    run();
+    assert!(start::listening(&port), "the first start must launch it");
+
+    let readme = paths::join(&dest, "README.md");
+    std::fs::remove_file(&readme).unwrap();
+    std::fs::create_dir_all(paths::join(&readme, "inside")).unwrap();
+    let mut bytes = std::fs::read(&exe).unwrap();
+    bytes.push(0);
+    std::fs::write(&exe, bytes).unwrap();
+    run();
+    assert!(
+        std::path::Path::new(&paths::join(&src, "start-error.log")).exists(),
+        "the update must have failed"
+    );
+    assert!(start::listening(&port), "the server was left stopped");
+}

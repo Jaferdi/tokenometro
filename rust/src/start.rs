@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub fn here_dir() -> String {
     std::env::current_exe()
@@ -168,8 +168,25 @@ fn same_file(a: &str, b: &str) -> bool {
 /// Copy aside and swap, so a server starting at that moment never reads half a file.
 pub fn copy_file(s: &str, d: &str) -> Result<(), String> {
     let tmp = format!("{}.tmp{}", d, std::process::id());
-    std::fs::copy(s, &tmp).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, d).map_err(|e| e.to_string())
+    let swapped = std::fs::copy(s, &tmp).and_then(|_| replace(&tmp, d));
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    swapped.map_err(|e| e.to_string())
+}
+
+/// A server that has just been stopped closes its port before its process ends, and until then Windows
+/// refuses to replace its executable: insist for a few seconds.
+fn replace(tmp: &str, d: &str) -> std::io::Result<()> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::rename(tmp, d) {
+            Err(_) if cfg!(windows) && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            r => return r,
+        }
+    }
 }
 
 pub const LOCAL_NOTE: &str = "Your own prices: they win over prices.json, which is replaced on every update. Give only what differs, \
@@ -351,6 +368,15 @@ pub fn launch(d: &str, port: &str) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+fn wait_listening(port: &str) {
+    for _ in 0..30 {
+        if listening(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), String> {
     let here = here_override.unwrap_or_else(here_dir);
     let port = port_from(args);
@@ -364,7 +390,18 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
             mark(&d, "plugin");
         }
         if plugin && locked {
-            stopped = sync(&here, &d, &port)?.1;
+            let was_up = listening(&port);
+            stopped = match sync(&here, &d, &port) {
+                Ok((_, stopped)) => stopped,
+                Err(e) => {
+                    // A failed update must not leave the user without the server that was running.
+                    if was_up && !listening(&port) {
+                        let _ = launch(&d, &port);
+                        wait_listening(&port);
+                    }
+                    return Err(e);
+                }
+            };
         }
         if args.iter().any(|a| a == "--restart") {
             stopped = stop(&d, &port) == "stopped" || stopped;
@@ -373,12 +410,7 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
             return Ok(());
         }
         launch(&d, &port)?;
-        for _ in 0..30 {
-            if listening(&port) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        wait_listening(&port);
         Ok(())
     })();
     if locked {
