@@ -1607,6 +1607,7 @@ pub fn plan_info(
         let reset_min = ((reset.with_timezone(&Utc) - now)
             .num_microseconds()
             .unwrap_or(0) as f64
+            / 1e6
             / 60.0)
             .floor() as i64;
         let mut w = Obj::new();

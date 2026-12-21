@@ -70,6 +70,8 @@ fn test_current_window_has_pct() {
         .find(|x| str_of(x, "kind") == "five_hour")
         .unwrap();
     assert_eq!(f_of(w, "pct"), 40.0);
+    let left = f_of(w, "reset_min");
+    assert!((118.0..=120.0).contains(&left), "reset_min = {left}");
 }
 
 #[test]
