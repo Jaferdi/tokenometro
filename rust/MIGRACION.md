@@ -435,13 +435,18 @@ Los 143 tests de `tests/` (en `8de3463`) importan `tracker.py` como módulo y ll
 contra Rust. Cada clase se cubre con su equivalente en `rust/tests/`, que use **los mismos datos de entrada y
 compruebe lo mismo**. Marca cada una al portarla:
 
-- [ ] `test_ingest.py`: `PricesTest`, `CostTest`, `IngestTest`, `SchemaCacheTest`, `ClaudeConfigDirTest`, `ClientsFileTest`, `SecretsTest`, `BranchAndFixedCostTest`
-- [ ] `test_core.py`: `PlanTest`, `StatuslineForecastTest`, `UpdateTest`, `PriceRefreshTest`, `CliTest`, `I18nTest`, `ApplyTest`, `ReportTest`
-- [ ] `test_cards.py`: `PausesCardTest`, `ReadsCardTest`, `OpusAgentsCardTest`, `FunnelTest`, `PaceTest`, `NewDetectorsTest`
-- [ ] `test_benchmark.py`: `BenchmarkTest`, `ExplicitBenchmarkTest`, `BenchmarkReportsTest`
-- [ ] `test_dynamic.py`: `DynamicTest`
-- [ ] `test_autopilot.py`: `AutopilotTest`
-- [ ] `test_server.py`: `DemoAndServerTest`, `InstallerTest`
+- [x] `test_ingest.py`: `PricesTest`, `CostTest`, `IngestTest`, `SchemaCacheTest`, `ClaudeConfigDirTest`, `ClientsFileTest`, `SecretsTest`, `BranchAndFixedCostTest`
+- [x] `test_core.py`: `PlanTest`, `StatuslineForecastTest`, `UpdateTest`, `PriceRefreshTest`, `CliTest`, `I18nTest`, `ApplyTest`, `ReportTest`
+- [x] `test_cards.py`: `PausesCardTest`, `ReadsCardTest`, `OpusAgentsCardTest`, `FunnelTest`, `PaceTest`, `NewDetectorsTest`
+- [x] `test_benchmark.py`: `BenchmarkTest`, `ExplicitBenchmarkTest`, `BenchmarkReportsTest`
+- [x] `test_dynamic.py`: `DynamicTest`
+- [x] `test_autopilot.py`: `AutopilotTest`
+- [x] `test_server.py`: `DemoAndServerTest`, `InstallerTest`
+
+Portados los 137 casos `test_*` de Python que no son de la migración de precios 0.7→0.8 (los 6 excluidos:
+los 5 de `shipped_prices`/`_user_changes` y `test_install_updates_prices_and_keeps_the_local_ones`, que depende
+de ese mismo movimiento automático de precios editados a `prices.local.json`). Cada caso tiene una función Rust con
+el mismo nombre en `rust/tests/test_*.rs` (7 unitarios propios + 137 de integración = 144 tests).
 
 `tests/support.py` tiene los generadores de registros (`record`, etc.): tradúcelos a un módulo de ayuda en `rust/tests/`.
 
@@ -519,16 +524,21 @@ Este es el informe que justifica la migración. Mídelo en la máquina del usuar
 Por fase: fecha, commit, resumen JSON del arnés y diferencias aceptadas con su motivo.
 
 Resultados medidos en Windows 11 x64 (Python 3.12.10, rustc/cargo 1.99.1, cargo release), rama `feature/rust`
-sobre `8de3463` + `c6da94a`; sin commits nuevos (regla 8).
+sobre `8de3463` + `c6da94a`. Commits de la migración en `feature/rust`: `3cf8510` (port completo, tests y arnés),
+`dfdc2b4` (CI también en `feature/rust`), `011cf9c` (arreglo de compilación Unix) y el commit que actualiza este
+documento; rama subida a `origin` y jobs `rust` de GitHub Actions en Ubuntu, macOS y Windows.
 
 ### Fase 0 — esqueleto
 - `rust/Cargo.toml` con versiones fijadas: rusqlite 0.44.0 (`bundled`), serde 1.0, serde_json 1.0.157 (`preserve_order`),
   fancy-regex 0.21.0, regex 1.13.2, chrono 0.4.46, tiny_http 0.12.0, ureq 3.6.0, getrandom 0.4.4; dev: tempfile 3.27.0.
 - `pyfmt.rs` y `timeutil.rs` con tests propios (redondeo al par, `repr` de floats, `json.dumps` con separadores y
   escapes de Python, `len()` por caracteres, `split()` Unicode, fechas ISO/Z/fracciones/offset/sin zona).
-- Job `rust` en `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` en
-  Ubuntu/macOS/Windows; en Ubuntu además `extract_page.py --check` y el arnés. `rust/target/` en `.gitignore`.
-- `cargo fmt --check` OK · `cargo clippy -- -D warnings` OK · `cargo test` 44 tests OK (7 unitarios + 37 de integración).
+- Job `rust` en `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test` en Ubuntu/macOS/Windows; en Ubuntu además `extract_page.py --check` y el arnés. `rust/target/` en
+  `.gitignore`. Como la CI original solo se dispara en `main`/`develop` o en `pull_request`, se añadió `feature/rust`
+  a `on.push.branches` para poder verificar esta rama por push (se puede quitar al abrir el PR; `pull_request` ya corre).
+- `cargo fmt --check` OK · `cargo clippy --all-targets -- -D warnings` OK · `cargo test` 144 tests OK
+  (7 unitarios + 137 de integración, equivalentes uno a uno a los 137 casos Python no excluidos).
 
 ### Fase 1 — configuración, esquema e ingesta
 - `paths.rs`, `config.rs`, `db.rs`, `ingest.rs`, `prices.rs`; subcomando `ingest`.
@@ -567,12 +577,18 @@ sobre `8de3463` + `c6da94a`; sin commits nuevos (regla 8).
   idioma (ES), moneda (EUR), detalle de una sesión, aplicar y deshacer una recomendación, sin errores de consola.
   No había Playwright instalado en la máquina, así que la comprobación se hizo con el navegador headless del harness
   de capturas en lugar de con Playwright.
+- Casos de borde nuevos del conjunto `edge` (transcripts + comprobaciones HTTP `edge-days`): `days=1_0`, dígitos
+  Unicode (`١٠`), entero enorme (100 cifras), `+7`, `" 7 "`, `-5`, `0` y vacío se comparan por JSON; `1__0`, `_10`
+  y `7_` comparan también el cuerpo de error HTML (normalizando solo el bloque `<style>` opcional de versiones
+  nuevas de Python). Resultado: `serve/edge/*/edge-days` en verde en las tres zonas y en CI Ubuntu.
+- El detalle de estos seis casos de borde y su igualación con Python está en la sección 11.
 
 ### Fase 5 — statusline
 - Subcomando `statusline` (y `--tee`). Arnés con `resets_at` como timestamp Unix (formato real de Claude Code):
   sin `rate_limits`, solo 5h, solo 7d, `resets_at` inválido/ausente/enorme, porcentaje 0/100, ventana recién abierta,
   porcentaje como texto, ambos límites, en/es y `--tee`: stdout y `plan.json` idénticos salvo `at`.
-  `{"ok": true}` en las dos zonas probadas (UTC y Europe/Madrid).
+  `{"ok": true}` en las tres zonas (`statusline/UTC`, `statusline/Europe/Madrid`, `statusline/America/Los_Angeles`),
+  también en la CI Ubuntu/macOS con TZ IANA real.
 
 ### Fase 6 — start, install y cli
 - `start.rs`, `install.rs`, `statusline.rs`, `main.rs`: lock `.starting`, modo `--plugin` con sincronización de
@@ -589,7 +605,17 @@ sobre `8de3463` + `c6da94a`; sin commits nuevos (regla 8).
 
 ### Fase 7 — pruebas de comparación completas y rendimiento
 - Ejecución completa del arnés con todos los conjuntos (`demo` semillas 7/11/23, `edge`, `real`) en las tres zonas
-  horarias: `{"ok": true, "phase": 7, "checks": 191}` (191 comprobaciones, 0 fallos).
+  horarias: `{"ok": true, "phase": 7, "checks": 209}` (209 comprobaciones, 0 fallos; incluye `ingest-count` por
+  caso, `edge-days` de HTTP en `edge` y los 7 bloques del instalador/ciclo de vida).
+- Equivalencia de tests: los 137 casos `test_*` de Python no excluidos tienen una función Rust con el mismo nombre
+  y las mismas entradas/comprobaciones (`rust/tests/test_*.rs`), 137 + 7 unitarios = 144 tests en verde. Los 6 casos
+  excluidos son los de la migración única de precios 0.7→0.8 descrita en la sección 11.
+- CI de GitHub Actions en verde para el commit `abfba4f` (run `50711824362`): `Rust ubuntu-latest`,
+  `Rust macos-latest` y `Rust windows-latest`, con `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+  y `cargo test`; en Ubuntu además `extract_page.py --check` y el arnés completo `demo,edge` (3 zonas horarias).
+  En Linux/macOS se comprobó de verdad `TZ=Europe/Madrid` (incluido el hueco DST del conjunto `edge`); en Windows
+  las zonas IANA del arnés quedan en UTC por el runtime C, igual que en Python, y el arnés usa `TZ` para que ambos
+  procesos coincidan. El commit que actualiza este documento solo cambia `rust/MIGRACION.md`.
 - Rendimiento (mediana de 5 ejecuciones; Windows 11 x64; `real` = copia local de `~/.claude/projects`, 303 ficheros,
   412,8 MB; `demo` = semilla 7):
 
@@ -676,12 +702,53 @@ decisión que no esté en este documento. Una línea por punto con fichero:líne
 - **Hallazgo Python 3 — `tracker.py:2357` (`funnel`)**: si una tarjeta tuviera `sample` con `"days": null`,
   `smp.get("days", 0) < 2` lanza `TypeError` y tumba `data()`. No es alcanzable con las tarjetas internas (siempre
   ponen enteros), pero el patrón `smp.get("days", 0)` no cubre el `null`; Rust lo trata como 0 y no falla.
+- **Casos de borde igualados con Python (sección de pruebas pedida en la revisión; todos en `edge`/`edge-days`):**
+  - **`days` en `/api/data` (`server.rs::py_days`):** Python `int()` acepta `_` entre dígitos, dígitos decimales
+    Unicode, espacios Unicode y signo, y un entero enorme se satura y queda en 365 tras `max(1, min(365, …))`.
+    Rust lo replica (acumulador `i128` saturado, bloques Unicode Nd, `_` solo entre dígitos, recorte con
+    `py_is_space`); `days=1_0`→10, `days=١٠`→10, 100 nueves→365, `+7`/` 7 `/`-5`/`0` igual que Python y los
+    inválidos (`1__0`, `_10`, `7_`) dan 500 con el mismo mensaje de `int()`.
+  - **Prompt que empieza por `\x1c<command-` (`pyfmt.rs::py_is_space`/`py_lstrip`, usados en `ingest.rs`):**
+    Python `str.lstrip()`/`split()` tratan U+001C–U+001F como espacio y descartan ese prompt; Rust los recorta
+    igual (`lstrip` → empieza por `<command-` → no se inserta en `prompts`). También se usa en `join_split_ws`
+    (`input_head`).
+  - **Rama con acento descompuesto (NFD, p. ej. `n\u0303andu\u0301`):** el `\w` de Python no incluye marcas
+    combinantes (`re.fullmatch(r'[\w./-]+', …)` es falso), mientras que el `\w` de `regex` de Rust sí (`\w` incluye
+    `\p{M}`). En `data.rs` se sustituyó `\w` por `[\p{L}\p{N}_]` en `_GIT_BRANCH` y `_not_a_branch`: una rama con
+    acento descompuesto en un comando git se descarta igual que en Python; el arnés compara `branches` y el
+    volcado de la BD.
+  - **`{"type":"text","text":["a","b"]}` en `_text_len` (`ingest.rs::text_len`):** Python hace `len()` del valor
+    (lista de 2 elementos → 2); Rust ahora cuenta elementos de arrays y claves de objetos (y caracteres de
+    strings), y solo trata como error números/booleanos truthy. `tools.result_chars` queda en 2 en ambos.
+  - **`{"type":"system","message":"x"}`:** Python solo intenta `message.get(...)` dentro de las ramas
+    `assistant`/`user`, así que esta línea cuenta como registrada (`n` de `ingest`) sin escribir nada; Rust
+    interpretaba `message` como objeto antes de mirar el tipo y la saltaba. Ahora solo lo hace en esas dos ramas:
+    el `ingest-count` del arnés (primera línea del resumen) coincide.
+  - **Fecha local sin zona en el hueco DST (`2026-03-29T02:30:00` en Europe/Madrid, `timeutil.rs::local_from_naive`):**
+    Python `astimezone()` normaliza hacia delante por el hueco (02:30 → 03:30 con el offset nuevo) en Linux/macOS;
+    en Windows con TZ IANA el runtime C da UTC+0 y ambos coinciden. Rust, ante `LocalResult::None`, busca el
+    primer offset válido posterior, calcula el anterior y suma esa diferencia a la hora local (mismo instante que
+    Python); verificado en la ejecución completa de Ubuntu con `TZ=Europe/Madrid`.
+- **Página de error HTML entre versiones de Python (`server.rs::error_html`):** `BaseHTTPRequestHandler` de Python
+  3.13+ añade un bloque `<style>` a la página de error que Python 3.12 no tiene. Rust sirve la plantilla sin CSS
+  (la de 3.12); el arnés compara estado, `Content-Type`, y cuerpo normalizando solo ese `<style>` opcional. El
+  resto del contrato (código, mensaje y explicación) es idéntico; los mensajes de error de JSON mal formado son
+  los de `serde_json`, no los de Python.
+- **Tests de Python:** los 137 casos no excluidos están portados con el mismo nombre en `rust/tests/` (comprobado
+  por nombre); los 6 excluidos son los cinco de `shipped_prices`/`_user_changes` de `InstallerTest` y
+  `test_install_updates_prices_and_keeps_the_local_ones`, que depende de mover automáticamente precios editados a
+  `prices.local.json` (la migración 0.7→0.8 que no se porta). `test_the_demo_child_processes_get_a_fake_home_on_every_os`
+  pertenece a `demo.py`, que no se migra: el test Rust conserva el nombre y comprueba el mismo contrato de entorno
+  con un helper del propio test; el arnés aplica el contrato equivalente en `compare.py::base_env`. El cálculo de
+  coste de `CostTest` y el benchmark de `BenchmarkTest` usan los mismos precios/entradas y comprueban los mismos
+  valores que Python.
 - **Detalles del arnés:** ignora `generated` en `/api/data` y `at` en `plan.json` (reloj de pared); normaliza los
   tokens aleatorios de página/`.control`/`pid`; espera a que terminen las instantáneas de fondo de ambos servidores
   antes de comparar; compara el contenido de la copia de seguridad más reciente (no el número de copias, porque dos
   operaciones dentro del mismo segundo comparten nombre y se pisan, en Python y en Rust); fija
   `PYTHONIOENCODING=utf-8` para capturar texto; en la comparación de `install` normaliza las cadenas de comando
-  propias (los comandos Python y Rust son distintos por diseño).
+  propias (los comandos Python y Rust son distintos por diseño); compara `ingest-count` (número de registros que
+  informa `ingest`, sin el tiempo transcurrido).
 - **Observación sobre el rendimiento:** `/api/data?days=30` tarda casi lo mismo en los dos (0,58 vs 0,54 s en demo,
   1,18 vs 1,04 s en real) porque el cálculo está en SQLite; la mejora grande está en ingesta (~2×), memoria (~3,3×),
   arranque del hook/statusline (~6×) y tamaño (un único ejecutable de ~10 MB sin intérprete).
