@@ -17,15 +17,6 @@
   <img alt="Tokenómetro: el gasto de hoy girando, las sesiones abiertas con su contexto, el uso del plan y el detalle de una sesión" src="docs/demo.es.gif" width="880">
 </p>
 
-## Pruébalo en 10 segundos
-Con el [ejecutable descargado](#instalación) (sin instalarlo):
-
-```bash
-tokenometro demo --lang es --currency EUR   # abre http://127.0.0.1:7879 con un mes de sesiones inventadas
-```
-
-La demo funciona en una carpeta temporal con datos inventados: no lee tus registros, no toca `~/.claude` y lo borra todo al pulsar Ctrl+C. Si te convence, [instálalo](#instalación).
-
 ## Qué te da
 
 | | |
@@ -70,7 +61,7 @@ No necesita nada más: es un único ejecutable (sin Python ni Node). Linux (x86_
 2. Descomprímelo y ejecuta, desde la carpeta descomprimida:
 
 ```bash
-./tokenometro install               # instala, registra el arranque automático y lo levanta (en Windows: .\tokenometro.exe install)
+./tokenometro install               # instala el hook y lo levanta (en Windows: .\tokenometro.exe install)
 ./tokenometro install --statusline  # además muestra el % del plan en la statusLine
 ```
 
@@ -80,9 +71,11 @@ El instalador:
 2. Añade en `~/.claude/settings.json` un hook `SessionStart` que levanta el panel al abrir Claude Code. Antes guarda una copia: `settings.json.bak-tokenometro-<fecha>`.
 3. Lee el histórico (la primera vez tarda un poco) y abre el servidor en http://127.0.0.1:7878.
 
-El comando `tokenometro` también hace `open`, `restart`, `report`, `digest`, `demo` y `uninstall` (`tokenometro help`).
+El comando `tokenometro` también hace `open`, `restart`, `report`, `digest` y `uninstall` (`tokenometro help`).
 
-**Si vienes de la versión en Python** (git clone, pipx o plugin): descarga el ejecutable y ejecuta `tokenometro install`. Sustituye los hooks antiguos y conserva tus datos. Después quita la copia vieja (`pipx uninstall tokenometro` o `/plugin uninstall tokenometro@tokenometro`).
+**Si vienes de la versión en Python** (git clone, pipx o plugin): descarga el ejecutable y ejecuta `tokenometro install`. Sustituye los hooks antiguos sin duplicarlos, para el servidor Python si lo encuentra en el puerto y reutiliza tu `usage.db`. Después quita la copia vieja (`pipx uninstall tokenometro` o `/plugin uninstall tokenometro@tokenometro`).
+
+**SmartScreen en Windows y Gatekeeper en macOS**: el ejecutable no está firmado. En Windows, si SmartScreen dice *Windows ha protegido tu PC*, pulsa **Más información → Ejecutar de todos modos**. En macOS, tras descomprimirlo ejecuta `xattr -d com.apple.quarantine ./tokenometro` o ábrelo con clic derecho → Abrir. Siempre puedes comprobar la descarga con `SHA256SUMS`.
 
 **Actualizaciones**: cuando sale una versión nueva, el panel muestra *vX.Y disponible* junto al título. Descarga el ejecutable nuevo y ejecuta otra vez `tokenometro install`. Para enterarte por correo, en GitHub *Watch → Custom → Releases*.
 

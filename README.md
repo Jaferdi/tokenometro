@@ -17,16 +17,6 @@
   <img alt="Tokenometro: today's spend rolling up, open sessions with their context size, plan usage and session details" src="docs/demo.gif" width="880">
 </p>
 
-## Try it in 10 seconds
-
-With the [executable downloaded](#install) (no need to install it):
-
-```bash
-tokenometro demo        # opens http://127.0.0.1:7879 with a month of made-up sessions
-```
-
-The demo runs in a temporary folder with invented data: it doesn't read your logs, doesn't touch `~/.claude` and deletes everything when you press Ctrl+C. When you like it, [install it](#install).
-
 ## What you get
 
 | | |
@@ -71,7 +61,7 @@ Needs nothing else: it is a single executable (no Python, no Node). Linux (x86_6
 2. Unpack it and run, from the unpacked folder:
 
 ```bash
-./tokenometro install               # installs, registers auto-start and launches it (on Windows: .\tokenometro.exe install)
+./tokenometro install               # installs the hook and launches it (on Windows: .\tokenometro.exe install)
 ./tokenometro install --statusline  # also shows plan usage % in the statusLine
 ```
 
@@ -81,9 +71,11 @@ The installer:
 2. Adds a `SessionStart` hook to `~/.claude/settings.json` that starts the dashboard when you open Claude Code. It backs up the file first: `settings.json.bak-tokenometro-<date>`.
 3. Reads your history (the first run takes a while) and starts the server at http://127.0.0.1:7878.
 
-The `tokenometro` command also does `open`, `restart`, `report`, `digest`, `demo` and `uninstall` (`tokenometro help`).
+The `tokenometro` command also does `open`, `restart`, `report`, `digest` and `uninstall` (`tokenometro help`).
 
-**Coming from the Python version** (git clone, pipx or plugin): download the executable and run `tokenometro install`. It replaces the old hooks and keeps your data. Then remove the old copy (`pipx uninstall tokenometro` or `/plugin uninstall tokenometro@tokenometro`).
+**Coming from the Python version** (git clone, pipx or plugin): download the executable and run `tokenometro install`. It replaces the old hooks without duplicating them, stops the running Python server if it finds it on the port and reuses your `usage.db`. Then remove the old copy (`pipx uninstall tokenometro` or `/plugin uninstall tokenometro@tokenometro`).
+
+**Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or open it with right click → Open. You can always check the download against `SHA256SUMS`.
 
 **Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
 
