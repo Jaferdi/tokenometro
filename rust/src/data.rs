@@ -2217,6 +2217,99 @@ pub fn year(app: &App, ctx: &Ctx, client: &str, today: NaiveDate) -> Result<Obj,
     Ok(res)
 }
 
+/// Longest run of consecutive dates; `days` comes sorted and without repeats.
+pub fn longest_streak(days: &[NaiveDate]) -> i64 {
+    let (mut best, mut run) = (0, 0);
+    let mut prev: Option<NaiveDate> = None;
+    for &d in days {
+        run = if prev.is_some_and(|p| timeutil::days_between(d, p) == 1) {
+            run + 1
+        } else {
+            1
+        };
+        best = best.max(run);
+        prev = Some(d);
+    }
+    best
+}
+
+/// The year in aggregates for the card people share: it must never carry projects, clients, branches,
+/// titles or paths.
+pub fn year_card(app: &App, ctx: &Ctx, today: NaiveDate) -> Result<Value, String> {
+    let y = year(app, ctx, ALL, today)?;
+    let con = db::connect(app)?;
+    let (from, to, first) = (str_of(&y, "from"), str_of(&y, "to"), str_of(&y, "first"));
+    let rows: Vec<&Obj> = y["days"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .collect();
+    let val = |r: &Obj, k: &str| r.get(k).and_then(num_f).unwrap_or(0.0);
+    // same quarters as the calendar of the dashboard
+    let mut paid: Vec<f64> = rows
+        .iter()
+        .map(|r| val(r, "cost"))
+        .filter(|v| *v > 0.0)
+        .collect();
+    paid.sort_by(f64::total_cmp);
+    let cuts: Vec<f64> = (1..=3)
+        .filter_map(|q| {
+            paid.get((q * paid.len()).div_ceil(4).wrapping_sub(1))
+                .copied()
+        })
+        .collect();
+    let level = |v: f64| {
+        if v > 0.0 {
+            1 + cuts.iter().filter(|c| v > **c).count() as i64
+        } else {
+            0
+        }
+    };
+    let mut busiest: Option<&Obj> = None;
+    for &r in &rows {
+        if val(r, "tokens") > busiest.map_or(0.0, |b| val(b, "tokens")) {
+            busiest = Some(r);
+        }
+    }
+    let dates: Vec<NaiveDate> = rows
+        .iter()
+        .filter_map(|r| parse_date(&str_of(r, "day")))
+        .collect();
+    let models = db::q(
+        &con,
+        "SELECT model, SUM(inp+cw5+cw1h+cr+out) tokens FROM msgs WHERE day BETWEEN ? AND ? \
+         GROUP BY model HAVING tokens > 0 ORDER BY tokens DESC, model LIMIT 1",
+        &[s(&from), s(&to)],
+    )?;
+    // a Bedrock or Vertex model is a path that starts with the account it is billed to
+    let top_model = models.first().map_or(Value::Null, |r| {
+        let m = str_of(r, "model");
+        val_s(m.rsplit('/').next().unwrap_or(&m))
+    });
+    let covered = parse_date(first.as_str().max(from.as_str()))
+        .filter(|_| !first.is_empty())
+        .map_or(0, |d| timeutil::days_between(today, d).max(0) + 1);
+    Ok(obj! {
+        "from" => val_s(&from),
+        "to" => val_s(&to),
+        "first" => y["first"].clone(),
+        "days_covered" => val_i(covered),
+        "currency" => y["currency"].clone(),
+        "tokens" => val_f(rows.iter().map(|r| val(r, "tokens")).sum()),
+        "cost" => val_f(rows.iter().map(|r| val(r, "cost")).sum()),
+        "top_model" => top_model,
+        "busiest_day" => busiest.map_or(Value::Null, |r| Value::Object(r.clone())),
+        "streak" => val_i(longest_streak(&dates)),
+        "active_days" => val_i(dates.len() as i64),
+        "savings" => recs::savings(&con, &[])?["total"].clone(),
+        "days" => Value::Array(rows.iter().map(|r| obj! {
+            "day" => r["day"].clone(),
+            "level" => val_i(level(val(r, "cost"))),
+        }).collect()),
+    })
+}
+
 /// The dashboard payload.
 pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<Obj, String> {
     maybe_ingest(app, 20.0)?;

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use support::*;
 use tokenometro::config::{App, Ctx, ALL, OTHERS};
-use tokenometro::data::{data, session_detail, year};
+use tokenometro::data::{data, longest_streak, session_detail, year, year_card};
 use tokenometro::ingest::ingest;
 use tokenometro::install;
 use tokenometro::paths;
@@ -313,6 +313,162 @@ fn test_http_year_without_data() {
     let y: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(y["days"], json!([]));
     assert_eq!(y["first"], Value::Null);
+}
+
+#[test]
+fn test_longest_streak() {
+    let streak = |days: &[&str]| {
+        let dates: Vec<_> = days.iter().map(|d| parse_date(d).unwrap()).collect();
+        longest_streak(&dates)
+    };
+    assert_eq!(streak(&[]), 0);
+    assert_eq!(streak(&["2028-01-10"]), 1);
+    assert_eq!(streak(&["2028-01-10", "2028-01-12", "2028-01-14"]), 1);
+    assert_eq!(streak(&["2028-02-28", "2028-02-29", "2028-03-01"]), 3);
+    assert_eq!(streak(&["2027-12-30", "2027-12-31", "2028-01-01"]), 3);
+    // the longest one, whether it comes first or last
+    let (a, b) = (["2028-01-01", "2028-01-02"], ["2028-01-05"]);
+    assert_eq!(streak(&[&a[..], &b[..]].concat()), 2);
+    assert_eq!(streak(&["2028-01-01", "2028-01-05", "2028-01-06"]), 2);
+}
+
+/// A message of that model with those input tokens.
+fn used(day: &str, id: &str, model: &str, inp: i64) -> String {
+    record(
+        "card-session",
+        &format!("{}T12:00:00.000Z", day),
+        id,
+        model,
+        inp,
+        0,
+        0,
+        "/work/demo",
+    )
+}
+
+#[test]
+fn test_year_card_adds_up_the_year() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let (opus, sonnet) = ("claude-opus-5-5", "claude-sonnet-5-5");
+    env.write(
+        "card.jsonl",
+        &[
+            // out of the 365 days
+            used("2027-01-01", "old", sonnet, 90_000_000),
+            used("2028-04-10", "a", opus, 1_000),
+            used("2028-04-11", "b", opus, 5_000),
+            used("2028-04-12", "c", sonnet, 5_000),
+            used("2028-04-14", "d", sonnet, 1_000),
+        ],
+    );
+    ingest(&app).unwrap();
+    let today = parse_date("2028-04-15").unwrap();
+    let c = year_card(&app, &Ctx::new(), today).unwrap();
+    let y = year(&app, &Ctx::new(), ALL, today).unwrap();
+    let sum = |k: &str| -> f64 {
+        let days = y["days"].as_array().unwrap();
+        days.iter().map(|d| d[k].as_f64().unwrap()).sum()
+    };
+    assert_eq!(c["days_covered"], 365);
+    assert_eq!(c["tokens"].as_f64().unwrap(), sum("tokens"));
+    assert!((c["cost"].as_f64().unwrap() - sum("cost")).abs() < 1e-9);
+    assert_eq!(c["streak"], 3);
+    assert_eq!(c["active_days"], 4);
+    assert_eq!(c["savings"].as_f64(), Some(0.0));
+    // both ties, always the same way: the first model by name and the earliest day
+    assert_eq!(c["top_model"], opus);
+    assert_eq!(c["busiest_day"]["day"], "2028-04-11");
+    let days = c["days"].as_array().unwrap();
+    assert_eq!(days.len(), 4);
+    for d in days {
+        let level = d["level"].as_i64().unwrap();
+        assert!((1..=4).contains(&level), "{}", d);
+        assert_eq!(d.as_object().unwrap().len(), 2, "{}", d);
+    }
+}
+
+#[test]
+fn test_year_card_counts_only_the_days_with_records() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write(
+        "card.jsonl",
+        &[used("2028-04-13", "a", "claude-opus-5-5", 1_000)],
+    );
+    ingest(&app).unwrap();
+    let covered = |day: &str| {
+        let c = year_card(&app, &Ctx::new(), parse_date(day).unwrap()).unwrap();
+        c["days_covered"].as_i64().unwrap()
+    };
+    assert_eq!(covered("2028-04-13"), 1);
+    assert_eq!(covered("2028-04-15"), 3);
+}
+
+#[test]
+fn test_http_year_card_never_names_anything_private() {
+    let _g = lock();
+    let env = Env::new();
+    std::fs::write(
+        env.app_path("clients.json"),
+        r#"{"clients": {"secretclient": ["/code/secretclient/"]}}"#,
+    )
+    .unwrap();
+    let app = App::new();
+    let sid = "secretsession";
+    let cwd = "/code/secretclient/secretproject";
+    let model =
+        "arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-opus-5-5";
+    let title = json!({"type": "custom-title", "sessionId": sid, "customTitle": "secrettitle"});
+    env.write(
+        "secret.jsonl",
+        &[
+            turn(sid, "s1", cwd, Some("feature/secretbranch"), 5_000, 5, &[]),
+            record(sid, &now_ts(10), "s2", model, 9_000_000, 0, 0, cwd),
+            title.to_string(),
+        ],
+    );
+    ingest(&app).unwrap();
+    let srv = ServerGuard::start();
+    let get = |path: &str| {
+        let (st, _, body) = http(srv.port, "GET", path, &[], b"");
+        assert_eq!(st, 200, "{}", path);
+        String::from_utf8(body).unwrap()
+    };
+    // the dashboard does show them all, so the names were really read
+    let full = get("/api/data?days=30");
+    for word in ["client", "project", "branch", "title"] {
+        assert!(full.contains(&format!("secret{}", word)), "{}", word);
+    }
+    let card = get("/api/year-card?cur=eur&client=secretclient");
+    for word in ["secret", "123456789012", "/code"] {
+        assert!(!card.contains(word), "{} in {}", word, card);
+    }
+    let card: Value = serde_json::from_str(&card).unwrap();
+    assert_eq!(card["currency"]["code"], "EUR");
+    assert_eq!(card["top_model"], "eu.anthropic.claude-opus-5-5");
+    let host = format!("evil.example:{}", srv.port);
+    let (st, _, _) = http(srv.port, "GET", "/api/year-card", &[("Host", &host)], b"");
+    assert_eq!(st, 403);
+}
+
+#[test]
+fn test_http_year_card_without_data() {
+    let _g = lock();
+    let _env = Env::new();
+    let srv = ServerGuard::start();
+    let (st, _, body) = http(srv.port, "GET", "/api/year-card", &[], b"");
+    assert_eq!(st, 200);
+    let c: Value = serde_json::from_slice(&body).unwrap();
+    for k in ["first", "top_model", "busiest_day"] {
+        assert_eq!(c[k], Value::Null, "{}", k);
+    }
+    for k in ["days_covered", "tokens", "cost", "streak", "active_days"] {
+        assert_eq!(c[k].as_f64(), Some(0.0), "{}", k);
+    }
+    assert_eq!(c["days"], json!([]));
 }
 
 #[test]
