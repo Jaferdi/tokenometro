@@ -456,6 +456,19 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                 let body = dumps_ascii(&Value::Object(data));
                 return Ok(Outcome::ok("application/json", body.into_bytes()));
             }
+            if path == "/api/year" {
+                let qs = parse_qs(query);
+                let mut client = qs_get(&qs, "client", ALL);
+                if !app.client_names().contains(&client) && client != OTHERS {
+                    client = ALL.to_string();
+                }
+                let mut ctx = Ctx::new();
+                ctx.set_currency(&qs_get(&qs, "cur", "").to_uppercase(), app);
+                let year = crate::data::year(app, &ctx, &client, crate::timeutil::today_local())
+                    .map_err(fail)?;
+                let body = dumps_ascii(&Value::Object(year));
+                return Ok(Outcome::ok("application/json", body.into_bytes()));
+            }
             if path == "/api/session" {
                 let qs = parse_qs(query);
                 let sid = qs_get(&qs, "id", "");
