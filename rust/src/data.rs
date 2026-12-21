@@ -2721,6 +2721,9 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     res.insert("recs".to_string(), Value::Array(Vec::new()));
     res.insert("currency".to_string(), ctx.currency(app).to_value());
     res.insert("update".to_string(), update_info(app)?);
+    if crate::demo::is_demo() {
+        res.insert("demo".to_string(), Value::Bool(true));
+    }
     res.insert("lang".to_string(), val_s(ctx.lang(app)));
     res.insert(
         "auto_apply".to_string(),

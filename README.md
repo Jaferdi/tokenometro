@@ -65,6 +65,8 @@ Needs nothing else: it is a single executable (no Python, no Node). Linux (x86_6
 ./tokenometro install --statusline  # also shows plan usage % in the statusLine
 ```
 
+To try it first without installing anything, `./tokenometro demo` opens the dashboard with a year of made-up sessions. It does not read or change your data, and it deletes everything when you stop it with Ctrl+C.
+
 The installer:
 
 1. Copies the executable and `prices.json` to `~/.local/share/tokenometro` (on Windows, `%LOCALAPPDATA%\tokenometro`).

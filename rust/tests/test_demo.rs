@@ -1,0 +1,197 @@
+//! `tokenometro demo`: the real executable, run against a throwaway home, must leave no trace.
+
+mod support;
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use support::{lock, Env};
+
+/// Every file below `root` with its bytes.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                pending.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                out.insert(p.strip_prefix(root).unwrap().to_path_buf(), bytes);
+            }
+        }
+    }
+    out
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(120);
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting: {}", what);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The demo's temporary folders go to a folder of their own, so leftovers can be counted.
+fn demo(temp: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tokenometro"));
+    cmd.arg("demo").arg("--no-open").args(args);
+    for k in ["TEMP", "TMP", "TMPDIR"] {
+        cmd.env(k, temp);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn leftovers(temp: &Path) -> usize {
+    std::fs::read_dir(temp).unwrap().count()
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn distinct(rows: &Value, key: &str) -> usize {
+    let mut names: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r[key].as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.len()
+}
+
+#[test]
+fn full_panel_without_touching_the_user_and_nothing_left_behind() {
+    let _l = lock();
+    let env = Env::new();
+    std::fs::write(env.settings(), r#"{"mine":true}"#).unwrap();
+    std::fs::write(Path::new(&env.app).join("usage.db"), "my database").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let before = snapshot(env.tmp.path());
+
+    let port = free_port();
+    let mut child = Running(
+        demo(temp.path(), &["--port", &port.to_string()])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("the demo to listen", || {
+        assert!(child.0.try_wait().unwrap().is_none(), "the demo ended");
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    let body = ureq::get(format!("http://127.0.0.1:{}/api/data?days=30", port))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let r: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(r["demo"], true);
+    assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
+    assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
+    assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);
+    assert!(!r["recs"].as_array().unwrap().is_empty());
+
+    // the hardest way to stop it: the parent cannot clean anything itself
+    child.0.kill().unwrap();
+    wait_until("the server to stop", || {
+        TcpStream::connect(("127.0.0.1", port)).is_err()
+    });
+    wait_until("the folder to go", || leftovers(temp.path()) == 0);
+    assert!(before == snapshot(env.tmp.path()), "the demo wrote outside");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_termination_signal_ends_it_cleanly() {
+    let _l = lock();
+    let _env = Env::new();
+    let temp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut child = Running(
+        demo(temp.path(), &["--port", &port.to_string()])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("the demo to listen", || {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    let sent = Command::new("kill")
+        .args(["-INT", &child.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    assert!(child.0.wait().unwrap().success());
+    assert_eq!(leftovers(temp.path()), 0);
+}
+
+#[test]
+fn a_busy_port_is_an_error_and_leaves_no_folder() {
+    let _l = lock();
+    let _env = Env::new();
+    let temp = tempfile::tempdir().unwrap();
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port().to_string();
+    let out = demo(temp.path(), &["--port", &port]).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&format!("Port {}", port)), "{}", err);
+    assert_eq!(leftovers(temp.path()), 0);
+}
+
+#[test]
+fn wrong_options_are_refused() {
+    let _l = lock();
+    let _env = Env::new();
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        &["--port", "0"][..],
+        &["--port"],
+        &["--lang", "fr"],
+        &["--currency", "GBP"],
+        &["--nope"],
+    ] {
+        let out = demo(temp.path(), args).output().unwrap();
+        assert!(!out.status.success(), "{:?}", args);
+    }
+    assert_eq!(leftovers(temp.path()), 0);
+}
+
+#[test]
+fn same_seed_and_date_give_the_same_files() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+        .unwrap()
+        .to_utc();
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let seed = tokenometro::demo::SEED;
+    tokenometro::demo::generate(a.path(), seed, now).unwrap();
+    tokenometro::demo::generate(b.path(), seed, now).unwrap();
+    tokenometro::demo::generate(c.path(), seed + 1, now).unwrap();
+    let first = snapshot(a.path());
+    assert!(!first.is_empty());
+    assert!(first == snapshot(b.path()));
+    assert!(first != snapshot(c.path()));
+}
