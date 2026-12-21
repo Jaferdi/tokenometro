@@ -73,6 +73,8 @@ The installer:
 
 The `tokenometro` command also does `open`, `restart`, `report`, `digest` and `uninstall` (`tokenometro help`).
 
+**On Windows you can double-click `tokenometro.exe`**: it does the same as `install` (without `--statusline`), opens the dashboard in your browser and closes its own console. It only stays open if something fails.
+
 **Coming from the Python version** (git clone, pipx or plugin): download the executable and run `tokenometro install`. It replaces the old hooks without duplicating them, stops the running Python server if it finds it on the port and reuses your `usage.db`. Then remove the old copy (`pipx uninstall tokenometro` or `/plugin uninstall tokenometro@tokenometro`).
 
 **Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or open it with right click → Open. You can always check the download against `SHA256SUMS`.

@@ -91,6 +91,18 @@ pub fn settings_path(app: &App) -> String {
     join(&app.paths.claude_home, "settings.json")
 }
 
+/// Backup name for `path` that never reuses an existing one, so edits within the same second keep each backup.
+pub fn unique_backup(path: &str, stamp: &str) -> String {
+    let base = format!("{}.bak-tokenometro-{}", path, stamp);
+    let mut name = base.clone();
+    let mut n = 1;
+    while Path::new(&name).exists() {
+        name = format!("{}-{}", base, n);
+        n += 1;
+    }
+    name
+}
+
 /// Edit ~/.claude/settings.json the safe way: a dated backup first, then write aside and swap.
 pub fn change_settings<F: FnOnce(&mut Obj)>(app: &App, edit: F) -> Result<String, String> {
     let path = settings_path(app);
@@ -111,7 +123,7 @@ pub fn change_settings<F: FnOnce(&mut Obj)>(app: &App, edit: F) -> Result<String
     let mut backup = String::new();
     if p.exists() {
         let now = timeutil::now_local();
-        backup = format!("{}.bak-tokenometro-{}", path, now.format("%Y%m%d%H%M%S"));
+        backup = unique_backup(&path, &now.format("%Y%m%d%H%M%S").to_string());
         std::fs::copy(p, &backup).map_err(|e| e.to_string())?;
     }
     edit(&mut s);
@@ -192,4 +204,27 @@ pub fn undo_rec(app: &App, rid: &str) -> Result<(), String> {
 #[allow(dead_code)]
 fn _unused(_: fn(f64) -> Value) {
     let _ = val_f(0.0);
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn two_backups_in_the_same_second_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir
+            .path()
+            .join("settings.json")
+            .to_string_lossy()
+            .into_owned();
+        let stamp = "20260101000000";
+        let first = unique_backup(&settings, stamp);
+        std::fs::write(&first, "one").unwrap();
+        let second = unique_backup(&settings, stamp);
+        assert_ne!(first, second);
+        std::fs::write(&second, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        assert!(second.contains(".bak-tokenometro-"));
+    }
 }

@@ -42,11 +42,12 @@ fn opt<'a>(args: &'a [String], k: &str, default: &'a str) -> &'a str {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
-    if args.is_empty() {
+    if args.is_empty() && owns_console() {
         // Double-click: no console to read the usage from, so install and open the dashboard.
-        hide_own_console();
+        // The window stays visible until the install worked, so a failure can be read.
         let code = tokenometro::install::run(&[]);
         if code == 0 {
+            hide_own_console();
             let port = tokenometro::start::port_from(&[]);
             open_browser(&format!("http://127.0.0.1:{}", port));
         } else {
@@ -268,21 +269,26 @@ fn main() {
 }
 
 #[cfg(windows)]
-fn hide_own_console() {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
-        fn GetConsoleWindow() -> *mut core::ffi::c_void;
-        fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
-    }
+#[link(name = "user32")]
+extern "system" {
+    fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    fn GetConsoleWindow() -> *mut core::ffi::c_void;
+    fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
+}
+
+/// Only when this process is alone on its console (Explorer double click) and not in the user's terminal.
+#[cfg(windows)]
+fn owns_console() -> bool {
     let mut pids = [0u32; 4];
-    // Only when this process owns the console (Explorer double click): never hide the user's terminal.
-    if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } == 1 {
-        let hwnd = unsafe { GetConsoleWindow() };
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, 0);
-            }
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+#[cfg(windows)]
+fn hide_own_console() {
+    let hwnd = unsafe { GetConsoleWindow() };
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, 0);
         }
     }
 }

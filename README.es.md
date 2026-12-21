@@ -73,6 +73,8 @@ El instalador:
 
 El comando `tokenometro` también hace `open`, `restart`, `report`, `digest` y `uninstall` (`tokenometro help`).
 
+**En Windows puedes hacer doble clic en `tokenometro.exe`**: hace lo mismo que `install` (sin `--statusline`), abre el dashboard en el navegador y cierra su propia consola. Solo se queda abierta si algo falla.
+
 **Si vienes de la versión en Python** (git clone, pipx o plugin): descarga el ejecutable y ejecuta `tokenometro install`. Sustituye los hooks antiguos sin duplicarlos, para el servidor Python si lo encuentra en el puerto y reutiliza tu `usage.db`. Después quita la copia vieja (`pipx uninstall tokenometro` o `/plugin uninstall tokenometro@tokenometro`).
 
 **SmartScreen en Windows y Gatekeeper en macOS**: el ejecutable no está firmado. En Windows, si SmartScreen dice *Windows ha protegido tu PC*, pulsa **Más información → Ejecutar de todos modos**. En macOS, tras descomprimirlo ejecuta `xattr -d com.apple.quarantine ./tokenometro` o ábrelo con clic derecho → Abrir. Siempre puedes comprobar la descarga con `SHA256SUMS`.

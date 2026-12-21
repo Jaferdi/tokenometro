@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub fn here_dir() -> String {
     std::env::current_exe()
@@ -168,8 +168,25 @@ fn same_file(a: &str, b: &str) -> bool {
 /// Copy aside and swap, so a server starting at that moment never reads half a file.
 pub fn copy_file(s: &str, d: &str) -> Result<(), String> {
     let tmp = format!("{}.tmp{}", d, std::process::id());
-    std::fs::copy(s, &tmp).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, d).map_err(|e| e.to_string())
+    let swapped = std::fs::copy(s, &tmp).and_then(|_| replace(&tmp, d));
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    swapped.map_err(|e| e.to_string())
+}
+
+/// A server that has just been stopped closes its port before its process ends, and until then Windows
+/// refuses to replace its executable: insist for a few seconds.
+fn replace(tmp: &str, d: &str) -> std::io::Result<()> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::rename(tmp, d) {
+            Err(_) if cfg!(windows) && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            r => return r,
+        }
+    }
 }
 
 pub const LOCAL_NOTE: &str = "Your own prices: they win over prices.json, which is replaced on every update. Give only what differs, \
@@ -209,22 +226,33 @@ fn code_files() -> Vec<String> {
     files
 }
 
-/// Plugin mode: keep the code and the shipped prices in dest up to date. Returns True if the executable
-/// or prices.json changed: the server reads the currency block of the prices only when it starts.
-pub fn sync(src: &str, dest: &str) -> Result<bool, String> {
+/// Plugin mode: keep the code and the shipped prices in dest up to date. The running server is stopped before
+/// its executable is replaced (Windows refuses to replace a running one). Returns (changed, stopped): changed
+/// if the executable or prices.json changed (the server reads the currency block only when it starts),
+/// stopped if the server was stopped here.
+pub fn sync(src: &str, dest: &str, port: &str) -> Result<(bool, bool), String> {
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let exe = exe_name();
     let mut changed = false;
+    let mut stopped = false;
     for f in code_files() {
         let s = join(src, &f);
         let d = join(dest, &f);
         if paths::is_file(&s) && !(paths::is_file(&d) && same_file(&s, &d)) {
+            if f == exe {
+                stopped = stop(dest, port) == "stopped";
+                changed = true;
+            }
             copy_file(&s, &d)?;
-            changed = changed || f == exe;
         }
     }
-    let prices_changed = update_prices(src, dest)?;
-    Ok(prices_changed || changed)
+    if update_prices(src, dest)? {
+        changed = true;
+        if !stopped {
+            stopped = stop(dest, port) == "stopped";
+        }
+    }
+    Ok((changed, stopped))
 }
 
 /// Remember how this copy was installed, so the update notice shows the right command.
@@ -240,33 +268,39 @@ pub fn mark(d: &str, via: &str) {
 }
 
 /// Two sessions opening at once: only the one that creates the lock starts it. A lock older than a minute
-/// is stale (whoever held it died); it is removed and taken again, so only one racer wins it.
+/// is stale (whoever held it died). It is moved aside with a rename, which only one racer can win, and put
+/// back if what was moved turns out to be a fresh lock taken by someone else in the meantime.
 pub fn take_lock(d: &str) -> bool {
     let lock = join(d, ".starting");
+    let is_fresh = |p: &str| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .map(|t| {
+                SystemTime::now()
+                    .duration_since(t)
+                    .map(|d| d.as_secs_f64() <= 60.0)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false)
+    };
     for _ in 0..2 {
         match std::fs::create_dir(&lock) {
             Ok(()) => return true,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    let fresh = std::fs::metadata(&lock)
-                        .and_then(|m| m.modified())
-                        .map(|t| {
-                            SystemTime::now()
-                                .duration_since(t)
-                                .map(|d| d.as_secs_f64() <= 60.0)
-                                .unwrap_or(true)
-                        })
-                        .unwrap_or(false);
-                    if fresh {
-                        return false;
-                    }
-                    if std::fs::remove_dir(&lock).is_err() {
-                        return false;
-                    }
-                } else {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_fresh(&lock) {
                     return false;
                 }
+                let aside = format!("{}.stale{}", lock, std::process::id());
+                if std::fs::rename(&lock, &aside).is_err() {
+                    return false;
+                }
+                if is_fresh(&aside) {
+                    let _ = std::fs::rename(&aside, &lock);
+                    return false;
+                }
+                let _ = std::fs::remove_dir(&aside);
             }
+            Err(_) => return false,
         }
     }
     false
@@ -334,6 +368,15 @@ pub fn launch(d: &str, port: &str) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+fn wait_listening(port: &str) {
+    for _ in 0..30 {
+        if listening(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), String> {
     let here = here_override.unwrap_or_else(here_dir);
     let port = port_from(args);
@@ -346,8 +389,19 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
         if plugin && locked {
             mark(&d, "plugin");
         }
-        if plugin && locked && sync(&here, &d)? {
-            stopped = stop(&d, &port) == "stopped";
+        if plugin && locked {
+            let was_up = listening(&port);
+            stopped = match sync(&here, &d, &port) {
+                Ok((_, stopped)) => stopped,
+                Err(e) => {
+                    // A failed update must not leave the user without the server that was running.
+                    if was_up && !listening(&port) {
+                        let _ = launch(&d, &port);
+                        wait_listening(&port);
+                    }
+                    return Err(e);
+                }
+            };
         }
         if args.iter().any(|a| a == "--restart") {
             stopped = stop(&d, &port) == "stopped" || stopped;
@@ -356,12 +410,7 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
             return Ok(());
         }
         launch(&d, &port)?;
-        for _ in 0..30 {
-            if listening(&port) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        wait_listening(&port);
         Ok(())
     })();
     if locked {
