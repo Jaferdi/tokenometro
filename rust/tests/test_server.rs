@@ -591,7 +591,7 @@ fn test_plugin_sync_keeps_prices_current_and_reports_code_changes() {
     let src = installer_src(&env);
     let dest = paths::join(&env.tmp.path().to_string_lossy(), "data");
     env.assert_safe_dest("sync dest", &dest);
-    assert!(start::sync(&src, &dest).unwrap());
+    assert!(start::sync(&src, &dest, "1").unwrap().0);
     for f in [
         start::exe_name(),
         "prices.json".to_string(),
@@ -614,10 +614,10 @@ fn test_plugin_sync_keeps_prices_current_and_reports_code_changes() {
         .keys()
         .all(|k| k.starts_with('_')));
     std::fs::write(paths::join(&dest, "prices.json"), "{}").unwrap();
-    assert!(start::sync(&src, &dest).unwrap());
+    assert!(start::sync(&src, &dest, "1").unwrap().0);
     assert_eq!(
         std::fs::read_to_string(paths::join(&dest, "prices.json")).unwrap(),
         std::fs::read_to_string(paths::join(&repo_root(), "prices.json")).unwrap()
     );
-    assert!(!start::sync(&src, &dest).unwrap());
+    assert!(!start::sync(&src, &dest, "1").unwrap().0);
 }

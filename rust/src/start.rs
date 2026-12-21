@@ -209,22 +209,33 @@ fn code_files() -> Vec<String> {
     files
 }
 
-/// Plugin mode: keep the code and the shipped prices in dest up to date. Returns True if the executable
-/// or prices.json changed: the server reads the currency block of the prices only when it starts.
-pub fn sync(src: &str, dest: &str) -> Result<bool, String> {
+/// Plugin mode: keep the code and the shipped prices in dest up to date. The running server is stopped before
+/// its executable is replaced (Windows refuses to replace a running one). Returns (changed, stopped): changed
+/// if the executable or prices.json changed (the server reads the currency block only when it starts),
+/// stopped if the server was stopped here.
+pub fn sync(src: &str, dest: &str, port: &str) -> Result<(bool, bool), String> {
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let exe = exe_name();
     let mut changed = false;
+    let mut stopped = false;
     for f in code_files() {
         let s = join(src, &f);
         let d = join(dest, &f);
         if paths::is_file(&s) && !(paths::is_file(&d) && same_file(&s, &d)) {
+            if f == exe {
+                stopped = stop(dest, port) == "stopped";
+                changed = true;
+            }
             copy_file(&s, &d)?;
-            changed = changed || f == exe;
         }
     }
-    let prices_changed = update_prices(src, dest)?;
-    Ok(prices_changed || changed)
+    if update_prices(src, dest)? {
+        changed = true;
+        if !stopped {
+            stopped = stop(dest, port) == "stopped";
+        }
+    }
+    Ok((changed, stopped))
 }
 
 /// Remember how this copy was installed, so the update notice shows the right command.
@@ -240,33 +251,39 @@ pub fn mark(d: &str, via: &str) {
 }
 
 /// Two sessions opening at once: only the one that creates the lock starts it. A lock older than a minute
-/// is stale (whoever held it died); it is removed and taken again, so only one racer wins it.
+/// is stale (whoever held it died). It is moved aside with a rename, which only one racer can win, and put
+/// back if what was moved turns out to be a fresh lock taken by someone else in the meantime.
 pub fn take_lock(d: &str) -> bool {
     let lock = join(d, ".starting");
+    let is_fresh = |p: &str| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .map(|t| {
+                SystemTime::now()
+                    .duration_since(t)
+                    .map(|d| d.as_secs_f64() <= 60.0)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false)
+    };
     for _ in 0..2 {
         match std::fs::create_dir(&lock) {
             Ok(()) => return true,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    let fresh = std::fs::metadata(&lock)
-                        .and_then(|m| m.modified())
-                        .map(|t| {
-                            SystemTime::now()
-                                .duration_since(t)
-                                .map(|d| d.as_secs_f64() <= 60.0)
-                                .unwrap_or(true)
-                        })
-                        .unwrap_or(false);
-                    if fresh {
-                        return false;
-                    }
-                    if std::fs::remove_dir(&lock).is_err() {
-                        return false;
-                    }
-                } else {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_fresh(&lock) {
                     return false;
                 }
+                let aside = format!("{}.stale{}", lock, std::process::id());
+                if std::fs::rename(&lock, &aside).is_err() {
+                    return false;
+                }
+                if is_fresh(&aside) {
+                    let _ = std::fs::rename(&aside, &lock);
+                    return false;
+                }
+                let _ = std::fs::remove_dir(&aside);
             }
+            Err(_) => return false,
         }
     }
     false
@@ -346,8 +363,8 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
         if plugin && locked {
             mark(&d, "plugin");
         }
-        if plugin && locked && sync(&here, &d)? {
-            stopped = stop(&d, &port) == "stopped";
+        if plugin && locked {
+            stopped = sync(&here, &d, &port)?.1;
         }
         if args.iter().any(|a| a == "--restart") {
             stopped = stop(&d, &port) == "stopped" || stopped;

@@ -141,7 +141,7 @@ pub fn edit_settings(mode: &str, with_status: bool, port: &str) -> Result<Option
             Err(e) => return Err(e.to_string()),
         };
         let now = timeutil::now_local().format("%Y%m%d%H%M%S").to_string();
-        let backup = format!("{}.bak-tokenometro-{}", settings, now);
+        let backup = crate::settings::unique_backup(&settings, &now);
         std::fs::copy(sp, &backup).map_err(|e| e.to_string())?;
         prune_backups(&settings, 3);
     }
@@ -372,7 +372,7 @@ fn copy_files() -> Result<(), String> {
         .unwrap_or_default();
     if realpath(&src) != realpath(&dest) {
         let dst_exe = join(&dest, &exe_name);
-        std::fs::copy(&exe_path, &dst_exe).map_err(|e| e.to_string())?;
+        start::copy_file(&exe_path.to_string_lossy(), &dst_exe)?;
         for f in [
             "clients.example.json",
             "README.md",
