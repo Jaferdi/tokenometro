@@ -110,6 +110,14 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
     assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);
     assert!(!r["recs"].as_array().unwrap().is_empty());
+    let saved = r["savings"]["total"].as_f64().unwrap();
+    let items = r["savings"]["items"].as_array().unwrap();
+    let sum: f64 = items.iter().map(|x| x["total"].as_f64().unwrap()).sum();
+    assert!(
+        saved > 0.0 && (saved - sum).abs() < 1e-9,
+        "{}",
+        r["savings"]
+    );
 
     // the hardest way to stop it: the parent cannot clean anything itself
     child.0.kill().unwrap();
