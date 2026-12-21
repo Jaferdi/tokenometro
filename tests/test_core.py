@@ -75,13 +75,20 @@ class UpdateTest(Base):
         self.assertIn(f'version = "{self.t.VERSION}"', read_text(os.path.join(ROOT, "pyproject.toml")))
 
     def test_newer_release_shows_the_command_for_how_it_was_installed(self):
-        self.save("update.json", {"checked": time.time(), "latest": "99.0.0", "url": "https://example.test/r"})
+        self.save("update.json", {"checked": time.time(), "latest": "0.8.9", "url": "https://example.test/r"})
         info = self.t.update_info()
-        self.assertEqual((info["latest"], info["how"]), ("99.0.0", "git pull && python3 install.py"))
+        self.assertEqual((info["latest"], info["how"]), ("0.8.9", "git pull && python3 install.py"))
         self.save("install.json", {"via": "plugin"})
         self.assertEqual(self.t.update_info()["how"], "claude plugin update tokenometro@tokenometro")
         self.save("update.json", {"checked": time.time(), "latest": self.t.VERSION})
         self.assertIsNone(self.t.update_info())
+
+    def test_the_rust_release_asks_to_download_the_executable_whatever_the_install(self):
+        self.save("update.json", {"checked": time.time(), "latest": self.t.RUST_FROM, "url": "https://example.test/r"})
+        for via in ("git", "plugin", "pipx"):
+            self.save("install.json", {"via": via})
+            self.assertEqual(self.t.update_info()["how"], self.t.RUST_HOW)
+        self.assertIn("tokenometro install", self.t.RUST_HOW)
 
     def test_check_asks_github_once_a_day_and_can_be_turned_off(self):
         calls = []

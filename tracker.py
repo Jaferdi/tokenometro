@@ -76,6 +76,9 @@ def _env(name, default):
 PORT = int(_env("PORT", "7878"))
 VERSION = "0.7.0"
 REPO = "Jaferdi/tokenometro"
+# From this release on Tokenometro is a single executable (no Python, pipx or plugin): updating is downloading it
+RUST_FROM = "0.9.0"
+RUST_HOW = "download the executable of your system from the release and run: tokenometro install"
 UPDATE_FILE = os.path.join(BASE, "update.json")
 LITELLM_FILE = os.path.join(BASE, "prices.litellm.json")
 LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -850,6 +853,8 @@ def data(days, client, cut=CUT_DEFAULT):
         "days": days, "client": client,
         "kpi_today": kpi(today),
         "pace": pace(con, C, cw_, ca_),
+        # install.rs is_python_tokenometro() recognizes a Python Tokenometro by this key: rename it
+        # only together with that check (rust/src/start.rs).
         "kpi_range": kpi(since),
         "daily": q(con, f"""SELECT day, SUM(inp) inp, SUM(cw5+cw1h) cw, SUM(cr) cr, SUM(out) out,
             SUM({C}) cost, SUM({T['cr']}) c_cr, SUM({T['cw']}) c_cw, SUM({T['inp']}) c_inp,
@@ -3666,6 +3671,8 @@ def update_info():
     how = {"plugin": "claude plugin update tokenometro@tokenometro",
            "pipx": "pipx upgrade tokenometro && tokenometro install",
            "git": "git pull && python3 install.py"}.get(via, "git pull && python3 install.py")
+    if _ver(c["latest"]) >= _ver(RUST_FROM):
+        how = RUST_HOW
     return {"latest": c["latest"], "current": VERSION, "url": c.get("url") or f"https://github.com/{REPO}/releases", "how": how}
 
 

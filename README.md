@@ -2,12 +2,12 @@
 
 <p align="center">
   <b>See what your Claude Code sessions cost, where the tokens go, and what to change to spend less.</b><br>
-  One Python file · no dependencies · your data stays on your machine · English &amp; Spanish · light &amp; dark
+  One executable · no dependencies · your data stays on your machine · English &amp; Spanish · light &amp; dark
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-3B55CF"></a>
-  <img alt="Python 3.8+" src="https://img.shields.io/badge/python-3.8%2B-0A7A67">
+  <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust-0A7A67">
   <img alt="No dependencies" src="https://img.shields.io/badge/dependencies-none-8A5C00">
   <img alt="Linux, macOS, WSL and Windows" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20WSL%20%C2%B7%20Windows-6D49D6">
   <br><a href="README.es.md">Leer en español</a>
@@ -16,15 +16,6 @@
 <p align="center">
   <img alt="Tokenometro: today's spend rolling up, open sessions with their context size, plan usage and session details" src="docs/demo.gif" width="880">
 </p>
-
-## Try it in 10 seconds
-
-```bash
-git clone https://github.com/Jaferdi/tokenometro.git && cd tokenometro
-python3 demo.py        # opens http://127.0.0.1:7879 with a month of made-up sessions
-```
-
-The demo runs in a temporary folder with invented data: it doesn't read your logs, doesn't touch `~/.claude` and deletes everything when you press Ctrl+C. When you like it, [install it](#install).
 
 ## What you get
 
@@ -64,43 +55,31 @@ The top bar picks period, client, currency (€ or $), language (English or Span
 
 ## Install
 
-Needs Python 3.8 or later and nothing else. Linux, macOS, WSL or Windows.
+Needs nothing else: it is a single executable (no Python, no Node). Linux (x86_64, aarch64), macOS (Intel, Apple Silicon) and Windows (x86_64).
 
-**As a Claude Code plugin** (any OS), inside Claude Code:
-
-```
-/plugin marketplace add Jaferdi/tokenometro
-/plugin install tokenometro@tokenometro
-```
-
-The plugin starts the dashboard with every session and keeps its code up to date in the data folder. Plugins can't set the statusLine, so to see plan usage % add it yourself (see [Plan usage](#plan-usage-5-hours-and-week)).
-
-**With the installer**:
+1. Download the archive for your system from the [latest release](https://github.com/Jaferdi/tokenometro/releases/latest) and check it against `SHA256SUMS`.
+2. Unpack it and run, from the unpacked folder:
 
 ```bash
-git clone https://github.com/Jaferdi/tokenometro.git && cd tokenometro
-python3 install.py               # installs, registers auto-start and launches it (on Windows: py install.py)
-python3 install.py --statusline  # also uses statusline.py to see plan usage %
+./tokenometro install               # installs the hook and launches it (on Windows: .\tokenometro.exe install)
+./tokenometro install --statusline  # also shows plan usage % in the statusLine
 ```
 
 The installer:
 
-1. Copies the files to `~/.local/share/tokenometro` (on Windows, `%LOCALAPPDATA%\tokenometro`).
+1. Copies the executable and `prices.json` to `~/.local/share/tokenometro` (on Windows, `%LOCALAPPDATA%\tokenometro`).
 2. Adds a `SessionStart` hook to `~/.claude/settings.json` that starts the dashboard when you open Claude Code. It backs up the file first: `settings.json.bak-tokenometro-<date>`.
 3. Reads your history (the first run takes a while) and starts the server at http://127.0.0.1:7878.
 
-**With pipx**:
+The `tokenometro` command also does `open`, `restart`, `report`, `digest` and `uninstall` (`tokenometro help`).
 
-```bash
-pipx install git+https://github.com/Jaferdi/tokenometro
-tokenometro install              # same as install.py; add --statusline for plan usage %
-```
+**Coming from the Python version** (git clone, pipx or plugin): download the executable and run `tokenometro install`. It replaces the old hooks without duplicating them, stops the running Python server if it finds it on the port and reuses your `usage.db`. Then remove the old copy (`pipx uninstall tokenometro` or `/plugin uninstall tokenometro@tokenometro`).
 
-The `tokenometro` command also does `open`, `restart`, `report`, `digest`, `demo` and `uninstall` (`tokenometro help`).
+**Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or open it with right click → Open. You can always check the download against `SHA256SUMS`.
 
-**Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release, with the command for the way you installed it: `claude plugin update tokenometro@tokenometro`, `git pull && python3 install.py` or `pipx upgrade tokenometro && tokenometro install`. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
+**Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
 
-To remove it: `python3 ~/.local/share/tokenometro/install.py --uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
+To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
 
 ## Privacy
 
@@ -156,13 +135,13 @@ Edits to documentation (`.md`, `.json`, `.yaml`…) don't count as code. The sav
 Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-hour or weekly limits, so this card just shows what was spent. The % is not in the logs. Claude Code receives it from Anthropic and only passes it to the statusLine and to plugins. Tokenometro reads it from:
 
 1. **The sub-meter plugin**, if you have it: it saves its last reading in `~/.claude/plugins/store/sub-meter_*.json`.
-2. **`statusline.py`**, included here: it reads the JSON Claude Code sends to the statusLine (`rate_limits`) and saves it to `~/.local/share/tokenometro/plan.json`. Enable it with `install.py --statusline`, or by hand in `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "python3 \"$HOME/.local/share/tokenometro/statusline.py\""}`. If you already have a statusLine, chain it:
+2. **`tokenometro statusline`**, included here: it reads the JSON Claude Code sends to the statusLine (`rate_limits`) and saves it to `~/.local/share/tokenometro/plan.json`. Enable it with `tokenometro install --statusline`, or by hand in `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}`. If you already have a statusLine, chain it:
 
    ```
-   python3 "$HOME/.local/share/tokenometro/statusline.py" --tee | <your current command>
+   "$HOME/.local/share/tokenometro/tokenometro" statusline --tee | <your current command>
    ```
 
-On its own, `statusline.py` prints `5h 46%  week 20%`, and adds `· runs out 16:40` when, at the pace since the window opened, you would hit 100% before it resets (`TOKENOMETRO_LANG=es` prints it in Spanish).
+On its own, `tokenometro statusline` prints `5h 46%  week 20%`, and adds `· runs out 16:40` when, at the pace since the window opened, you would hit 100% before it resets (`TOKENOMETRO_LANG=es` prints it in Spanish).
 
 It uses whichever reading is newer. With neither, the dashboard only shows what was spent in the last 5 hours and 7 days.
 
@@ -215,10 +194,10 @@ Update the rate by hand, in `prices.local.json`: Tokenometro does not fetch exch
 ## Command line
 
 ```bash
-python3 ~/.local/share/tokenometro/tracker.py            # server (what the hook runs)
-python3 ~/.local/share/tokenometro/tracker.py ingest     # read new logs and print a summary
-python3 ~/.local/share/tokenometro/tracker.py report 2026-11 --by client --cur EUR   # monthly CSV to stdout
-python3 ~/.local/share/tokenometro/tracker.py digest 2026-11-17   # weekly summary of the week holding that day
+tokenometro serve      # server (what the hook runs)
+tokenometro ingest     # read new logs and print a summary
+tokenometro report 2026-11 --by client --cur EUR   # monthly CSV to stdout
+tokenometro digest 2026-11-17   # weekly summary of the week holding that day
 ```
 
 `report` takes `[YYYY-MM]` (this month by default), `--by session|client`, `--client NAME`, `--cur USD|EUR` and `--json` (the same rows as JSON, for scripts). The same CSV is in the dashboard, in the *By client* card. `digest` prints the Markdown summary of a week (Monday to Sunday; last week by default), or JSON with `--json`. The server also writes last week's one by itself, once, as `~/.claude/reports/tokenometro-week-YYYY-Www.md` (`tokenometro-semana-…` in Spanish).
@@ -226,31 +205,26 @@ python3 ~/.local/share/tokenometro/tracker.py digest 2026-11-17   # weekly summa
 Restart the server (it only stops it if it is Tokenometro):
 
 ```bash
-python3 ~/.local/share/tokenometro/start.py --restart
+tokenometro restart
 ```
 
 ## Troubleshooting
 
-- **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `python3 ~/.local/share/tokenometro/start.py`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
-- **"Your plan" is missing.** It needs a reading of plan usage: enable `statusline.py` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
+- **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `tokenometro start`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
+- **"Your plan" is missing.** It needs a reading of plan usage: enable `tokenometro statusline` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
 - **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.local.json` and restart.
 - **"N file(s) could not be ingested" / `ingest error:` in `tracker.log`.** The database rejected a transcript; the panel shows a red notice with the first file and the error. Nothing is lost: those files are retried on every refresh and their data is missing from the dashboard until it works. The usual cause is a `usage.db` written by another version of Tokenometro: update to the newest version, or delete `usage.db` to rebuild it from your logs.
 - **The numbers don't match my bill.** On a subscription you pay the plan, not these amounts; on the API, see [what "$ eq." means](#what--eq-means).
-- **I edited `clients.json` or `prices.local.json` and nothing changed.** Restart: `python3 ~/.local/share/tokenometro/start.py --restart`.
+- **I edited `clients.json` or `prices.local.json` and nothing changed.** Restart: `tokenometro restart`.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `tracker.py` | Reader, database, rules and dashboard (HTML included) |
-| `start.py` | Starts it in the background unless it's already running |
-| `statusline.py` | Optional statusLine that records plan usage |
-| `install.py` | Install, update and uninstall |
-| `.claude-plugin/`, `hooks/` | Claude Code plugin |
-| `demo.py` | Try it with made-up data, without installing anything |
-| `cli.py`, `pyproject.toml` | The `tokenometro` command when installed with pipx |
+| `tokenometro` | The executable: reader, database, rules, dashboard, hook and statusLine |
+| `prices.json` | Prices per model (`prices.local.json` overrides them) |
 | `usage.db` | Data (rebuilt from the logs if you delete it) |
-| `plan.json` | Last plan reading from `statusline.py` |
+| `plan.json` | Last plan reading from `tokenometro statusline` |
 | `tracker.log` | Server log |
 
 ## License

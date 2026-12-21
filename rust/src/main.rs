@@ -1,0 +1,319 @@
+use chrono::Duration;
+use std::io::Write;
+use std::sync::OnceLock;
+use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::pyfmt::*;
+use tokenometro::timeutil::{parse_date, today_local, weekday_mon0};
+
+const USAGE: &str = "usage: tokenometro <command> [options]
+
+  serve                               ingest periodically and serve the dashboard
+  ingest                              read new logs and print a short summary
+  report [YYYY-MM] [--by client] [--client NAME] [--cur EUR] [--json]   monthly CSV (or JSON) to stdout
+  digest [YYYY-MM-DD] [--json]        weekly Markdown (or JSON) summary to stdout
+  statusline [--tee]                  Claude Code statusLine
+  start [--port N] [--restart] [--plugin]   SessionStart hook: start the dashboard in the background
+  install [--statusline] [--port N]   install or update, register the hook and start the dashboard
+  uninstall                           remove the hook and our statusLine (keeps your data)
+  open                                open the dashboard in the browser
+  restart                             restart the dashboard
+";
+
+fn fullmatch(pat: &str, s: &str) -> bool {
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap();
+    let re = map
+        .entry(pat.to_string())
+        .or_insert_with(|| regex::Regex::new(&format!(r"\A(?:{})\z", pat)).expect("regex"));
+    re.is_match(s)
+}
+
+fn opt<'a>(args: &'a [String], k: &str, default: &'a str) -> &'a str {
+    if let Some(i) = args.iter().position(|x| x == k) {
+        if i + 1 < args.len() {
+            return &args[i + 1];
+        }
+    }
+    default
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.is_empty() {
+        // Double-click: no console to read the usage from, so install and open the dashboard.
+        hide_own_console();
+        let code = tokenometro::install::run(&[]);
+        if code == 0 {
+            let port = tokenometro::start::port_from(&[]);
+            open_browser(&format!("http://127.0.0.1:{}", port));
+        } else {
+            println!("\nPress Enter to close this window.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        std::process::exit(code);
+    }
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let rest: Vec<String> = if args.len() > 1 {
+        args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    match cmd {
+        "help" | "-h" | "--help" => {
+            println!("{}", USAGE);
+        }
+        "ingest" => {
+            let app = App::new();
+            let t0 = std::time::Instant::now();
+            let n = match tokenometro::ingest::ingest(&app) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let elapsed = t0.elapsed().as_secs_f64();
+            let ctx = Ctx::new();
+            let r = match tokenometro::data::data(&app, &ctx, 7, ALL, &app.cut_default) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let k = r
+                .get("kpi_range")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let tokens = f_of(&k, "tokens");
+            let cost = f_of(&k, "cost");
+            let cache_pct = f_of(&k, "cache_pct");
+            let prompts = py_str_value(k.get("prompts").unwrap_or(&serde_json::Value::Null));
+            print_text(&ctx.trf(
+                &app,
+                format!(
+                    "{} new records in {:.1}s · 7 days: {} tokens, {} eq., cache {}%, {} messages",
+                    n,
+                    elapsed,
+                    tokenometro::data::fmt_tok(&ctx, &app, tokens),
+                    ctx.money(&app, cost, 2),
+                    pf(cache_pct, 0),
+                    prompts
+                ),
+                format!(
+                    "{} registros nuevos en {:.1}s · 7 días: {} tokens, {} eq., caché {}%, {} mensajes",
+                    n,
+                    elapsed,
+                    tokenometro::data::fmt_tok(&ctx, &app, tokens),
+                    ctx.money(&app, cost, 2),
+                    pf(cache_pct, 0),
+                    prompts
+                ),
+            ));
+            if let Some(ins) = r.get("insights").and_then(|v| v.as_array()) {
+                for i in ins {
+                    let pct = i.get("pct").filter(|v| !v.is_null()).and_then(num_f);
+                    let prefix = match pct {
+                        Some(p) => format!("[{}%] ", pf(p, 0)),
+                        None => String::new(),
+                    };
+                    print_text(&format!(
+                        " - {}",
+                        prefix + &py_str_value(i.get("text").unwrap_or(&serde_json::Value::Null))
+                    ));
+                }
+            }
+            if let Some(unp) = r.get("unpriced").and_then(|v| v.as_array()) {
+                for m in unp {
+                    let model = py_str_value(m.get("model").unwrap_or(&serde_json::Value::Null));
+                    print_text(&format!(
+                        " ! {}",
+                        ctx.trf(
+                            &app,
+                            format!(
+                                "{} is not in prices.json: valued at the _default price.",
+                                model
+                            ),
+                            format!(
+                                "{} no está en prices.json: se valora al precio de _default.",
+                                model
+                            )
+                        )
+                    ));
+                }
+            }
+        }
+        "report" => {
+            let app = App::new();
+            let mut ctx = Ctx::new();
+            let month = rest
+                .iter()
+                .find(|x| fullmatch("[0-9]{4}-[0-9]{2}", x))
+                .cloned()
+                .unwrap_or_else(|| {
+                    tokenometro::timeutil::now_local()
+                        .format("%Y-%m")
+                        .to_string()
+                });
+            ctx.set_lang(&app.lang_default, &app);
+            ctx.set_currency(&opt(&rest, "--cur", "").to_uppercase(), &app);
+            if let Err(e) = tokenometro::ingest::ingest(&app) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            match tokenometro::reports::report(
+                &app,
+                &ctx,
+                &month,
+                opt(&rest, "--by", "session"),
+                opt(&rest, "--client", ALL),
+                rest.iter().any(|x| x == "--json"),
+            ) {
+                Ok(text) => {
+                    let _ = std::io::stdout().write_all(text.as_bytes());
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "digest" => {
+            let app = App::new();
+            let mut ctx = Ctx::new();
+            ctx.set_lang(&app.lang_default, &app);
+            if let Err(e) = tokenometro::ingest::ingest(&app) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            let day_arg = rest
+                .iter()
+                .find(|x| fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", x))
+                .cloned();
+            let d = match day_arg {
+                Some(day) => match parse_date(&day) {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("Invalid isoformat string: '{}'", day);
+                        std::process::exit(1);
+                    }
+                },
+                None => today_local() - Duration::days(7),
+            };
+            let monday = d - Duration::days(weekday_mon0(d));
+            match tokenometro::reports::digest(
+                &app,
+                &ctx,
+                monday,
+                rest.iter().any(|x| x == "--json"),
+            ) {
+                Ok(text) => {
+                    let _ = std::io::stdout().write_all(text.as_bytes());
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "serve" => {
+            let app = std::sync::Arc::new(App::new());
+            if let Err(e) = tokenometro::server::run_server(app) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
+        "statusline" => {
+            tokenometro::statusline::main(&rest);
+        }
+        "start" => {
+            let code = tokenometro::start::run_cli(&rest, None);
+            std::process::exit(code);
+        }
+        "install" => {
+            std::process::exit(tokenometro::install::run(&rest));
+        }
+        "uninstall" => {
+            let mut a = vec!["--uninstall".to_string()];
+            a.extend(rest.iter().cloned());
+            std::process::exit(tokenometro::install::run(&a));
+        }
+        "restart" => {
+            let mut a = vec!["--restart".to_string()];
+            a.extend(rest.iter().cloned());
+            let code = tokenometro::start::run_cli(&a, Some(tokenometro::paths::data_dir()));
+            std::process::exit(code);
+        }
+        "open" => {
+            let port = tokenometro::start::port_from(&rest);
+            let url = format!("http://127.0.0.1:{}", port);
+            if !tokenometro::start::listening(&port) {
+                println!("Tokenometro is not running on {}. Start it with: tokenometro restart (or open Claude Code)", url);
+                std::process::exit(1);
+            }
+            open_browser(&url);
+            println!("{}", url);
+        }
+        _ => {
+            println!("{}", USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
+    }
+    let mut pids = [0u32; 4];
+    // Only when this process owns the console (Explorer double click): never hide the user's terminal.
+    if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } == 1 {
+        let hwnd = unsafe { GetConsoleWindow() };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, 0);
+            }
+        }
+    }
+}
+
+fn open_browser(url: &str) {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}

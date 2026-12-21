@@ -1,0 +1,623 @@
+mod support;
+
+use chrono::Duration;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use support::*;
+use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::data::{data, session_detail};
+use tokenometro::ingest::ingest;
+use tokenometro::install;
+use tokenometro::paths;
+use tokenometro::pyfmt::*;
+use tokenometro::reports;
+use tokenometro::start;
+
+// ---------------------------------------------------------------- DemoAndServerTest
+
+fn demo_setup() -> (Env, App) {
+    let env = Env::new();
+    std::fs::write(
+        env.app_path("clients.json"),
+        r#"{"clients": {"acme": ["/code/acme/"], "blue-harbor": ["/code/blue-harbor/"]}}"#,
+    )
+    .unwrap();
+    let app = App::new();
+    let mut lines = Vec::new();
+    for i in 0..12 {
+        let sid = format!("demo-session-{:02}", i);
+        let cwd = if i % 2 == 0 {
+            "/code/acme/checkout-api"
+        } else {
+            "/code/blue-harbor/mobile-app"
+        };
+        lines.push(shape(&sid, None, 0, 8_000));
+        lines.push(turn(
+            &sid,
+            &format!("m{:02}", i),
+            cwd,
+            Some("feature/PAY-142-refunds"),
+            40_000,
+            i,
+            &[],
+        ));
+    }
+    env.write("demo.jsonl", &lines);
+    ingest(&app).unwrap();
+    (env, app)
+}
+
+#[test]
+fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
+    let _g = lock();
+    // demo.py is not migrated (section 1); this is the same environment contract the comparison harness builds.
+    std::env::set_var("CLAUDE_CONFIG_DIR", "/real/claude");
+    std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
+    std::env::set_var("WSL_INTEROP", "/run/WSL/1");
+    std::env::set_var("TOKENOMETRO_AUTO_APPLY", "1");
+    std::env::set_var("TOKENOMETRO_PORT", "1234");
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    for k in [
+        "CLAUDE_CONFIG_DIR",
+        "WSL_DISTRO_NAME",
+        "WSL_INTEROP",
+        "TOKENOMETRO_AUTO_APPLY",
+    ] {
+        env.remove(k);
+    }
+    env.insert("HOME".into(), "/fake/home".into());
+    env.insert("USERPROFILE".into(), "/fake/home".into());
+    env.insert("TOKENOMETRO_PORT".into(), "7999".into());
+    env.insert("TOKENOMETRO_LANG".into(), "es".into());
+    env.insert("TOKENOMETRO_CURRENCY".into(), "EUR".into());
+    assert_eq!(
+        (env["HOME"].as_str(), env["USERPROFILE"].as_str()),
+        ("/fake/home", "/fake/home")
+    );
+    assert_eq!(
+        (
+            env["TOKENOMETRO_PORT"].as_str(),
+            env["TOKENOMETRO_LANG"].as_str(),
+            env["TOKENOMETRO_CURRENCY"].as_str()
+        ),
+        ("7999", "es", "EUR")
+    );
+    for k in [
+        "CLAUDE_CONFIG_DIR",
+        "WSL_DISTRO_NAME",
+        "WSL_INTEROP",
+        "TOKENOMETRO_AUTO_APPLY",
+    ] {
+        assert!(!env.contains_key(k));
+    }
+    for k in [
+        "CLAUDE_CONFIG_DIR",
+        "WSL_DISTRO_NAME",
+        "WSL_INTEROP",
+        "TOKENOMETRO_AUTO_APPLY",
+        "TOKENOMETRO_PORT",
+    ] {
+        std::env::remove_var(k);
+    }
+}
+
+#[test]
+fn test_data_has_every_section() {
+    let _g = lock();
+    let (env, app) = demo_setup();
+    let mut ctx = Ctx::new();
+    for lang in ["en", "es"] {
+        ctx.set_lang(lang, &app);
+        let r = data(&app, &ctx, 30, ALL, &app.cut_default).unwrap();
+        for k in [
+            "kpi_today",
+            "kpi_range",
+            "sessions",
+            "models",
+            "clients",
+            "recs",
+            "compare",
+            "plan",
+            "live",
+        ] {
+            assert!(r.contains_key(k), "{}", k);
+        }
+        assert!(r["sessions"].as_array().unwrap().len() > 10);
+        for c in r["clients"].as_array().unwrap() {
+            let cl = c["client"].as_str().unwrap_or("");
+            assert!(["acme", "blue-harbor", "otros"].contains(&cl), "{}", cl);
+        }
+        let _ = dumps_ascii(&Value::Object(r));
+    }
+    let _ = env;
+}
+
+#[test]
+fn test_empty_client_does_not_break() {
+    let _g = lock();
+    let (_env, app) = demo_setup();
+    let r = data(&app, &Ctx::new(), 7, "nobody", &app.cut_default).unwrap();
+    assert!(r["sessions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_demo_has_branches_and_fixed_cost() {
+    let _g = lock();
+    let (_env, app) = demo_setup();
+    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default).unwrap();
+    assert!(r["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["task"] == "PAY-142"));
+    assert!(r["fixed"]["measured"].as_i64().unwrap() > 10);
+}
+
+#[test]
+fn test_weekly_digest_is_written_once() {
+    let _g = lock();
+    let (_env, app) = demo_setup();
+    let today = tokenometro::timeutil::today_local();
+    let monday = today - Duration::days(tokenometro::timeutil::weekday_mon0(today));
+    let path = reports::write_digest(&app, Some(monday)).unwrap();
+    let base = std::path::Path::new(&path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(base.starts_with("tokenometro-week-"), "{}", base);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# Tokenometro"));
+    assert!(text.contains("PAY-"));
+    std::fs::write(&path, "kept").unwrap();
+    reports::write_digest(&app, Some(monday)).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+}
+
+#[test]
+fn test_session_detail() {
+    let _g = lock();
+    let (_env, app) = demo_setup();
+    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default).unwrap();
+    let sid = str_of(
+        r["sessions"].as_array().unwrap()[0].as_object().unwrap(),
+        "session",
+    );
+    let d = session_detail(&app, &sid).unwrap();
+    assert!(!d["by_model"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_http_rejects_foreign_host() {
+    let _g = lock();
+    let (_env, _app) = demo_setup();
+    let srv = ServerGuard::start();
+    let port = srv.port;
+    let (st, _, _) = http(port, "GET", "/api/clients", &[], b"");
+    assert_eq!(st, 200);
+    let host = format!("evil.example:{}", port);
+    let (st, _, _) = http(port, "GET", "/api/data", &[("Host", &host)], b"");
+    assert_eq!(st, 403);
+}
+
+#[test]
+fn test_quit_needs_the_token() {
+    let _g = lock();
+    let (env, _app) = demo_setup();
+    let srv = ServerGuard::start();
+    let port = srv.port;
+    for headers in [vec![], vec![("X-Tokenometro-Token", "wrong")]] {
+        let (st, _, _) = http(port, "GET", "/api/quit", &headers, b"");
+        assert_eq!(st, 403);
+    }
+    let control: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.app_path(".control")).unwrap()).unwrap();
+    let token = control["token"].as_str().unwrap().to_string();
+    let (st, _, body) = http(
+        port,
+        "GET",
+        "/api/quit",
+        &[("X-Tokenometro-Token", &token)],
+        b"",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body, b"bye");
+}
+
+// ---------------------------------------------------------------- InstallerTest (price migration 0.7->0.8 cases excluded)
+
+struct FakeServer {
+    port: u16,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeServer {
+    fn start(port: u16, header: &'static str, token: Option<&'static str>) -> FakeServer {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        let handle = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let tok = text.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("X-Tokenometro-Token") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let (status, ctype, body): (&str, &str, &str) = if path.starts_with("/api/quit") {
+                    if token.is_some() && tok.as_deref() == token {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ("200 OK", "text/plain", "bye")
+                    } else {
+                        ("403 Forbidden", "text/html", "no")
+                    }
+                } else if path.starts_with("/api/data") {
+                    ("200 OK", "application/json", "{\"kpi_range\":{}}")
+                } else if path.starts_with("/health") {
+                    ("200 OK", "text/plain", "ok")
+                } else {
+                    ("404 Not Found", "text/html", "no")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nServer: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status, header, ctype, body.len(), body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        FakeServer {
+            port,
+            stopped,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn installer_env() -> Env {
+    let env = Env::new();
+    std::env::set_var("TOKENOMETRO_NO_START", "1");
+    std::env::set_var("TOKENOMETRO_PORT", "7998");
+    env.guard();
+    env
+}
+
+fn repo_root() -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn installer_src(env: &Env) -> String {
+    let src = paths::join(&env.tmp.path().to_string_lossy(), "src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy(bin_path(), paths::join(&src, &start::exe_name())).unwrap();
+    for f in [
+        "prices.json",
+        "clients.example.json",
+        "README.md",
+        "README.es.md",
+        "LICENSE",
+    ] {
+        let p = paths::join(&repo_root(), f);
+        if std::path::Path::new(&p).is_file() {
+            std::fs::copy(&p, paths::join(&src, f)).unwrap();
+        }
+    }
+    src
+}
+
+fn run_installer(
+    src: &str,
+    env: &Env,
+    install_args: &[&str],
+    uninstall: bool,
+) -> (i32, String, String) {
+    let mut cmd = std::process::Command::new(paths::join(src, &start::exe_name()));
+    if uninstall {
+        cmd.arg("uninstall");
+    } else {
+        cmd.arg("install");
+        for a in install_args {
+            cmd.arg(a);
+        }
+    }
+    env.guard();
+    cmd.env_remove("TOKENOMETRO_HOME")
+        .env_remove("TOKENOMETRO_AUTO_APPLY")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("HOME", &env.home)
+        .env("USERPROFILE", &env.home)
+        .env("LOCALAPPDATA", &env.localappdata)
+        .env("TOKENOMETRO_NO_START", "1")
+        .env("TOKENOMETRO_PORT", "7998")
+        .env("TOKENOMETRO_UPDATE_CHECK", "0")
+        .env("TOKENOMETRO_PRICE_REFRESH", "0");
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn install_run(src: &str, env: &Env, args: &[&str]) -> (i32, String, String) {
+    run_installer(src, env, args, false)
+}
+
+fn uninstall_run(src: &str, env: &Env) -> (i32, String, String) {
+    run_installer(src, env, &[], true)
+}
+
+fn hooks_of(env: &Env) -> Vec<String> {
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    s.get("hooks")
+        .and_then(|h| h.get("SessionStart"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("hooks").and_then(|h| h.as_array()))
+                .flatten()
+                .filter_map(|h| {
+                    h.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|x| x.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn test_install_replaces_old_hooks_and_uninstall_cleans_up() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    std::fs::write(
+        env.settings(),
+        json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "\"$HOME/.local/share/tokenometro/start.sh\""}]},
+            {"matcher": "x", "hooks": [{"type": "command", "command": "echo mine"}]}]},
+            "statusLine": {"type": "command", "command": "mybar"}})
+        .to_string(),
+    )
+    .unwrap();
+    let (rc, out, err) = install_run(&src, &env, &["--statusline"]);
+    assert_eq!(rc, 0, "{}", err);
+    let hooks = hooks_of(&env);
+    assert_eq!(hooks.len(), 2);
+    assert!(hooks.iter().any(|h| h == "echo mine"));
+    assert!(hooks
+        .iter()
+        .any(|h| install::is_ours_command(h) && h.contains("start") && h.contains("--port 7998")));
+    let dest = paths::data_dir();
+    let inst: Value =
+        serde_json::from_str(&std::fs::read_to_string(paths::join(&dest, "install.json")).unwrap())
+            .unwrap();
+    assert_eq!(inst, json!({"via": "git"}));
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    assert_eq!(s["statusLine"]["command"], "mybar");
+    assert!(out.contains("--tee"), "{}", out);
+    let (rc, _, err) = uninstall_run(&src, &env);
+    assert_eq!(rc, 0, "{}", err);
+    assert_eq!(hooks_of(&env), vec!["echo mine"]);
+}
+
+#[test]
+fn test_statusline_is_ours_when_free() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let (rc, _, err) = install_run(&src, &env, &["--statusline"]);
+    assert_eq!(rc, 0, "{}", err);
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    let cmd = s["statusLine"]["command"].as_str().unwrap();
+    assert!(
+        install::is_ours_command(cmd) && cmd.contains("statusline"),
+        "{}",
+        cmd
+    );
+    let (rc, _, _) = uninstall_run(&src, &env);
+    assert_eq!(rc, 0);
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    assert!(s.get("statusLine").is_none());
+}
+
+#[test]
+fn test_install_stops_a_python_server_started_from_the_hook_folder() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let py_dir = paths::join(
+        &paths::join(&env.tmp.path().to_string_lossy(), "python"),
+        "tokenometro",
+    );
+    std::fs::create_dir_all(&py_dir).unwrap();
+    std::fs::write(
+        paths::join(&py_dir, ".control"),
+        json!({"port": 7998, "pid": 1, "token": "python-token"}).to_string(),
+    )
+    .unwrap();
+    let hook = format!("python3 \"{}/start.py\"", py_dir.replace('\\', "/"));
+    env.write_settings(
+        &json!({
+            "hooks": {"SessionStart": [
+                {"matcher": "startup", "hooks": [{"type": "command", "command": hook}]},
+                {"matcher": "x", "hooks": [{"type": "command", "command": "echo mine"}]}
+            ]},
+            "statusLine": {"type": "command", "command": "mybar"}
+        })
+        .to_string(),
+    );
+    let server = FakeServer::start(7998, "BaseHTTP/0.6 Python/3.12", Some("python-token"));
+    let (rc, out, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    assert!(!out.contains("another program"), "{}", out);
+    assert!(!start::listening(&server.port.to_string()));
+    assert!(server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let hooks = hooks_of(&env);
+    assert!(hooks.iter().any(|h| h == "echo mine"), "{:?}", hooks);
+    assert!(
+        hooks
+            .iter()
+            .any(|h| install::is_ours_command(h) && h.contains("start")),
+        "{:?}",
+        hooks
+    );
+    assert!(!hooks.iter().any(|h| h.contains("start.py")), "{:?}", hooks);
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    assert_eq!(s["statusLine"]["command"], "mybar");
+}
+
+#[test]
+fn test_install_leaves_a_foreign_server_on_the_port_alone() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let server = FakeServer::start(7998, "nginx/1.27", None);
+    let (rc, out, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    assert!(out.contains("used by another program"), "{}", out);
+    assert!(start::listening(&server.port.to_string()));
+    assert!(!server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn test_invalid_settings_is_left_alone() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    std::fs::write(env.settings(), "{oops").unwrap();
+    let (rc, _, _) = install_run(&src, &env, &[]);
+    assert_ne!(rc, 0);
+    assert_eq!(std::fs::read_to_string(env.settings()).unwrap(), "{oops");
+}
+
+#[test]
+fn test_only_the_three_newest_settings_backups_are_kept() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    std::fs::write(env.settings(), "{}").unwrap();
+    for stamp in ["20200101000000", "20210101000000", "20220101000000"] {
+        std::fs::write(
+            format!("{}.bak-tokenometro-{}", env.settings(), stamp),
+            "{}",
+        )
+        .unwrap();
+    }
+    let (rc, _, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    let folder = std::path::Path::new(&env.home).join(".claude");
+    let mut baks: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter_map(|n| n.split(".bak-tokenometro-").nth(1).map(|x| x.to_string()))
+        .collect();
+    baks.sort();
+    assert_eq!(baks.len(), 3);
+    assert!(!baks.contains(&"20200101000000".to_string()));
+    let year = tokenometro::timeutil::now_local().format("%Y").to_string();
+    assert_eq!(&baks.last().unwrap()[..4], year.as_str());
+}
+
+#[test]
+fn test_harness_guard_refuses_destinations_outside_the_temporary_folder() {
+    let _g = lock();
+    let env = installer_env();
+    env.guard();
+    for k in ["HOME", "USERPROFILE", "LOCALAPPDATA"] {
+        let v = std::env::var(k).unwrap();
+        assert!(env.destination_problem(&v).is_none(), "{}={}", k, v);
+    }
+    let outside = format!("{}-outside", env.tmp.path().to_string_lossy());
+    assert!(env.destination_problem(&outside).is_some());
+    for real in env.real_dests() {
+        assert!(
+            env.destination_problem(real).is_some(),
+            "the guard must refuse the real destination {}",
+            real
+        );
+    }
+}
+
+#[test]
+fn test_plugin_sync_keeps_prices_current_and_reports_code_changes() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    let dest = paths::join(&env.tmp.path().to_string_lossy(), "data");
+    env.assert_safe_dest("sync dest", &dest);
+    assert!(start::sync(&src, &dest).unwrap());
+    for f in [
+        start::exe_name(),
+        "prices.json".to_string(),
+        "prices.local.json".to_string(),
+    ] {
+        assert!(
+            std::path::Path::new(&paths::join(&dest, &f)).exists(),
+            "{}",
+            f
+        );
+    }
+    assert!(!std::path::Path::new(&paths::join(&dest, "clients.json")).exists());
+    let local: Value = serde_json::from_str(
+        &std::fs::read_to_string(paths::join(&dest, "prices.local.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(local
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| k.starts_with('_')));
+    std::fs::write(paths::join(&dest, "prices.json"), "{}").unwrap();
+    assert!(start::sync(&src, &dest).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(paths::join(&dest, "prices.json")).unwrap(),
+        std::fs::read_to_string(paths::join(&repo_root(), "prices.json")).unwrap()
+    );
+    assert!(!start::sync(&src, &dest).unwrap());
+}

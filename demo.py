@@ -240,8 +240,8 @@ def child_env(home, port, lang, currency):
     drop = ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")
     env = {k: v for k, v in os.environ.items()
            if k not in drop and not k.startswith("TOKENOMETRO_")}
-    env.update(HOME=home, USERPROFILE=home, TOKENOMETRO_PORT=str(port), TOKENOMETRO_LANG=lang,
-               TOKENOMETRO_CURRENCY=currency)
+    env.update(HOME=home, USERPROFILE=home, LOCALAPPDATA=os.path.join(home, "AppData", "Local"),
+               TOKENOMETRO_PORT=str(port), TOKENOMETRO_LANG=lang, TOKENOMETRO_CURRENCY=currency)
     return env
 
 

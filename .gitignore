@@ -12,6 +12,7 @@ build/
 dist/
 *.egg-info/
 install.json
+rust/target/
 update.json
 prices.litellm.json
 prices.local.json

@@ -36,8 +36,9 @@ def load_tracker(tmp, clients=None):
     if clients is not None:
         with open(os.path.join(app, "clients.json"), "w") as f:
             json.dump(clients, f)
-    old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
+    old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "LOCALAPPDATA")}
     os.environ["HOME"] = os.environ["USERPROFILE"] = home  # Windows reads ~ from USERPROFILE
+    os.environ["LOCALAPPDATA"] = os.path.join(tmp, "AppData", "Local")
     for k in [k for k in os.environ if k.startswith("TOKENOMETRO_") or k in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")]:
         del os.environ[k]  # a developer's own WSL must not add their Windows logs to the tests
     try:
@@ -51,6 +52,44 @@ def load_tracker(tmp, clients=None):
             else:
                 os.environ[k] = v
     return mod, home, app
+
+
+def guard_env(env, tmp):
+    """Abort if an install/uninstall test would write inside the real user profile."""
+    def inside(path, root):
+        path, root = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+        try:
+            return os.path.commonpath([path, root]) == root
+        except ValueError:
+            return False
+
+    tmp_real = os.path.realpath(tmp)
+    for key in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
+        v = env.get(key)
+        if not v or not inside(v, tmp_real):
+            raise RuntimeError("test guard: %s=%r is outside the temporary folder %r" % (key, v, tmp))
+    forbidden = []
+    for r in (os.environ.get(k) for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA")):
+        if not r:
+            continue
+        forbidden += [os.path.join(r, ".claude"), os.path.join(r, ".local", "share", "tokenometro"),
+                      os.path.join(r, "AppData", "Local", "tokenometro"), os.path.join(r, "tokenometro")]
+    cc = os.environ.get("CLAUDE_CONFIG_DIR", "").split(",")[0].strip()
+    if cc:
+        forbidden.append(os.path.expanduser(cc))
+    real_home = os.environ.get("TOKENOMETRO_HOME")
+    if real_home:
+        forbidden.append(real_home)
+    dests = [env["HOME"], env["USERPROFILE"], env["LOCALAPPDATA"],
+             os.path.join(env["HOME"], ".local", "share", "tokenometro"),
+             os.path.join(env["LOCALAPPDATA"], "tokenometro"),
+             os.path.join(env["HOME"], ".claude", "settings.json")]
+    for d in dests:
+        if not inside(d, tmp_real):
+            raise RuntimeError("test guard: destination %r is outside the temporary folder %r" % (d, tmp))
+        for r in forbidden:
+            if inside(d, r):
+                raise RuntimeError("test guard: destination %r falls inside the real user folder %r" % (d, r))
 
 
 def record(sid, ts, mid, model="claude-opus-5-5", inp=1_000_000, out=0, cr=0, cwd="/work/demo", first_type=False):
