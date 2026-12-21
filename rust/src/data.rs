@@ -1933,6 +1933,11 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
 
 // ---------------------------------------------------------------- update info
 
+// From this release on Tokenometro is a single executable: updating is downloading it.
+pub const RUST_FROM: &str = "0.9.0";
+pub const RUST_HOW: &str =
+    "download the executable of your system from the release and run: tokenometro install";
+
 pub fn update_info(app: &App) -> Result<Value, String> {
     if tenv("UPDATE_CHECK", "1") == "0" {
         return Ok(Value::Null);
@@ -1960,6 +1965,9 @@ pub fn update_info(app: &App) -> Result<Value, String> {
         _ => "git".to_string(),
     };
     let how = match via.as_str() {
+        _ if crate::config::version_tuple(&latest_s) >= crate::config::version_tuple(RUST_FROM) => {
+            RUST_HOW
+        }
         "plugin" => "claude plugin update tokenometro@tokenometro",
         "pipx" => "pipx upgrade tokenometro && tokenometro install",
         _ => "git pull && python3 install.py",
