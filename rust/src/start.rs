@@ -43,6 +43,40 @@ pub fn listening(port: &str) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
 }
 
+fn http_get(port: &str, path: &str) -> Option<Vec<u8>> {
+    let p = port.trim().parse::<u16>().ok()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], p));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        path, p
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).ok()?;
+    Some(resp)
+}
+
+/// The Python version answers with BaseHTTPRequestHandler's `Server: ... Python/x.y` header and /api/data JSON.
+pub fn is_python_tokenometro(port: &str) -> bool {
+    let Some(resp) = http_get(port, "/api/data?days=1") else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&resp);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let python = head.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("server:") && l.contains("python/")
+    });
+    // "kpi_range" is an internal detail of the Python /api/data answer (tracker.py notes it too):
+    // if the Python side ever renames it, this detection stops matching and other folders are not migrated.
+    python && body.trim_start().starts_with('{') && body.contains("\"kpi_range\"")
+}
+
 fn quit_request(port: &str, token: &str) -> bool {
     let Ok(p) = port.trim().parse::<u16>() else {
         return false;
@@ -95,6 +129,31 @@ pub fn stop(d: &str, port: &str) -> String {
             return "stopped".to_string();
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    "unknown".to_string()
+}
+
+/// Like stop(), but a Python server started from another folder keeps its .control next to its start.py.
+/// Only when the HTTP response identifies our Python server are the other folders tried.
+pub fn stop_dirs(dirs: &[String], port: &str) -> String {
+    if !listening(port) {
+        return "none".to_string();
+    }
+    let mut iter = dirs.iter();
+    if let Some(first) = iter.next() {
+        let r = stop(first, port);
+        if r != "unknown" {
+            return r;
+        }
+    }
+    if !is_python_tokenometro(port) {
+        return "unknown".to_string();
+    }
+    for d in iter {
+        let r = stop(d, port);
+        if r != "unknown" {
+            return r;
+        }
     }
     "unknown".to_string()
 }

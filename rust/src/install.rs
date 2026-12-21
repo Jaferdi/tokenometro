@@ -232,9 +232,125 @@ fn realpath(p: &str) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
-/// Only our own server: the token in .control proves it. Returns False if the port is taken by something else.
+fn expand_script(path: &str, home: &str) -> String {
+    let p = path.replace("${HOME}", home).replace("$HOME", home);
+    paths::expanduser(&p, home)
+}
+
+/// An unquoted path in a hook may contain spaces (`C:\Users\Ana Pérez\...\start.py`), so the last
+/// whitespace is not its start. Scan back over the space-separated chunks and take the leftmost one
+/// that begins like a path (drive, root, `~`, `$HOME`, `./`), stopping at the interpreter before it.
+fn looks_like_path_start(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with('/')
+        || s.starts_with("\\\\")
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || s.starts_with("$HOME/")
+        || s.starts_with("$HOME\\")
+        || s.starts_with("${HOME}/")
+        || s.starts_with("${HOME}\\")
+        || s.starts_with("./")
+        || s.starts_with("../")
+}
+
+fn path_start(before: &str, last_ws: Option<usize>) -> usize {
+    let mut ws = last_ws;
+    while let Some(w) = ws {
+        if looks_like_path_start(&before[w + 1..]) {
+            return w + 1;
+        }
+        ws = before[..w].rfind(char::is_whitespace);
+    }
+    if looks_like_path_start(before) {
+        0
+    } else {
+        last_ws.map(|w| w + 1).unwrap_or(0)
+    }
+}
+
+/// Index of the opening quote of the path, if it is quoted. The path may contain spaces and its
+/// closing quote is after `start.py` (not in `before`), so the opening quote is an odd one and sits
+/// at the start or after whitespace (a quote inside a name, as in O'Brien, is not an opening quote).
+fn open_quote(before: &str) -> Option<usize> {
+    let mut best = None;
+    for q in ['"', '\''] {
+        if before.matches(q).count() % 2 == 1 {
+            if let Some(i) = before.rfind(q) {
+                let after_ws = before[..i]
+                    .chars()
+                    .next_back()
+                    .map(|p| p.is_whitespace())
+                    .unwrap_or(true);
+                if after_ws {
+                    best = Some(best.map_or(i, |b: usize| b.max(i)));
+                }
+            }
+        }
+    }
+    best.map(|q| q + 1)
+}
+
+fn script_dir(command: &str, home: &str) -> Option<String> {
+    let idx = command.find("start.py")?;
+    let before = &command[..idx + "start.py".len()];
+    let last_ws = before.rfind(char::is_whitespace);
+    let start = match open_quote(before) {
+        Some(s) => s,
+        None => path_start(before, last_ws),
+    };
+    let path = expand_script(&before[start..], home);
+    if path.contains('$') {
+        return None;
+    }
+    let dir = paths::dirname(&path);
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
+fn candidate_dirs(dest: &str, settings: &str) -> Vec<String> {
+    let mut out = vec![dest.to_string()];
+    let home = paths::home_dir();
+    let Ok(Value::Object(s)) =
+        serde_json::from_str::<Value>(&std::fs::read_to_string(settings).unwrap_or_default())
+    else {
+        return out;
+    };
+    let Some(Value::Object(hooks)) = s.get("hooks") else {
+        return out;
+    };
+    for entries in hooks.values() {
+        let Value::Array(entries) = entries else {
+            continue;
+        };
+        for e in entries {
+            let Some(Value::Array(hs)) = e.get("hooks") else {
+                continue;
+            };
+            for h in hs {
+                if let Some(cmd) = h.get("command").and_then(|c| c.as_str()) {
+                    if let Some(d) = script_dir(cmd, &home) {
+                        if !out.contains(&d) {
+                            out.push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Only our own server: the token in .control proves it. A Python server started from another folder is
+/// recognized by its hook path and stopped too. Returns False if the port is taken by something else.
 fn stop_tracker(dest: &str, port: &str) -> bool {
-    let r = start::stop(dest, port);
+    let settings = settings_path();
+    let dirs = candidate_dirs(dest, &settings);
+    let r = start::stop_dirs(&dirs, port);
     if r != "unknown" {
         return true;
     }
@@ -272,14 +388,7 @@ fn copy_files() -> Result<(), String> {
         start::update_prices(&src, &dest)?;
     }
     if realpath(&src) != realpath(&dest) {
-        start::mark(
-            &dest,
-            if src.contains("site-packages") {
-                "pipx"
-            } else {
-                "git"
-            },
-        );
+        start::mark(&dest, "git");
     }
     #[cfg(unix)]
     {
@@ -356,4 +465,42 @@ pub fn run(args: &[String]) -> i32 {
     }
     let _ = App::new;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::script_dir;
+
+    #[test]
+    fn script_dir_accepts_a_windows_path_with_spaces_and_no_quotes() {
+        let home = r"C:\Users\Ana Pérez";
+        let cmd = r"python C:\Users\Ana Pérez\AppData\Local\tokenometro\start.py";
+        assert_eq!(
+            script_dir(cmd, home).as_deref(),
+            Some(r"C:\Users\Ana Pérez\AppData\Local\tokenometro")
+        );
+        // the interpreter itself also lives in a folder with spaces and is quoted
+        let cmd = r#""C:\Program Files\Python\python.exe" C:\Users\Ana Pérez\AppData\Local\tokenometro\start.py --port 7878"#;
+        assert_eq!(
+            script_dir(cmd, home).as_deref(),
+            Some(r"C:\Users\Ana Pérez\AppData\Local\tokenometro")
+        );
+    }
+
+    #[test]
+    fn script_dir_reads_the_quoted_paths_of_settings_json() {
+        let home = "/home/ana pérez";
+        // hook written by install.py on Unix: $HOME inside double quotes
+        let cmd = r#"python3 "$HOME/.local/share/tokenometro/start.py" --port 7878"#;
+        assert_eq!(
+            script_dir(cmd, home).as_deref(),
+            Some("/home/ana pérez/.local/share/tokenometro")
+        );
+        // hook written by install.py on Windows: both paths quoted, slashes normalized
+        let cmd = r#""C:/Program Files/Python/python.exe" "C:/Users/Ana Pérez/AppData/Local/tokenometro/start.py" --port 7878"#;
+        assert_eq!(
+            script_dir(cmd, r"C:\Users\Ana Pérez").as_deref(),
+            Some("C:/Users/Ana Pérez/AppData/Local/tokenometro")
+        );
+    }
 }

@@ -41,6 +41,20 @@ fn opt<'a>(args: &'a [String], k: &str, default: &'a str) -> &'a str {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.is_empty() {
+        // Double-click: no console to read the usage from, so install and open the dashboard.
+        hide_own_console();
+        let code = tokenometro::install::run(&[]);
+        if code == 0 {
+            let port = tokenometro::start::port_from(&[]);
+            open_browser(&format!("http://127.0.0.1:{}", port));
+        } else {
+            println!("\nPress Enter to close this window.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        std::process::exit(code);
+    }
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest: Vec<String> = if args.len() > 1 {
         args[1..].to_vec()
@@ -249,6 +263,26 @@ fn main() {
         _ => {
             println!("{}", USAGE);
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
+    }
+    let mut pids = [0u32; 4];
+    // Only when this process owns the console (Explorer double click): never hide the user's terminal.
+    if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } == 1 {
+        let hwnd = unsafe { GetConsoleWindow() };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, 0);
+            }
         }
     }
 }

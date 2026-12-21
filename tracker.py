@@ -853,6 +853,8 @@ def data(days, client, cut=CUT_DEFAULT):
         "days": days, "client": client,
         "kpi_today": kpi(today),
         "pace": pace(con, C, cw_, ca_),
+        # install.rs is_python_tokenometro() recognizes a Python Tokenometro by this key: rename it
+        # only together with that check (rust/src/start.rs).
         "kpi_range": kpi(since),
         "daily": q(con, f"""SELECT day, SUM(inp) inp, SUM(cw5+cw1h) cw, SUM(cr) cr, SUM(out) out,
             SUM({C}) cost, SUM({T['cr']}) c_cr, SUM({T['cw']}) c_cw, SUM({T['inp']}) c_inp,
