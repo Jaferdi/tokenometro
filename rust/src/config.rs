@@ -355,7 +355,7 @@ impl App {
         App {
             paths,
             port,
-            version: "0.7.0".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             repo: "Jaferdi/tokenometro".to_string(),
             clients,
             projects_cfg,

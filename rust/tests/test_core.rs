@@ -150,69 +150,6 @@ fn save_app(env: &Env, name: &str, v: Value) {
 }
 
 #[test]
-fn test_versions_agree() {
-    let _g = lock();
-    let env = Env::new();
-    let app = App::new();
-    let plugin: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .join(".claude-plugin")
-                .join("plugin.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(plugin["version"], app.version.as_str());
-    let py = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("pyproject.toml"),
-    )
-    .unwrap();
-    assert!(py.contains(&format!("version = \"{}\"", app.version)));
-    let _ = env;
-}
-
-#[test]
-fn test_newer_release_shows_the_command_for_how_it_was_installed() {
-    let _g = lock();
-    let env = Env::new();
-    std::env::set_var("TOKENOMETRO_UPDATE_CHECK", "1");
-    let app = App::new();
-    save_app(
-        &env,
-        "update.json",
-        json!({"checked": Utc::now().timestamp() as f64, "latest": "0.8.9", "url": "https://example.test/r"}),
-    );
-    let info = update_info(&app).unwrap();
-    assert_eq!(
-        (
-            info["latest"].as_str().unwrap().to_string(),
-            info["how"].as_str().unwrap().to_string()
-        ),
-        (
-            "0.8.9".to_string(),
-            "git pull && python3 install.py".to_string()
-        )
-    );
-    save_app(&env, "install.json", json!({"via": "plugin"}));
-    assert_eq!(
-        update_info(&app).unwrap()["how"],
-        "claude plugin update tokenometro@tokenometro"
-    );
-    save_app(
-        &env,
-        "update.json",
-        json!({"checked": Utc::now().timestamp() as f64, "latest": app.version}),
-    );
-    assert!(update_info(&app).unwrap().is_null());
-}
-
-#[test]
 fn test_the_rust_release_asks_to_download_the_executable_whatever_the_install() {
     let _g = lock();
     let env = Env::new();
@@ -221,7 +158,7 @@ fn test_the_rust_release_asks_to_download_the_executable_whatever_the_install() 
     save_app(
         &env,
         "update.json",
-        json!({"checked": Utc::now().timestamp() as f64, "latest": tokenometro::data::RUST_FROM, "url": "https://example.test/r"}),
+        json!({"checked": Utc::now().timestamp() as f64, "latest": "0.9.1", "url": "https://example.test/r"}),
     );
     for via in ["git", "plugin", "pipx"] {
         save_app(&env, "install.json", json!({ "via": via }));
@@ -230,6 +167,12 @@ fn test_the_rust_release_asks_to_download_the_executable_whatever_the_install() 
             tokenometro::data::RUST_HOW
         );
     }
+    save_app(
+        &env,
+        "update.json",
+        json!({"checked": Utc::now().timestamp() as f64, "latest": tokenometro::data::RUST_FROM, "url": "https://example.test/r"}),
+    );
+    assert!(update_info(&app).unwrap().is_null());
     assert!(tokenometro::data::RUST_HOW.contains("tokenometro install"));
 }
 

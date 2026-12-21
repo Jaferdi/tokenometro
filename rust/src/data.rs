@@ -1956,22 +1956,6 @@ pub fn update_info(app: &App) -> Result<Value, String> {
     if crate::config::version_tuple(&latest_s) <= crate::config::version_tuple(&app.version) {
         return Ok(Value::Null);
     }
-    let inst = small_json(std::path::Path::new(&paths::join(
-        &app.paths.base,
-        "install.json",
-    )));
-    let via = match inst.get("via") {
-        Some(v) if py_truthy(v) => py_str_value(v),
-        _ => "git".to_string(),
-    };
-    let how = match via.as_str() {
-        _ if crate::config::version_tuple(&latest_s) >= crate::config::version_tuple(RUST_FROM) => {
-            RUST_HOW
-        }
-        "plugin" => "claude plugin update tokenometro@tokenometro",
-        "pipx" => "pipx upgrade tokenometro && tokenometro install",
-        _ => "git pull && python3 install.py",
-    };
     let url = match c.get("url") {
         Some(v) if py_truthy(v) => v.clone(),
         _ => val_s(&format!("https://github.com/{}/releases", app.repo)),
@@ -1980,7 +1964,7 @@ pub fn update_info(app: &App) -> Result<Value, String> {
         "latest" => latest_raw,
         "current" => val_s(&app.version),
         "url" => url,
-        "how" => val_s(how),
+        "how" => val_s(RUST_HOW),
     })
 }
 
