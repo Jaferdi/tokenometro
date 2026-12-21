@@ -608,6 +608,14 @@ def json_compare(a, b, path="json"):
     return f"{path}: len {len(sa)} != {len(sb)} at {i}: {sa[max(0, i - 50):i + 150]!r} != {sb[max(0, i - 50):i + 150]!r}"
 
 
+def norm_error_body(b):
+    """Older Python's BaseHTTPRequestHandler error page has no <style> block; newer ones do.
+    Strip it so the error page is compared by code/message/explanation, not by Python version CSS."""
+    if b.startswith(b"<!DOCTYPE HTML>"):
+        b = _re.sub(rb"<style[^>]*>.*?</style>\r?\n[ \t]*", b"", b, flags=_re.S)
+    return b
+
+
 def bytes_diff(a, b):
     if a == b:
         return None
@@ -845,7 +853,7 @@ def http_check_pair(py_port, rs_port, method, path, headers_py=None, headers_rs=
     if c1 != c2:
         return f"{method} {path}: Content-Type {c1!r} != {c2!r}"
     if want_body:
-        d = bytes_diff(b1, b2)
+        d = bytes_diff(norm_error_body(b1), norm_error_body(b2))
         if d:
             return f"{method} {path}: {d}"
     return None
@@ -974,7 +982,8 @@ def serve_case(rust, dataset, tz, results, root, phase, env_for=None, app_cfg=No
                             last = f"{path}: {s1}/{c1_!r} != {s2}/{c2_!r}"
                             continue
                         if not body_cmp:
-                            last = None if b1 == b2 else f"{path}: bodies differ ({b1[:100]!r} != {b2[:100]!r})"
+                            n1, n2 = norm_error_body(b1), norm_error_body(b2)
+                            last = None if n1 == n2 else f"{path}: bodies differ ({n1[:100]!r} != {n2[:100]!r})"
                             if last is None:
                                 break
                             continue
