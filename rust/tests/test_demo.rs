@@ -118,11 +118,13 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
     assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
     assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);
-    let card = |id: &str| {
-        let recs = r["recs"].as_array().unwrap();
-        recs.iter().any(|x| x["id"] == id)
-    };
-    assert!(card("unused-skills"), "{}", r["recs"]);
+    let recs = r["recs"].as_array().unwrap();
+    let unused = recs.iter().find(|x| x["id"] == "unused-skills");
+    let title = unused.expect("unused-skills")["title"].as_str().unwrap();
+    assert!(
+        title.contains("10 skill(s) and 2 agent(s)"),
+        "the agent that writes tests is the only one in use: {title}"
+    );
     // every agent that logs what it loads has its breakdown, and it adds up to the size of the start
     for src in ["claude", "codex"] {
         let fixed = &data(src)["fixed"];

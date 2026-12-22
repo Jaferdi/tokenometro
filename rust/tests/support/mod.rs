@@ -456,7 +456,11 @@ fn list_line(name: &str, size: usize) -> String {
 }
 
 pub fn skill_listing(skills: &[(&str, usize)]) -> Value {
-    let names: Vec<&str> = skills.iter().map(|(n, _)| *n).collect();
+    // one with another name is listed as `name (other)`, but named without it
+    let names: Vec<&str> = skills
+        .iter()
+        .map(|(n, _)| n.split(" (").next().unwrap())
+        .collect();
     let lines: Vec<String> = skills.iter().map(|(n, size)| list_line(n, *size)).collect();
     json!({"type": "skill_listing", "content": lines.join("\n"), "names": names,
            "skillCount": names.len(), "isInitial": true})

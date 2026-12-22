@@ -3,7 +3,7 @@ use crate::obj;
 
 use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
-use crate::ingest::{known_agent_meta, maybe_ingest};
+use crate::ingest::{known_agent_meta, maybe_ingest, walk_files};
 use crate::paths::{self, tenv, Paths};
 use crate::prices::{
     cost_expr_for, cost_terms_for, load_prices, price_of, py_float, qualify, unpriced_indices,
@@ -1058,9 +1058,26 @@ fn plugin_versions(app: &App, name: &str, mkt: &str) -> Vec<String> {
         .collect()
 }
 
+/// Names of the agents in ~/.claude/agents and its subfolders. The ones of a project are not there: they
+/// are not the user's to take out.
+pub fn own_agents(app: &App) -> HashSet<String> {
+    let name_re = Regex::new(r#"(?m)^name:\s*["']?([^"'\s]+)"#).unwrap();
+    let mut files = Vec::new();
+    walk_files(
+        &paths::join(&app.paths.claude_home, "agents"),
+        ".md",
+        &mut files,
+    );
+    files
+        .iter()
+        .filter_map(|file| read_head(std::path::Path::new(file), -1).ok())
+        .filter_map(|text| Some(name_re.captures(&front_matter(text))?[1].to_string()))
+        .collect()
+}
+
 /// Enabled plugins with nothing that works without leaving a name behind, as a hook does: when no skill,
-/// agent or MCP server of theirs is used, they are not used at all.
-pub fn plain_plugins(app: &App) -> HashSet<String> {
+/// agent or MCP server of theirs is used, they are not used at all. Name -> folder.
+pub fn plain_plugins(app: &App) -> HashMap<String, String> {
     const UNSEEN: [&str; 12] = [
         "hooks",
         ".lsp.json",
@@ -1082,16 +1099,14 @@ pub fn plain_plugins(app: &App) -> HashSet<String> {
         .flatten()
         .filter(|(_, on)| py_truthy(on))
         .filter_map(|(key, _)| key.split_once('@'))
-        .filter(|(name, mkt)| {
-            plugin_versions(app, name, mkt).last().is_some_and(|dir| {
-                let dir = std::path::Path::new(dir);
-                let manifest = small_json(&dir.join(".claude-plugin").join("plugin.json"));
-                !UNSEEN
-                    .iter()
-                    .any(|x| dir.join(x).exists() || manifest.contains_key(*x))
-            })
+        .filter_map(|(name, mkt)| Some((name.to_string(), plugin_versions(app, name, mkt).pop()?)))
+        .filter(|(_, dir)| {
+            let dir = std::path::Path::new(dir);
+            let manifest = small_json(&dir.join(".claude-plugin").join("plugin.json"));
+            !UNSEEN
+                .iter()
+                .any(|x| dir.join(x).exists() || manifest.contains_key(*x))
         })
-        .map(|(name, _)| name.to_string())
         .collect()
 }
 

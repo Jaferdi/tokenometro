@@ -267,19 +267,22 @@ pub fn shape_parts(shape: &Obj) -> Result<(i64, Obj, i64), HErr> {
 }
 
 /// Size of the lines of each name in a list. A description can bring its own bullets, so the list is
-/// cut at its names, in the order they come.
+/// cut at its names, in the order they come. One with another name keeps both: `name (other)`.
 fn sizes_by_name(list: &str, names: &[&str]) -> Obj {
     let mut starts: Vec<(usize, &str)> = Vec::new();
     let mut at = 0;
     for name in names {
         let line = format!("\n- {name}");
-        let found = list[at..].match_indices(&line).find(|(i, _)| {
-            let next = list[at + i + line.len()..].chars().next();
-            matches!(next, None | Some(':' | '\n'))
+        let found = list[at..].match_indices(&line).find_map(|(i, _)| {
+            let (start, end) = (at + i, at + i + line.len());
+            let other = list[end..].strip_prefix(" (").and_then(|x| x.find(')'));
+            let end = end + other.map_or(0, |n| n + 3);
+            let next = list[end..].chars().next();
+            matches!(next, None | Some(':' | '\n')).then_some((start, end))
         });
-        if let Some((i, _)) = found {
-            starts.push((at + i, name));
-            at += i + line.len();
+        if let Some((start, end)) = found {
+            starts.push((start, &list[start + 3..end]));
+            at = end;
         }
     }
     let ends = starts.iter().skip(1).map(|(i, _)| *i).chain([list.len()]);
@@ -292,6 +295,12 @@ fn sizes_by_name(list: &str, names: &[&str]) -> Obj {
         );
     }
     sizes
+}
+
+/// A server as Claude Code writes it in the name of its tools.
+pub(crate) fn tool_prefix(server: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    server.replace(|c| !plain(c), "_")
 }
 
 /// What one of the records Claude Code writes at the start adds to the context: kind, characters and,
@@ -333,10 +342,8 @@ fn startup_parts(a: &Obj) -> Vec<(String, i64, Option<Obj>)> {
         Some("mcp_instructions_delta") => {
             let mut sizes = Obj::new();
             for (name, block) in texts("addedNames").iter().zip(texts("addedBlocks")) {
-                // as Claude Code writes the server in the name of its tools
-                let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-                let name = name.replace(|c| !plain(c), "_");
-                add_to(&mut sizes, format!("mcp:{name}"), clen(block) as i64);
+                let key = format!("mcp:{}", tool_prefix(name));
+                add_to(&mut sizes, key, clen(block) as i64);
             }
             vec![("mcp_text".into(), total(&sizes), Some(sizes))]
         }
@@ -649,12 +656,17 @@ fn read_known(
 }
 
 pub(crate) fn walk_jsonl(root: &str, out: &mut Vec<String>) {
-    walk_once(root, &mut std::collections::HashSet::new(), out);
+    walk_files(root, ".jsonl", out);
+}
+
+pub(crate) fn walk_files(root: &str, ext: &str, out: &mut Vec<String>) {
+    walk_once(root, ext, &mut std::collections::HashSet::new(), out);
 }
 
 /// Linked folders are followed (projects moved to another disk), and `seen` stops the loops.
 fn walk_once(
     root: &str,
+    ext: &str,
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
     out: &mut Vec<String>,
 ) {
@@ -677,13 +689,13 @@ fn walk_once(
         }
     }
     for f in files {
-        if f.ends_with(".jsonl") {
+        if f.ends_with(ext) {
             out.push(f);
         }
     }
     // the real folders first, so their files keep their own path
     for d in dirs.into_iter().chain(links) {
-        walk_once(&d, seen, out);
+        walk_once(&d, ext, seen, out);
     }
 }
 

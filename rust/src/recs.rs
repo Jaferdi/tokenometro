@@ -2,9 +2,10 @@
 use crate::obj;
 
 use crate::config::{App, Ctx, OTHERS};
-use crate::data::{fmt_tok, plain_plugins, Lists};
+use crate::data::{fmt_tok, own_agents, plain_plugins, Lists};
 use crate::db::{self, f, s, seen_since, SqlArg};
-use crate::ingest::known_agent_meta;
+use crate::ingest::{known_agent_meta, tool_prefix};
+use crate::paths;
 use crate::prices::{price_f, price_of, qualify};
 use crate::pyfmt::*;
 use crate::settings::{self, apply_items, in_apply};
@@ -2687,13 +2688,17 @@ pub fn unused_rec(
     // the prefix is optional when it is typed
     let short = |name: &str| name.rsplit(':').next().unwrap_or(name).to_lowercase();
     let calls: HashSet<(&str, String)> = used.iter().map(|(k, n)| (k.as_str(), short(n))).collect();
-    let is_used = |kind: &str, name: &str| calls.contains(&(kind, short(name)));
+    // `name (other)` can be called with both
+    let is_used = |kind: &str, name: &str| {
+        let mut names = name.trim_end_matches(')').split(" (");
+        names.any(|n| calls.contains(&(kind, short(n))))
+    };
 
     // a plugin is turned off whole: using anything of it keeps the rest
-    let mut plugins = if claude {
-        plain_plugins(app)
+    let (mut plugins, own) = if claude {
+        (plain_plugins(app), own_agents(app))
     } else {
-        HashSet::new()
+        Default::default()
     };
     for (kind, name) in used.iter().chain(lists.keys()) {
         if let Some((plugin, _)) = name.split_once(':').filter(|_| is_used(kind, name)) {
@@ -2707,9 +2712,17 @@ pub fn unused_rec(
             &[],
         )? {
             let tool = str_of(&r, "name");
-            plugins.retain(|p| !tool.starts_with(&format!("mcp__plugin_{p}_")));
+            plugins.retain(|p, _| !tool.starts_with(&format!("mcp__plugin_{}_", tool_prefix(p))));
         }
     }
+    // what Claude does not see is not in the lists, and it can be typed without the prefix
+    plugins.retain(|_, dir| {
+        let files = ["commands", "skills"].map(|d| paths::glob_dir(&paths::join(dir, d)));
+        !files.iter().flatten().any(|file| {
+            let name = file.file_stem().unwrap_or_default().to_string_lossy();
+            is_used("skills", &name)
+        })
+    });
 
     // what the last sessions still load, if it is not new. Opening the lists of thousands of sessions
     // takes long: the ones just before that date are enough
@@ -2739,9 +2752,10 @@ pub fn unused_rec(
         }
         let key = match name.split_once(':') {
             Some(("anthropic-skills", skill)) if claude => ("claude.ai", skill),
-            Some((plugin, _)) if plugins.contains(plugin) => ("plugin", plugin),
+            Some((plugin, _)) if plugins.contains_key(plugin) => ("plugin", plugin),
             // from an MCP server, or from a plugin that is not turned on here
             Some(_) if claude => continue,
+            None if kind == "agents" && !own.contains(name) => continue,
             _ => (kind, name),
         };
         *off.entry(key).or_default() += tokens / sessions as f64;
@@ -2808,12 +2822,19 @@ pub fn unused_rec(
         step("skills",
             ("Leave the skills that are not from a plugin only for when you type them: \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json (/skills does it for one project).",
              "Deja las skills que no son de un plugin solo para cuando las escribas tú: \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json (/skills lo hace en un solo proyecto)."),
-            ("Skills to set to \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json (disable-model-invocation: true in the frontmatter if it is a file of ~/.claude/commands; leave the ones that belong to a project alone)",
-             "Skills que poner a \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json (disable-model-invocation: true en el frontmatter si es un fichero de ~/.claude/commands; las que sean de un proyecto no se tocan)"));
-        step("agents",
-            ("Move the agents out of ~/.claude/agents.", "Saca los agentes de ~/.claude/agents."),
-            ("Agents to move from ~/.claude/agents to a folder that is not loaded (leave the ones that belong to a project alone)",
-             "Agentes que mover de ~/.claude/agents a una carpeta que no se cargue (los que sean de un proyecto no se tocan)"));
+            ("Skills to set to \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json, without touching the files of any project (disable-model-invocation: true in the frontmatter if it is a file of ~/.claude/commands)",
+             "Skills que poner a \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json, sin tocar los ficheros de ningún proyecto (disable-model-invocation: true en el frontmatter si es un fichero de ~/.claude/commands)"));
+        step(
+            "agents",
+            (
+                "Move the agents out of ~/.claude/agents.",
+                "Saca los agentes de ~/.claude/agents.",
+            ),
+            (
+                "Agents to move from ~/.claude/agents to a folder that is not loaded",
+                "Agentes que mover de ~/.claude/agents a una carpeta que no se cargue",
+            ),
+        );
         step("claude.ai",
             ("The ones from claude.ai ({}) are turned off there, in Customize > Skills. Some of Anthropic's always come: only syncClaudeAiSkills: false in ~/.claude/settings.json stops them, and it stops all of them.",
              "Las de claude.ai ({}) se desactivan allí, en Customize > Skills. Algunas de Anthropic vienen siempre: solo las quita syncClaudeAiSkills: false en ~/.claude/settings.json, y las quita todas."),
@@ -2832,8 +2853,8 @@ pub fn unused_rec(
     }
     let title = ctx.trf(
         app,
-        format!("Every session loads {what_en} you have never used"),
-        format!("Cada sesión carga {what_es} que nunca has usado"),
+        format!("Your sessions load {what_en} you don't use"),
+        format!("Tus sesiones cargan {what_es} que no usas"),
     );
     let money = ctx.money(app, cost, 2);
     let size = fmt_tok(ctx, app, tokens);
@@ -2845,8 +2866,8 @@ pub fn unused_rec(
         "impact_note" => val_s(ctx.tr(app, "their share of the fixed cost of every session", "su parte del coste fijo de cada sesión")),
         "confidence" => val_s(ctx.tr(app, "medium", "media")),
         "evidence" => val_s(&ctx.trf(app,
-            format!("Every request carries the name and description of each skill and agent. Not one of these has been used since {since}: ~{size} tokens in each of {sessions} session(s), ~{money} in the period. The heaviest: {top}."),
-            format!("Cada petición lleva el nombre y la descripción de cada skill y agente. Estos no se han usado ni una vez desde el {since}: ~{size} tokens en cada una de {sessions} sesión(es), ~{money} en el periodo. Los que más ocupan: {top}."))),
+            format!("Every request carries the name and description of each skill and agent. Not one of these has been used since {since}: on average, ~{size} tokens in each of {sessions} session(s), ~{money} in the period. The heaviest: {top}."),
+            format!("Cada petición lleva el nombre y la descripción de cada skill y agente. Estos no se han usado ni una vez desde el {since}: de media, ~{size} tokens en cada una de {sessions} sesión(es), ~{money} en el periodo. Los que más ocupan: {top}."))),
         "action" => val_s(&action.join(" ")),
         "verify" => val_s(ctx.tr(app, "In new sessions, the fixed cost card shows skills and agents smaller.", "En las sesiones nuevas, la tarjeta de coste fijo muestra skills y agentes más pequeños.")),
         "tradeoff" => val_s(if claude {

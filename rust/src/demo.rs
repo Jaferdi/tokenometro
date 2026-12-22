@@ -914,7 +914,14 @@ fn remove_stale(temp: &Path) {
 
 fn fill(folder: &Folder, now: DateTime<Utc>) -> std::io::Result<usize> {
     let (home, app) = (folder.home(), folder.app());
-    fs::create_dir_all(home.join(".claude"))?;
+    let agents = home.join(".claude").join("agents");
+    fs::create_dir_all(&agents)?;
+    for (name, _) in OWN_AGENTS {
+        fs::write(
+            agents.join(format!("{name}.md")),
+            format!("---\nname: {name}\n---\n"),
+        )?;
+    }
     fs::create_dir_all(&app)?;
     fs::write(app.join("prices.json"), crate::start::PRICES)?;
     fs::write(

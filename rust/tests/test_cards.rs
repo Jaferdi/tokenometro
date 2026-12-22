@@ -1337,7 +1337,24 @@ const SKILLS: &[(&str, usize)] = &[
     // an MCP server announces this one
     ("docs:help", 3_000),
 ];
-const AGENTS: &[(&str, usize)] = &[("Explore", 3_000), ("qa", 3_000), ("tools:lint", 3_000)];
+const AGENTS: &[(&str, usize)] = &[
+    ("Explore", 3_000),
+    ("qa", 3_000),
+    ("tools:lint", 3_000),
+    // from a project: it is not the user's to move
+    ("front-tests", 3_000),
+];
+
+/// Only the name inside the file counts, and the file can be in a subfolder.
+fn own_agent(env: &Env, name: &str) {
+    let dir = std::path::Path::new(&env.home).join(".claude/agents/team");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("first.md"),
+        format!("---\nname: {name}\ndescription: x\n---\nname: body\n"),
+    )
+    .unwrap();
+}
 
 /// What a session loads and one reply, that many days ago.
 fn announced(
@@ -1381,6 +1398,7 @@ fn test_skills_and_agents_never_used_are_priced_with_how_to_turn_them_off() {
     let _g = lock();
     let env = Env::new();
     plugin(&env, &["lint"], &[]);
+    own_agent(&env, "qa");
     let card = unused_card(&env, SKILLS, AGENTS).expect("unused-skills");
     assert_eq!(card["status"], "todo");
     let title = str_of(&card, "title");
@@ -1394,6 +1412,7 @@ fn test_skills_and_agents_never_used_are_priced_with_how_to_turn_them_off() {
 
     let evidence = str_of(&card, "evidence");
     assert!(evidence.contains(&ctx_today_plus(-20)), "{evidence}");
+    assert!(evidence.contains("on average, ~6K"), "{evidence}");
     // a plugin goes as a whole, so it is the heaviest one
     assert!(evidence.contains(": plugin tools (~2K), "), "{evidence}");
     let action = str_of(&card, "action");
@@ -1411,7 +1430,9 @@ fn test_skills_and_agents_never_used_are_priced_with_how_to_turn_them_off() {
         assert!(prompt.contains(&format!(": {name}")), "{name}: {prompt}");
     }
     let all = format!("{title}{evidence}{action}{prompt}");
-    assert!(!all.contains("help") && !all.contains("Explore"), "{all}");
+    for name in ["help", "Explore", "front-tests"] {
+        assert!(!all.contains(name), "{name}: {all}");
+    }
 
     let mut es = Ctx::new();
     es.set_lang("es", &app);
@@ -1421,14 +1442,42 @@ fn test_skills_and_agents_never_used_are_priced_with_how_to_turn_them_off() {
     assert!(title.contains("3 skill(s) y 2 agente(s)"), "{title}");
 }
 
+/// Another session, where the user types a command.
+fn typed(env: &Env, name: &str) {
+    let text = format!("<command-name>/{name}</command-name>");
+    let line = json!({"type": "user", "uuid": "u1", "sessionId": "s9", "timestamp": now_ts(3), "cwd": "/work/front",
+        "message": {"role": "user", "content": text}});
+    env.write("s9.jsonl", &[line.to_string()]);
+}
+
+#[test]
+fn test_a_skill_typed_with_its_other_name_is_used() {
+    let _g = lock();
+    let own = [("ship", 6_000), ("publish (push)", 6_000)];
+    let tokens = |env: &Env| {
+        i_of(
+            &unused_card(env, &own, &[]).expect("unused-skills"),
+            "metric",
+        )
+    };
+    {
+        let env = Env::new();
+        assert_eq!(tokens(&env), 4_800);
+    }
+    for name in ["push", "publish"] {
+        let env = Env::new();
+        typed(&env, name);
+        assert_eq!(tokens(&env), 2_400, "{name}");
+    }
+}
+
 #[test]
 fn test_what_was_used_once_is_left_alone() {
     let _g = lock();
     let env = Env::new();
     plugin(&env, &["lint"], &[]);
-    let typed = json!({"type": "user", "uuid": "u1", "sessionId": "s9", "timestamp": now_ts(3), "cwd": "/work/front",
-        "message": {"role": "user", "content": "<command-name>/plan</command-name>"}});
-    env.write("s9.jsonl", &[typed.to_string()]);
+    own_agent(&env, "qa");
+    typed(&env, "plan");
     let card = unused_card(&env, SKILLS, AGENTS).expect("unused-skills");
     // using anything of a plugin keeps all of it
     assert!(str_of(&card, "title").contains("2 skill(s) and 1 agent(s)"));
@@ -1481,6 +1530,33 @@ fn test_plugins_that_do_something_else_are_left_alone() {
         let call = [("mcp__plugin_tools_db__query", json!({}))];
         announced(&env, 4, &own, &[], &call);
         assert_eq!(count(&env), 2_400);
+    }
+    {
+        // Claude Code only leaves letters, digits, _ and - of its name
+        let env = Env::new();
+        env.write_settings(r#"{"enabledPlugins": {"my.tools@market": true}}"#);
+        let folder = ".claude/plugins/cache/market/my.tools/1.0.0";
+        std::fs::create_dir_all(std::path::Path::new(&env.home).join(folder)).unwrap();
+        let own = [("ship", 6_000), ("my.tools:plan", 6_000)];
+        let count = || {
+            i_of(
+                &unused_card(&env, &own, &[]).expect("unused-skills"),
+                "metric",
+            )
+        };
+        assert_eq!(count(), 4_800);
+        let call = [("mcp__plugin_my_tools_db__query", json!({}))];
+        announced(&env, 4, &own, &[], &call);
+        assert_eq!(count(), 2_400);
+    }
+    for file in ["commands/release.md", "skills/release/SKILL.md"] {
+        // Claude does not see this one, so it is not in the list, and it was typed without the prefix
+        let env = Env::new();
+        plugin(&env, &[], &[]);
+        put(&env, file, "---\ndisable-model-invocation: true\n---\n");
+        assert_eq!(count(&env), 4_800);
+        typed(&env, "release");
+        assert_eq!(count(&env), 2_400, "{file}");
     }
     {
         // turned on by a project, not here

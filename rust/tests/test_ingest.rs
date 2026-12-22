@@ -1006,8 +1006,8 @@ fn test_startup_records_keep_names_and_sizes_but_not_the_text() {
         |typ: &str, text: &str| json!({"path": "/h/x.md", "type": typ, "content": text});
     let at_start = [
         // a description can bring its own bullets
-        json!({"type": "skill_listing", "names": ["pdf", "pdf-forms"],
-               "content": "- pdf: SECRET\n- pdf too\n- pdf-forms"}),
+        json!({"type": "skill_listing", "names": ["pdf", "pdf-forms", "publish"],
+               "content": "- pdf: SECRET\n- pdf too\n- pdf-forms\n- publish (push): SECRET"}),
         agent_listing(&[("Explore", 100), ("team:qa", 200)], &["Explore"]),
         json!({"type": "deferred_tools_delta",
                "addedLines": ["WebFetch", "mcp__docs__search", "mcp__docs__get"]}),
@@ -1046,7 +1046,12 @@ fn test_startup_records_keep_names_and_sizes_but_not_the_text() {
             ["memory", "claude", 10, null],
             ["project_md", "claude", 9, null],
             ["rules", "claude", 17, null],
-            ["skills", "claude", 36, r#"{"pdf":24,"pdf-forms":12}"#],
+            [
+                "skills",
+                "claude",
+                61,
+                r#"{"pdf":24,"pdf-forms":12,"publish (push)":25}"#
+            ],
             ["tool_names", "claude", 42, r#"{"builtin":9,"mcp:docs":33}"#],
         ])
     );

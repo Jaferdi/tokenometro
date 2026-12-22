@@ -315,8 +315,8 @@ fn migrate(con: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(err_str)?;
-    // what each session carries before its first answer, and every skill or agent ever called; what was
-    // called in transcripts that are gone is taken from what was kept of them
+    // what each session carries before its first answer, and every skill or agent ever called. Of the
+    // transcripts that are gone only the calls to a tool were kept, not what was typed as /name
     if table_columns(con, "startup")?.is_empty() {
         con.execute_batch(
             r#"
