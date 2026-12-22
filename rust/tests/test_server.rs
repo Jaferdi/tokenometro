@@ -4,14 +4,15 @@ use chrono::Duration;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use support::*;
-use tokenometro::config::{App, Ctx, ALL};
-use tokenometro::data::{data, session_detail};
+use tokenometro::config::{App, Ctx, ALL, OTHERS};
+use tokenometro::data::{data, session_detail, year};
 use tokenometro::ingest::ingest;
 use tokenometro::install;
 use tokenometro::paths;
 use tokenometro::pyfmt::*;
 use tokenometro::reports;
 use tokenometro::start;
+use tokenometro::timeutil::{add_days, parse_date, today_local};
 
 // ---------------------------------------------------------------- DemoAndServerTest
 
@@ -198,6 +199,120 @@ fn test_http_rejects_foreign_host() {
     let host = format!("evil.example:{}", port);
     let (st, _, _) = http(port, "GET", "/api/data", &[("Host", &host)], b"");
     assert_eq!(st, 403);
+}
+
+fn year_days(y: &Obj) -> Vec<String> {
+    y["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["day"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_year_keeps_365_days_across_leap_day_and_clock_changes() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    // one message at noon UTC every day from 2027-02-01 to 2028-04-30: a leap day and three clock changes
+    let start = parse_date("2027-02-01").unwrap();
+    let lines: Vec<String> = (0..455)
+        .map(|i| {
+            let ts = add_days(start, i).format("%Y-%m-%dT12:00:00.000Z");
+            rec("year-session", &ts.to_string(), &format!("y{:03}", i))
+        })
+        .collect();
+    env.write("year.jsonl", &lines);
+    ingest(&app).unwrap();
+    let today = parse_date("2028-04-15").unwrap();
+    let y = year(&app, &Ctx::new(), ALL, today).unwrap();
+    let expected: Vec<String> = (0..365)
+        .map(|i| add_days(today, i - 364).format("%Y-%m-%d").to_string())
+        .collect();
+    assert_eq!(year_days(&y), expected);
+    assert!(expected.contains(&"2028-02-29".to_string()));
+    assert_eq!(y["from"], "2027-04-17");
+    assert_eq!(y["to"], "2028-04-15");
+    assert_eq!(y["first"], "2027-02-01");
+}
+
+#[test]
+fn test_year_agrees_with_the_dashboard_and_filters_by_client() {
+    let _g = lock();
+    let (env, app) = demo_setup();
+    let old: Vec<String> = [3, 6, 7, 40]
+        .iter()
+        .map(|d| rec("older-session", &now_ts(d * 1440), &format!("old{}", d)))
+        .collect();
+    env.write("older.jsonl", &old);
+    ingest(&app).unwrap();
+    let ctx = Ctx::new();
+    let since = add_days(today_local(), -6).format("%Y-%m-%d").to_string();
+    let total = |y: &Obj, k: &str, from: &str| -> f64 {
+        y["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["day"].as_str().unwrap() >= from)
+            .map(|d| d[k].as_f64().unwrap())
+            .sum()
+    };
+    let mut whole = 0.0;
+    for client in ["acme", "blue-harbor", OTHERS] {
+        let y = year(&app, &ctx, client, today_local()).unwrap();
+        let kpi = data(&app, &ctx, 7, client, &app.cut_default).unwrap()["kpi_range"].clone();
+        assert!(total(&y, "cost", &since) > 0.0, "{}", client);
+        for k in ["cost", "tokens"] {
+            let (a, b) = (total(&y, k, &since), kpi[k].as_f64().unwrap());
+            assert!((a - b).abs() < 1e-6, "{} {}: {} != {}", client, k, a, b);
+        }
+        whole += total(&y, "cost", "");
+    }
+    let y = year(&app, &ctx, ALL, today_local()).unwrap();
+    assert!((total(&y, "cost", "") - whole).abs() < 1e-6);
+    assert!(total(&y, "cost", "") > total(&y, "cost", &since));
+}
+
+#[test]
+fn test_http_year() {
+    let _g = lock();
+    let (_env, _app) = demo_setup();
+    let srv = ServerGuard::start();
+    let port = srv.port;
+    let get = |path: &str| -> Value {
+        let (st, _, body) = http(port, "GET", path, &[], b"");
+        assert_eq!(st, 200, "{}", path);
+        serde_json::from_slice(&body).unwrap()
+    };
+    let all = get("/api/year");
+    let acme = get("/api/year?client=acme&cur=usd");
+    assert_eq!(acme["currency"]["code"], "USD");
+    assert_ne!(all["days"], acme["days"]);
+    // an unknown client falls back to everything, as in /api/data, and never reaches the SQL text
+    assert_eq!(
+        get("/api/year?client=x%27%20OR%201=1--")["days"],
+        all["days"]
+    );
+    // costs stay in dollars whatever the currency: the page converts them with the rate, as in /api/data
+    let eur = get("/api/year?cur=eur");
+    assert_eq!(eur["currency"], get("/api/data?cur=eur")["currency"]);
+    assert_eq!(eur["days"], all["days"]);
+    let host = format!("evil.example:{}", port);
+    let (st, _, _) = http(port, "GET", "/api/year", &[("Host", &host)], b"");
+    assert_eq!(st, 403);
+}
+
+#[test]
+fn test_http_year_without_data() {
+    let _g = lock();
+    let _env = Env::new();
+    let srv = ServerGuard::start();
+    let (st, _, body) = http(srv.port, "GET", "/api/year", &[], b"");
+    assert_eq!(st, 200);
+    let y: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(y["days"], json!([]));
+    assert_eq!(y["first"], Value::Null);
 }
 
 #[test]

@@ -2174,6 +2174,49 @@ fn period(
     Ok(r)
 }
 
+/// The 365 days ending on `today`, only those with activity. `first` is the oldest day on record for
+/// anyone: before it nothing is known, which is not the same as having spent nothing.
+pub fn year(app: &App, ctx: &Ctx, client: &str, today: NaiveDate) -> Result<Obj, String> {
+    maybe_ingest(app, 20.0)?;
+    let con = db::connect(app)?;
+    let c_expr = cost_expr(&load_prices(&app.paths));
+    let from = timeutil::add_days(today, -364)
+        .format("%Y-%m-%d")
+        .to_string();
+    let to = today.format("%Y-%m-%d").to_string();
+    let mut w = "day BETWEEN ? AND ?".to_string();
+    let mut a: Vec<SqlArg> = vec![s(&from), s(&to)];
+    if client != ALL {
+        w += " AND client = ?";
+        a.push(s(client));
+    }
+    let days = db::q(
+        &con,
+        &format!(
+            "SELECT day, SUM({}) cost, SUM(inp+cw5+cw1h+cr+out) tokens FROM msgs WHERE {} GROUP BY day ORDER BY day",
+            c_expr, w
+        ),
+        &a,
+    )?;
+    let first = db::q(&con, "SELECT MIN(day) first FROM msgs", &[])?;
+    let mut res = Obj::new();
+    res.insert("from".to_string(), val_s(&from));
+    res.insert("to".to_string(), val_s(&to));
+    res.insert(
+        "first".to_string(),
+        first
+            .first()
+            .and_then(|r| r.get("first").cloned())
+            .unwrap_or(Value::Null),
+    );
+    res.insert("currency".to_string(), ctx.currency(app).to_value());
+    res.insert(
+        "days".to_string(),
+        Value::Array(days.into_iter().map(Value::Object).collect()),
+    );
+    Ok(res)
+}
+
 /// The dashboard payload.
 pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<Obj, String> {
     maybe_ingest(app, 20.0)?;
