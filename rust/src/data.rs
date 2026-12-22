@@ -917,7 +917,7 @@ pub fn fixed_cost(
             let (kind, chars) = (str_of(r, "kind"), f_of(r, "chars"));
             match kind.as_str() {
                 "tool_names" | "mcp_text" => own.extend(sizes(r, "names")),
-                "skills" | "agents" | "claude_md" | "project_md" | "memory" | "hooks" => {
+                "skills" | "agents" | "claude_md" | "project_md" | "rules" | "memory" | "hooks" => {
                     own.push((kind, chars))
                 }
                 // what Codex adds to its instructions: permissions, environment, app...

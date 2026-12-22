@@ -1015,7 +1015,9 @@ fn test_startup_records_keep_names_and_sizes_but_not_the_text() {
                "addedNames": ["docs", "plugin:git hub:x"], "addedBlocks": ["SECRET", "## SECRET"]}),
         json!({"type": "instructions", "files": [
             instructions("User", "SECRET"), instructions("User", "SECRET 1"),
-            instructions("Project", "SECRET 22"), instructions("AutoMem", "SECRET 333")]}),
+            instructions("Project", "SECRET 22"), instructions("AutoMem", "SECRET 333"),
+            {"path": r"C:\h\.claude\rules\go.md", "type": "User", "content": "SECRET 4444"},
+            {"path": "/work/demo/.claude/rules/api/go.md", "type": "Project", "content": "SECRET"}]}),
         json!({"type": "hook_additional_context", "hookEvent": "SessionStart",
                "content": ["SECRET", "12345"]}),
         json!({"type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
@@ -1043,6 +1045,7 @@ fn test_startup_records_keep_names_and_sizes_but_not_the_text() {
             ],
             ["memory", "claude", 10, null],
             ["project_md", "claude", 9, null],
+            ["rules", "claude", 17, null],
             ["skills", "claude", 36, r#"{"pdf":24,"pdf-forms":12}"#],
             ["tool_names", "claude", 42, r#"{"builtin":9,"mcp:docs":33}"#],
         ])
@@ -1202,14 +1205,15 @@ fn fixed_parts(app: &App) -> (Obj, std::collections::HashMap<String, i64>) {
     (fx, parts)
 }
 
-/// A session that logs what it loads: 6,800 tokens of lists, instructions and hooks.
+/// A session that logs what it loads: 7,000 tokens of lists, instructions and hooks.
 fn listed_session(sid: &str, ctx: i64) -> Vec<String> {
     let file = |typ: &str, size: usize| json!({"type": typ, "content": "i".repeat(size)});
     let mut lines: Vec<String> = [
         skill_listing(&[("pdf", 2_000), ("ship", 2_999)]),
         agent_listing(&[("Explore", 500), ("qa", 2_000)], &["Explore"]),
         json!({"type": "instructions", "files":
-            [file("User", 5_000), file("Project", 2_500), file("AutoMem", 1_250)]}),
+            [file("User", 5_000), file("Project", 2_500), file("AutoMem", 1_250),
+             {"path": "/h/.claude/rules/go.md", "type": "User", "content": "r".repeat(500)}]}),
         json!({"type": "hook_additional_context", "hookEvent": "SessionStart",
                "content": ["h".repeat(750)]}),
         json!({"type": "mcp_instructions_delta", "addedNames": ["docs"],
@@ -1251,6 +1255,7 @@ fn test_fixed_cost_tells_apart_what_a_session_loads() {
         ("agents", 1_000),
         ("claude_md", 2_000),
         ("project_md", 1_000),
+        ("rules", 200),
         ("memory", 500),
         ("hooks", 300),
     ] {

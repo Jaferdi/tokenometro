@@ -345,7 +345,9 @@ fn startup_parts(a: &Obj) -> Vec<(String, i64, Option<Obj>)> {
             let files = a.get("files").and_then(Value::as_array);
             for f in files.into_iter().flatten() {
                 let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("");
+                let path = text("path").replace('\\', "/");
                 let kind = match text("type") {
+                    _ if path.contains("/.claude/rules/") => "rules",
                     "User" => "claude_md",
                     t if t.ends_with("Mem") => "memory",
                     _ => "project_md",
