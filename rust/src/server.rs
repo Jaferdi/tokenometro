@@ -1,4 +1,4 @@
-//! HTTP server: the exact local-only contract of tracker.py (127.0.0.1, Host check, page/API tokens, Origin check).
+//! HTTP server: local only (127.0.0.1, Host check, page/API tokens, Origin check).
 use crate::obj;
 
 use crate::config::{compare_digest, App, Ctx, ALL, OTHERS};

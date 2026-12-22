@@ -177,7 +177,7 @@ Precio por millón de tokens en dólares (tarifa API oficial) de cada modelo act
 {"claude-opus-5-5": {"input": 4.5}, "_currency": {"eur_per_usd": 0.95}}
 ```
 
-Al actualizar desde una versión sin `prices.local.json`, lo que hubieras cambiado en `prices.json` pasa ahí solo.
+Si vienes de Python 0.7 o anterior y habías editado `prices.json`, copia tus cambios a `prices.local.json` antes de instalar: `prices.json` se sustituye.
 
 `_currency` controla los euros:
 

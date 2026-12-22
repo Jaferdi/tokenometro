@@ -1,4 +1,4 @@
-//! SQLite connection, schema, migrations and the q() helper. The SQL text is copied literally from tracker.py.
+//! SQLite connection, schema, migrations and the q() helper.
 
 use crate::config::App;
 use crate::pyfmt::{val_i, val_s, Obj};

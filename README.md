@@ -177,7 +177,7 @@ Price per million tokens in dollars (official API rates) for current and previou
 {"claude-opus-5-5": {"input": 4.5}, "_currency": {"eur_per_usd": 0.95}}
 ```
 
-When you update from a version without `prices.local.json`, whatever you had changed in `prices.json` is moved there by itself.
+If you come from Python 0.7 or older and had edited `prices.json`, copy your changes to `prices.local.json` before installing: `prices.json` is replaced.
 
 `_currency` controls euros:
 

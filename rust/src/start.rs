@@ -72,8 +72,8 @@ pub fn is_python_tokenometro(port: &str) -> bool {
         let l = l.to_ascii_lowercase();
         l.starts_with("server:") && l.contains("python/")
     });
-    // "kpi_range" is an internal detail of the Python /api/data answer (tracker.py notes it too):
-    // if the Python side ever renames it, this detection stops matching and other folders are not migrated.
+    // "kpi_range" is an internal detail of the Python /api/data answer,
+    // the same in every Python release that can still be running.
     python && body.trim_start().starts_with('{') && body.contains("\"kpi_range\"")
 }
 

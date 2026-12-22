@@ -20,7 +20,7 @@ Recomendación: A ahora (con icono) y valorar B más adelante si se quiere. C ro
 
 ## Icono
 - Windows no lo toma del PNG: hay que incrustar un `.ico` en el `.exe` al compilar. Eso necesita una dependencia de build (`winres` o `embed-resource`) y tu permiso.
-- No encuentro en el repo ninguna imagen de LinkedIn. El único logo es `.claude-plugin/icon.png` (512x512), que se borra al quitar el plugin. Hay que decidir cuál usar y moverla a `rust/assets/` antes de borrar nada.
+- No encuentro en el repo ninguna imagen de LinkedIn. El único logo es `rust/assets/icon.png` (512x512). Hay que decidir cuál usar.
 
 ## Decisiones tuyas
 - [ ] ¿Opción A, B o C?
