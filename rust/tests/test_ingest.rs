@@ -924,7 +924,8 @@ fn test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order() {
         "s1.jsonl",
         &[
             shape,
-            turn_n("s1", "m1", "/work/front", None, 40_000, 0, &[]),
+            // small enough for both to be over the 2% that gets a line of its own
+            turn_n("s1", "m1", "/work/front", None, 1_000, 0, &[]),
         ],
     );
     let app = App::new();
@@ -995,6 +996,360 @@ fn test_heavy_unused_mcp_server_is_recommended() {
         .unwrap()
         .iter()
         .any(|x| x["id"].as_str().is_some_and(|i| i.starts_with("mcp-"))));
+}
+
+#[test]
+fn test_startup_records_keep_names_and_sizes_but_not_the_text() {
+    let _g = lock();
+    let env = Env::new();
+    let instructions =
+        |typ: &str, text: &str| json!({"path": "/h/x.md", "type": typ, "content": text});
+    let at_start = [
+        // a description can bring its own bullets
+        json!({"type": "skill_listing", "names": ["pdf", "pdf-forms", "publish"],
+               "content": "- pdf: SECRET\n- pdf too\n- pdf-forms\n- publish (push): SECRET"}),
+        agent_listing(&[("Explore", 100), ("team:qa", 200)], &["Explore"]),
+        json!({"type": "deferred_tools_delta",
+               "addedLines": ["WebFetch", "mcp__docs__search", "mcp__docs__get"]}),
+        json!({"type": "mcp_instructions_delta",
+               "addedNames": ["docs", "plugin:git hub:x"], "addedBlocks": ["SECRET", "## SECRET"]}),
+        json!({"type": "instructions", "files": [
+            instructions("User", "SECRET"), instructions("User", "SECRET 1"),
+            instructions("Project", "SECRET 22"), instructions("AutoMem", "SECRET 333"),
+            {"path": r"C:\h\.claude\rules\go.md", "type": "User", "content": "SECRET 4444"},
+            {"path": "/work/demo/.claude/rules/api/go.md", "type": "Project", "content": "SECRET"}]}),
+        json!({"type": "hook_additional_context", "hookEvent": "SessionStart",
+               "content": ["SECRET", "12345"]}),
+        json!({"type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+               "content": ["SECRET"]}),
+    ];
+    let mut lines: Vec<String> = at_start.map(|a| attachment("s1", 5, a)).to_vec();
+    lines.push(turn_n("s1", "m1", "/work/demo", None, 40_000, 4, &[]));
+    env.write("s1.jsonl", &lines);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT kind, src, chars, names FROM startup ORDER BY kind"
+        ),
+        json!([
+            ["agents", "claude", 300, r#"{"team:qa":200}"#],
+            ["claude_md", "claude", 14, null],
+            ["hooks", "claude", 11, null],
+            [
+                "mcp_text",
+                "claude",
+                15,
+                r#"{"mcp:docs":6,"mcp:plugin_git_hub_x":9}"#
+            ],
+            ["memory", "claude", 10, null],
+            ["project_md", "claude", 9, null],
+            ["rules", "claude", 17, null],
+            [
+                "skills",
+                "claude",
+                61,
+                r#"{"pdf":24,"pdf-forms":12,"publish (push)":25}"#
+            ],
+            ["tool_names", "claude", 42, r#"{"builtin":9,"mcp:docs":33}"#],
+        ])
+    );
+}
+
+#[test]
+fn test_startup_records_after_the_first_answer_do_not_count() {
+    let _g = lock();
+    let env = Env::new();
+    let mut aside: Value =
+        serde_json::from_str(&attachment("s1", 11, agent_listing(&[("qa", 700)], &[]))).unwrap();
+    aside["isSidechain"] = json!(true);
+    env.write(
+        "s1.jsonl",
+        &[
+            aside.to_string(),
+            attachment("s1", 10, skill_listing(&[("pdf", 100)])),
+            turn_n("s1", "m1", "/work/demo", None, 40_000, 9, &[]),
+            // Claude Code repeats them after compacting or resuming
+            attachment("s1", 8, skill_listing(&[("pdf", 5_000)])),
+            attachment("s1", 8, agent_listing(&[("qa", 900)], &[])),
+        ],
+    );
+    env.write_at(
+        "-work-demo/s1/subagents/agent-x.jsonl",
+        format!(
+            "{}\n",
+            attachment("s1", 10, agent_listing(&[("qa", 800)], &[]))
+        )
+        .as_bytes(),
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let kept = || rows(&app, "SELECT kind, chars FROM startup");
+    assert_eq!(kept(), json!([["skills", 100]]));
+    db::exec(
+        &db::connect(&app).unwrap(),
+        "UPDATE files SET offset=0",
+        &[],
+    )
+    .unwrap();
+    ingest(&app).unwrap();
+    assert_eq!(kept(), json!([["skills", 100]]));
+}
+
+#[test]
+fn test_tools_loaded_later_are_not_part_of_the_start() {
+    let _g = lock();
+    let env = Env::new();
+    let mut first: Value = serde_json::from_str(&shape("s1", None, 0, 1_000)).unwrap();
+    first["timestamp"] = json!(now_ts(5));
+    env.write(
+        "s1.jsonl",
+        &[
+            first.to_string(),
+            turn_n("s1", "m1", "/work/demo", None, 40_000, 4, &[]),
+            // a tool search adds the definitions of what it finds
+            shape("s1", Some("docs"), 0, 1_000),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let kept = || rows(&app, "SELECT ts, parts LIKE '%docs%' FROM shapes");
+    let start = json!([[first["timestamp"], 0]]);
+    assert_eq!(kept(), start);
+    // before, the last one was the one that stayed
+    db::connect(&app)
+        .unwrap()
+        .execute_batch(&format!(
+            r#"UPDATE shapes SET ts='{}', parts='{{"mcp:docs":1}}'; UPDATE files SET offset=0;"#,
+            now_ts(0)
+        ))
+        .unwrap();
+    ingest(&app).unwrap();
+    assert_eq!(kept(), start);
+}
+
+#[test]
+fn test_every_use_of_a_skill_or_an_agent_is_remembered() {
+    let _g = lock();
+    let env = Env::new();
+    let tools = [
+        ("Skill", json!({"skill": "team:ship", "args": "now"})),
+        (
+            "Agent",
+            json!({"subagent_type": "qa", "description": "look"}),
+        ),
+        (
+            "Task",
+            json!({"subagent_type": "Explore", "prompt": "find"}),
+        ),
+        ("Agent", json!({"description": "no type"})),
+    ];
+    let typed = json!({"type": "user", "uuid": "u1", "sessionId": "s1", "timestamp": now_ts(3), "cwd": "/work/demo",
+        "message": {"role": "user", "content":
+            "<command-message>caveman is running</command-message>\n<command-name>/caveman</command-name>"}});
+    env.write(
+        "s1.jsonl",
+        &[
+            turn_n("s1", "m1", "/work/demo", None, 40_000, 4, &tools),
+            typed.to_string(),
+        ],
+    );
+    // a workflow starts its agents without the Agent tool: only their own file says the type
+    let own = "-work-demo/s1/subagents/workflows/w1/agent-x";
+    env.write_at(
+        &format!("{own}.jsonl"),
+        subagent("s1", "m2", "x", 2, 9).as_bytes(),
+    );
+    env.write_at(&format!("{own}.meta.json"), br#"{"agentType": "reviewer"}"#);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT src, kind, name FROM used ORDER BY kind, name"),
+        json!([
+            ["claude", "agents", "Explore"],
+            ["claude", "agents", "qa"],
+            ["claude", "agents", "reviewer"],
+            ["claude", "skills", "caveman"],
+            ["claude", "skills", "team:ship"],
+        ])
+    );
+}
+
+#[test]
+fn test_old_database_keeps_the_uses_whose_transcript_is_gone() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let con = db::connect(&app).unwrap();
+    con.execute_batch(
+        r#"DROP TABLE startup; DROP TABLE used;
+         INSERT INTO tools(id, name, input_head) VALUES('t1', 'Skill', 'pdf'), ('t2', 'Bash', 'ls'), ('t3', 'Skill', '');
+         INSERT INTO agents VALUES('x', 's0', '{"agentType":"qa"}'), ('y', 's0', '{}'), ('z', 's0', 'broken');
+         INSERT INTO files(path, offset, size) VALUES('x.jsonl', 500, 500);"#,
+    )
+    .unwrap();
+    db::_ensure_schema(&con).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT src, kind, name FROM used ORDER BY kind"),
+        json!([["claude", "agents", "qa"], ["claude", "skills", "pdf"]])
+    );
+    assert_eq!(rows(&app, "SELECT offset FROM files"), json!([[0]]));
+}
+
+fn fixed_parts(app: &App) -> (Obj, std::collections::HashMap<String, i64>) {
+    let r = data(app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
+    let fx = r["fixed"].as_object().unwrap().clone();
+    let parts = fx["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_object())
+        .map(|p| (str_of(p, "k"), i_of(p, "tokens")))
+        .collect();
+    (fx, parts)
+}
+
+/// A session that logs what it loads: 7,000 tokens of lists, instructions and hooks.
+fn listed_session(sid: &str, ctx: i64) -> Vec<String> {
+    let file = |typ: &str, size: usize| json!({"type": typ, "content": "i".repeat(size)});
+    let mut lines: Vec<String> = [
+        skill_listing(&[("pdf", 2_000), ("ship", 2_999)]),
+        agent_listing(&[("Explore", 500), ("qa", 2_000)], &["Explore"]),
+        json!({"type": "instructions", "files":
+            [file("User", 5_000), file("Project", 2_500), file("AutoMem", 1_250),
+             {"path": "/h/.claude/rules/go.md", "type": "User", "content": "r".repeat(500)}]}),
+        json!({"type": "hook_additional_context", "hookEvent": "SessionStart",
+               "content": ["h".repeat(750)]}),
+        json!({"type": "mcp_instructions_delta", "addedNames": ["docs"],
+               "addedBlocks": ["m".repeat(987)]}),
+        json!({"type": "deferred_tools_delta", "addedLines": ["mcp__docs__x", "WebFetch"]}),
+    ]
+    .map(|a| attachment(sid, 5, a))
+    .to_vec();
+    lines.push(shape(sid, Some("docs"), 3, 8_000));
+    lines.push(turn_n(
+        sid,
+        &format!("m-{sid}"),
+        "/work/front",
+        None,
+        ctx,
+        4,
+        &[],
+    ));
+    lines
+}
+
+#[test]
+fn test_fixed_cost_tells_apart_what_a_session_loads() {
+    let _g = lock();
+    let env = Env::new();
+    // the log says what that session carried; the file on disk may have changed since
+    std::fs::write(
+        std::path::Path::new(&env.home).join(".claude/CLAUDE.md"),
+        "x".repeat(50_000),
+    )
+    .unwrap();
+    env.write("s1.jsonl", &listed_session("s1", 40_000));
+    let app = App::new();
+    ingest(&app).unwrap();
+    let (fx, parts) = fixed_parts(&app);
+    for (k, tokens) in [
+        ("system", 3_200),
+        ("skills", 2_000),
+        ("agents", 1_000),
+        ("claude_md", 2_000),
+        ("project_md", 1_000),
+        ("rules", 200),
+        ("memory", 500),
+        ("hooks", 300),
+    ] {
+        assert_eq!(parts.get(k), Some(&tokens), "{k}: {parts:?}");
+    }
+    // a server weighs its definitions, its instructions and the names of what it leaves on demand
+    let docs = i_of(fx["servers"]["docs"].as_object().unwrap(), "tokens");
+    assert!((parts["mcp:docs"] - docs - 400).abs() <= 1, "{parts:?}");
+    assert!(!parts.contains_key("rest"), "{parts:?}");
+    let sum: i64 = parts.values().sum();
+    assert!((sum - 40_000).abs() <= 5, "{sum} {parts:?}");
+    assert!(parts["first"] > 0);
+    assert_eq!(fx["listed"], 1);
+}
+
+#[test]
+fn test_fixed_cost_parts_never_add_up_to_more_than_the_base() {
+    let _g = lock();
+    let env = Env::new();
+    env.write("s1.jsonl", &listed_session("s1", 10_000));
+    let app = App::new();
+    ingest(&app).unwrap();
+    let (fx, parts) = fixed_parts(&app);
+    assert_eq!(fx["base"], 10_000);
+    let sum: i64 = parts.values().sum();
+    assert!((sum - 10_000).abs() <= 5, "{sum} {parts:?}");
+    assert!(!parts.contains_key("first"), "{parts:?}");
+}
+
+#[test]
+fn test_fixed_cost_parts_come_from_the_sessions_that_log_them_all() {
+    let _g = lock();
+    let env = Env::new();
+    env.write("new.jsonl", &listed_session("new", 40_000));
+    env.write(
+        "old.jsonl",
+        &[
+            shape("old", Some("docs"), 0, 8_000),
+            turn_n("old", "m-old", "/work/front", None, 40_000, 3, &[]),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let (fx, parts) = fixed_parts(&app);
+    assert_eq!(
+        (&fx["measured"], &fx["listed"]),
+        (&json!(2), &json!(1)),
+        "{fx:?}"
+    );
+    assert_eq!(parts["skills"], 2_000);
+    assert!(!parts.contains_key("rest"), "{parts:?}");
+}
+
+#[test]
+fn test_fixed_cost_puts_small_servers_together() {
+    let _g = lock();
+    let env = Env::new();
+    let session = |sid: &str, tools: &[&str]| {
+        env.write(
+            &format!("{sid}.jsonl"),
+            &[
+                attachment(
+                    sid,
+                    5,
+                    json!({"type": "deferred_tools_delta", "addedLines": tools}),
+                ),
+                shape(sid, Some("docs"), 0, 8_000),
+                turn_n(
+                    sid,
+                    &format!("m-{sid}"),
+                    "/work/front",
+                    None,
+                    40_000,
+                    4,
+                    &[],
+                ),
+            ],
+        );
+        let app = App::new();
+        ingest(&app).unwrap();
+        let mut servers: Vec<String> = fixed_parts(&app).1.into_keys().collect();
+        servers.retain(|k| k.starts_with("mcp"));
+        servers.sort();
+        servers
+    };
+    let long = format!("mcp__one__{}", "x".repeat(400));
+    assert_eq!(session("s1", &[&long]), ["mcp:docs", "mcp:one"]);
+    let other = format!("mcp__two__{}", "x".repeat(400));
+    assert_eq!(session("s1b", &[&long, &other]), ["mcp:docs", "mcp_rest"]);
 }
 
 #[test]

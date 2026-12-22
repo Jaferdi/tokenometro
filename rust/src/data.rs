@@ -3,7 +3,7 @@ use crate::obj;
 
 use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
-use crate::ingest::{known_agent_meta, maybe_ingest};
+use crate::ingest::{known_agent_meta, maybe_ingest, walk_files};
 use crate::paths::{self, tenv, Paths};
 use crate::prices::{
     cost_expr_for, cost_terms_for, load_prices, price_of, py_float, qualify, unpriced_indices,
@@ -16,7 +16,7 @@ use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const CTX_LIMIT: i64 = 300_000;
@@ -764,19 +764,27 @@ pub fn claude_md_chars(paths: &Paths, path: &str, depth: i32) -> i64 {
     n
 }
 
-/// What every session pays before you type anything: system prompt, tool definitions, MCP servers, CLAUDE.md...
+/// What each skill and agent adds to the fixed cost, by kind and name: tokens, sessions and cost.
+pub type Lists = BTreeMap<(String, String), (f64, i64, f64)>;
+
+/// What every session pays before you type anything: system prompt, tool definitions, MCP servers, skills,
+/// CLAUDE.md... Every agent loads its own, so it is measured for one of them.
 pub fn fixed_cost(
     con: &Connection,
-    ctx: &Ctx,
     app: &App,
+    agent: &str,
     w: &str,
     a: &[SqlArg],
     t: &Obj,
     total: f64,
-) -> Result<Obj, String> {
-    let cpt = db::chars_per_token(con)?;
-    let t_cr = t.get("cr").and_then(|v| v.as_str()).unwrap_or("");
-    let t_cw = t.get("cw").and_then(|v| v.as_str()).unwrap_or("");
+) -> Result<(Obj, Lists), String> {
+    let w = &format!("{w} AND src = '{agent}'");
+    let cpt = match agent {
+        "claude" => db::chars_per_token(con)?,
+        _ => 4.0,
+    };
+    let term = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let (t_inp, t_cr, t_cw) = (term("inp"), term("cr"), term("cw"));
     // a session that started before the period still has its base in its first reply, not in the
     // smallest one of the period: what is computed per session looks at all of its messages
     let real = "sidechain=0 AND (inp+cw5+cw1h+cr)>0";
@@ -796,11 +804,15 @@ pub fn fixed_cost(
     } else {
         mins[mins.len() / 2]
     };
+    // the usual size tells a long first message from the base, except for what is known to be loaded
+    let known =
+        "COALESCE((SELECT system_chars+tools_chars FROM shapes WHERE session=msgs.session),0) \
+                 + COALESCE((SELECT SUM(chars) FROM startup WHERE session=msgs.session),0)";
     let base = format!(
-        "SELECT session, MIN(MIN(inp+cw5+cw1h+cr), {med}) base, (SELECT f.model FROM msgs f WHERE f.session = msgs.session AND f.sidechain=0 ORDER BY f.ts LIMIT 1) model FROM msgs WHERE {in_period} GROUP BY session"
+        "SELECT session, MIN(MIN(inp+cw5+cw1h+cr), MAX({med}, ({known})/{cpt:?})) base, (SELECT f.model FROM msgs f WHERE f.session = msgs.session AND f.sidechain=0 ORDER BY f.ts LIMIT 1) model FROM msgs WHERE {in_period} GROUP BY session"
     );
     let first = format!(
-        "SELECT * FROM (SELECT id, session, day, client, src, model, cw5, cw1h, cr, \
+        "SELECT * FROM (SELECT id, session, day, client, src, model, inp, cw5, cw1h, cr, \
          ROW_NUMBER() OVER (PARTITION BY session ORDER BY ts, rowid) n FROM msgs WHERE {in_period}) WHERE n=1"
     );
     // every reply after the first one reads the base from the cache
@@ -808,156 +820,155 @@ pub fn fixed_cost(
     let mut aa: Vec<SqlArg> = a.to_vec();
     aa.extend(a.iter().cloned());
     aa.extend(a.iter().cloned());
-    let r = db::q(
+    let rereads = db::q(
         con,
         &format!(
-            "SELECT COALESCE(SUM({reread}),0) reread, COUNT(*) turns FROM msgs \
+            "SELECT msgs.session, SUM({reread}) c, COUNT(*) n FROM msgs \
              JOIN ({base}) b ON b.session=msgs.session JOIN ({first}) f ON f.session=msgs.session \
-             WHERE msgs.sidechain=0 AND msgs.id<>f.id AND {}",
+             WHERE msgs.sidechain=0 AND msgs.id<>f.id AND {} GROUP BY msgs.session",
             w.replace("day", "msgs.day")
                 .replace("client", "msgs.client")
                 .replace("src", "msgs.src")
         ),
         &aa,
-    )?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    // the first reply says how much of the base it wrote to the cache and how much was there already
+    )?;
+    // the first reply says how much of the base it wrote to the cache, how much was there already and,
+    // with the agents that do not pay for writing it, how much went as plain input
     let written = "MIN(b.base, f.cw5+f.cw1h)";
+    let read = format!("MIN(b.base-{written}, f.cr)");
     let parts_of_first = format!(
-        "SELECT f.day, f.client, f.src, f.model, {written}*1.0*f.cw5/MAX(f.cw5+f.cw1h,1) w5, \
-         {written}*1.0*f.cw1h/MAX(f.cw5+f.cw1h,1) w1, MIN(b.base-{written}, f.cr) rd \
+        "SELECT f.session, f.day, f.client, f.src, f.model, {written}*1.0*f.cw5/MAX(f.cw5+f.cw1h,1) w5, \
+         {written}*1.0*f.cw1h/MAX(f.cw5+f.cw1h,1) w1, {read} rd, b.base-{written}-{read} plain \
          FROM ({first}) f JOIN ({base}) b ON b.session=f.session"
     );
     let write = format!(
-        "{} + {}",
+        "{} + {} + {}",
         t_cw.replace("(cw5*", "(w5*").replace("cw1h*", "w1*"),
-        t_cr.replace("cr*", "rd*")
+        t_cr.replace("cr*", "rd*"),
+        t_inp.replace("inp*", "plain*")
     );
-    let one = db::q(
+    let firsts = db::q(
         con,
-        &format!("SELECT COALESCE(SUM({write}),0) c, COUNT(*) n FROM ({parts_of_first}) WHERE {w}"),
+        &format!("SELECT session, {write} c, 1 n FROM ({parts_of_first}) WHERE {w}"),
         &aa,
-    )?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    let mut two: Vec<SqlArg> = a.to_vec();
-    two.extend(a.iter().cloned());
-    let bases = db::q(
-        con,
-        &format!(
-            "SELECT COUNT(*) n, COALESCE(AVG(base),0) base, \
-             AVG(CASE WHEN session IN (SELECT session FROM shapes) THEN base END) measured FROM ({base})"
-        ),
-        a,
-    )?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    // never more than what was really paid for the cache in the period
+    )?;
+    let mut costs: HashMap<String, f64> = HashMap::new();
+    let (mut spent, mut turns) = (0.0, 0);
+    for r in rereads.iter().chain(&firsts) {
+        *costs.entry(str_of(r, "session")).or_default() += f_of(r, "c");
+        spent += f_of(r, "c");
+        turns += i_of(r, "n");
+    }
+    // never more than what was really paid for the context in the period
     let paid = db::q(
         con,
-        &format!("SELECT COALESCE(SUM({t_cr} + {t_cw}),0) c FROM msgs WHERE sidechain=0 AND {w}"),
-        a,
-    )?;
-    let paid = paid.first().map(|p| f_of(p, "c")).unwrap_or(0.0);
-    let base_avg = f_of(&bases, "base");
-    // the breakdown subtracts sizes of the sessions that were measured, so it starts from theirs
-    let measured_base = f_of(&bases, "measured");
-    let cost = (f_of(&r, "reread") + f_of(&one, "c")).min(paid);
-    let turns = i_of(&r, "turns") + i_of(&one, "n");
-    let shapes = db::q(
-        con,
         &format!(
-            "SELECT s.system_chars, s.parts, s.deferred FROM shapes s WHERE s.session IN (SELECT DISTINCT session FROM msgs WHERE {})",
-            w
+            "SELECT COALESCE(SUM({t_inp} + {t_cr} + {t_cw}),0) c FROM msgs WHERE sidechain=0 AND {w}"
         ),
         a,
     )?;
-    let n = shapes.len() as f64;
+    let cost = spent.min(paid.first().map_or(0.0, |p| f_of(p, "c")));
+    let charged = if spent > 0.0 { cost / spent } else { 0.0 };
+    let bases: HashMap<String, f64> = db::q(con, &base, a)?
+        .iter()
+        .map(|r| (str_of(r, "session"), f_of(r, "base")))
+        .collect();
+    let sessions = bases.len();
+    let in_sessions = format!("session IN (SELECT session FROM msgs WHERE {w})");
+    let shapes = db::q(
+        con,
+        &format!("SELECT session, system_chars, parts, deferred FROM shapes WHERE {in_sessions}"),
+        a,
+    )?;
+    let mut loaded: HashMap<String, Vec<Obj>> = HashMap::new();
+    for r in db::q(
+        con,
+        &format!("SELECT session, kind, chars, names FROM startup WHERE {in_sessions}"),
+        a,
+    )? {
+        loaded.entry(str_of(&r, "session")).or_default().push(r);
+    }
+    let sizes = |r: &Obj, k: &str| -> Vec<(String, f64)> {
+        let sizes: Obj = serde_json::from_str(&str_of(r, k)).unwrap_or_default();
+        let size = |v: Value| num_f(&v).unwrap_or(0.0);
+        sizes.into_iter().map(|(k, v)| (k, size(v))).collect()
+    };
+    // the sessions that log all they load tell what the others only leave as a remainder
+    let is_listed = |s: &&Obj| loaded.contains_key(&str_of(s, "session"));
+    let listed = shapes.iter().filter(is_listed).count();
+    let told: Vec<&Obj> = shapes
+        .iter()
+        .filter(|s| listed == 0 || is_listed(s))
+        .collect();
+    let n = told.len() as f64;
     let mut parts: Vec<(String, f64)> = Vec::new();
-    let set_part = |parts: &mut Vec<(String, f64)>, k: String, v: f64| {
-        if let Some(e) = parts.iter_mut().find(|(name, _)| *name == k) {
-            e.1 = v;
-        } else {
-            parts.push((k, v));
+    let mut add_part = |k: String, v: f64| match parts.iter_mut().find(|(name, _)| *name == k) {
+        Some(e) => e.1 += v,
+        None => parts.push((k, v)),
+    };
+    let mut rest = 0.0;
+    let mut lists = Lists::new();
+    for s in told {
+        let sid = str_of(s, "session");
+        let blocks = loaded.get(&sid).map_or(&[][..], Vec::as_slice);
+        let mut own = vec![("system".to_string(), f_of(s, "system_chars"))];
+        own.extend(sizes(s, "parts"));
+        for r in blocks {
+            let (kind, chars) = (str_of(r, "kind"), f_of(r, "chars"));
+            match kind.as_str() {
+                "tool_names" | "mcp_text" => own.extend(sizes(r, "names")),
+                "skills" | "agents" | "claude_md" | "project_md" | "rules" | "memory" | "hooks" => {
+                    own.push((kind, chars))
+                }
+                // what Codex adds to its instructions: permissions, environment, app...
+                _ => own.push(("system".to_string(), chars)),
+            }
         }
-    };
-    let get_part = |parts: &Vec<(String, f64)>, k: &str| {
-        parts
+        let base = bases.get(&sid).copied().unwrap_or(0.0);
+        let known = own.iter().map(|(_, chars)| chars).sum::<f64>() / cpt;
+        // sizes in characters are an estimate, the base is what was really sent
+        let per_char = if known > base { base / known } else { 1.0 } / cpt;
+        for (k, chars) in own {
+            add_part(k, chars * per_char / n);
+        }
+        rest += (base - known).max(0.0) / n;
+        let price = costs.get(&sid).copied().unwrap_or(0.0) * charged / base.max(1.0);
+        for r in blocks
             .iter()
-            .find(|(name, _)| name == k)
-            .map(|(_, v)| *v)
-            .unwrap_or(0.0)
-    };
-    for s in &shapes {
-        if n != 0.0 {
-            let sys = f_of(s, "system_chars") / cpt / n;
-            let prev_sys = get_part(&parts, "system");
-            set_part(&mut parts, "system".to_string(), prev_sys + sys);
-            let parts_val = s
-                .get("parts")
-                .cloned()
-                .unwrap_or(Value::String("{}".to_string()));
-            let parsed = match &parts_val {
-                Value::String(txt) if txt.is_empty() => Value::Object(Obj::new()),
-                Value::String(txt) => {
-                    serde_json::from_str::<Value>(txt).unwrap_or(Value::Object(Obj::new()))
-                }
-                v => v.clone(),
-            };
-            if let Value::Object(m) = parsed {
-                for (k, v) in m {
-                    let add = num_f(&v).unwrap_or(0.0) / cpt / n;
-                    let prev_add = get_part(&parts, &k);
-                    set_part(&mut parts, k.clone(), prev_add + add);
-                }
+            .filter(|r| matches!(str_of(r, "kind").as_str(), "skills" | "agents"))
+        {
+            for (name, chars) in sizes(r, "names") {
+                let e = lists.entry((str_of(r, "kind"), name)).or_default();
+                let tokens = chars * per_char;
+                *e = (e.0 + tokens, e.1 + 1, e.2 + tokens * price);
             }
         }
     }
-    if n != 0.0 {
+    if agent == "claude" && n != 0.0 && listed == 0 {
         let g = claude_md_chars(
             &app.paths,
             &paths::join(&app.paths.claude_home, "CLAUDE.md"),
             0,
         ) as f64
             / cpt;
-        let known: f64 = parts.iter().map(|(_, v)| *v).sum();
-        if g != 0.0 && measured_base - known > g {
-            set_part(&mut parts, "claude_md".to_string(), g);
+        if g != 0.0 && rest > g {
+            add_part("claude_md".to_string(), g);
+            rest -= g;
         }
     }
-    let known: f64 = parts.iter().map(|(_, v)| *v).sum();
-    if n != 0.0 && measured_base > known {
-        set_part(&mut parts, "rest".to_string(), measured_base - known);
+    if rest >= 1.0 {
+        add_part(if listed > 0 { "first" } else { "rest" }.to_string(), rest);
     }
     let mut servers: Vec<(String, f64, i64)> = Vec::new(); // name, chars, sessions
-    for s in &shapes {
-        let parts_val = s
-            .get("parts")
-            .cloned()
-            .unwrap_or(Value::String("{}".to_string()));
-        let parsed = match &parts_val {
-            Value::String(txt) if txt.is_empty() => Value::Object(Obj::new()),
-            Value::String(txt) => {
-                serde_json::from_str::<Value>(txt).unwrap_or(Value::Object(Obj::new()))
-            }
-            v => v.clone(),
+    for (k, add) in shapes.iter().flat_map(|s| sizes(s, "parts")) {
+        let Some(name) = k.strip_prefix("mcp:") else {
+            continue;
         };
-        if let Value::Object(m) = parsed {
-            for (k, v) in m {
-                if let Some(name) = k.strip_prefix("mcp:") {
-                    let add = num_f(&v).unwrap_or(0.0);
-                    if let Some(e) = servers.iter_mut().find(|(s, _, _)| s == name) {
-                        e.1 += add;
-                        e.2 += 1;
-                    } else {
-                        servers.push((name.to_string(), add, 1));
-                    }
-                }
-            }
+        if let Some(e) = servers.iter_mut().find(|(s, _, _)| s == name) {
+            e.1 += add;
+            e.2 += 1;
+        } else {
+            servers.push((name.to_string(), add, 1));
         }
     }
     let mut servers_obj = Obj::new();
@@ -970,7 +981,15 @@ pub fn fixed_cost(
             },
         );
     }
-    let mut parts_sorted: Vec<(String, f64)> = parts.clone();
+    // many servers that weigh next to nothing would bury the rest
+    let small = 0.02 * parts.iter().map(|(_, v)| v).sum::<f64>();
+    let is_small = |(k, v): &(String, f64)| k.starts_with("mcp:") && *v < small;
+    if parts.iter().filter(|p| is_small(p)).count() > 1 {
+        let (few, mut kept): (Vec<_>, Vec<_>) = parts.into_iter().partition(is_small);
+        kept.push(("mcp_rest".to_string(), few.iter().map(|(_, v)| v).sum()));
+        parts = kept;
+    }
+    let mut parts_sorted: Vec<(String, f64)> = parts;
     // Python sorts by -round(v) with a stable sort: when two parts round to the same token count,
     // they keep their insertion order even if their raw decimals differ.
     parts_sorted.sort_by_key(|x| std::cmp::Reverse(round_int(x.1)));
@@ -978,9 +997,10 @@ pub fn fixed_cost(
         .iter()
         .map(|(k, v)| obj! {"k" => val_s(k), "tokens" => val_i(round_int(*v))})
         .collect();
+    let measured = shapes.len() as f64;
     let deferred_sum: f64 = shapes.iter().map(|s| f_of(s, "deferred")).sum();
-    let deferred = if n != 0.0 {
-        round_int(deferred_sum / n)
+    let deferred = if measured != 0.0 {
+        round_int(deferred_sum / measured)
     } else {
         0
     };
@@ -989,23 +1009,23 @@ pub fn fixed_cost(
     } else {
         0.0
     };
-    let _ = ctx;
-    Ok(
-        match obj! {
-            "sessions" => val_i(i_of(&bases, "n")),
-            "base" => val_i(round_int(base_avg)),
-            "turns" => val_i(turns),
-            "cost" => val_f(cost),
-            "share" => val_f(share),
-            "measured" => val_i(shapes.len() as i64),
-            "deferred" => val_i(deferred),
-            "parts" => Value::Array(parts_out),
-            "servers" => Value::Object(servers_obj),
-        } {
-            Value::Object(m) => m,
-            _ => Obj::new(),
-        },
-    )
+    let fixed = match obj! {
+        "agent" => val_s(agent),
+        "sessions" => val_i(sessions as i64),
+        "base" => val_i(round_int(bases.values().sum::<f64>() / sessions.max(1) as f64)),
+        "turns" => val_i(turns),
+        "cost" => val_f(cost),
+        "share" => val_f(share),
+        "measured" => val_i(shapes.len() as i64),
+        "listed" => val_i(listed as i64),
+        "deferred" => val_i(deferred),
+        "parts" => Value::Array(parts_out),
+        "servers" => Value::Object(servers_obj),
+    } {
+        Value::Object(m) => m,
+        _ => Obj::new(),
+    };
+    Ok((fixed, lists))
 }
 
 // ---------------------------------------------------------------- read_config
@@ -1035,6 +1055,58 @@ fn plugin_versions(app: &App, name: &str, mkt: &str) -> Vec<String> {
         .map(|(p, _)| p)
         // a version that was replaced stays on disk for a while, marked
         .filter(|p| paths::is_dir(p) && !paths::exists(&paths::join(p, ".orphaned_at")))
+        .collect()
+}
+
+/// Names of the agents in ~/.claude/agents and its subfolders. The ones of a project are not there: they
+/// are not the user's to take out.
+pub fn own_agents(app: &App) -> HashSet<String> {
+    let name_re = Regex::new(r#"(?m)^name:\s*["']?([^"'\s]+)"#).unwrap();
+    let mut files = Vec::new();
+    walk_files(
+        &paths::join(&app.paths.claude_home, "agents"),
+        ".md",
+        &mut files,
+    );
+    files
+        .iter()
+        .filter_map(|file| read_head(std::path::Path::new(file), -1).ok())
+        .filter_map(|text| Some(name_re.captures(&front_matter(text))?[1].to_string()))
+        .collect()
+}
+
+/// Enabled plugins with nothing that works without leaving a name behind, as a hook does: when no skill,
+/// agent or MCP server of theirs is used, they are not used at all. Name -> folder.
+pub fn plain_plugins(app: &App) -> HashMap<String, String> {
+    const UNSEEN: [&str; 12] = [
+        "hooks",
+        ".lsp.json",
+        "lspServers",
+        "output-styles",
+        "outputStyles",
+        "monitors",
+        "themes",
+        "experimental",
+        "workflows",
+        "channels",
+        "bin",
+        "settings.json",
+    ];
+    let settings = crate::settings::read_settings(&app.paths.settings).unwrap_or_default();
+    let enabled = settings.get("enabledPlugins").and_then(Value::as_object);
+    enabled
+        .into_iter()
+        .flatten()
+        .filter(|(_, on)| py_truthy(on))
+        .filter_map(|(key, _)| key.split_once('@'))
+        .filter_map(|(name, mkt)| Some((name.to_string(), plugin_versions(app, name, mkt).pop()?)))
+        .filter(|(_, dir)| {
+            let dir = std::path::Path::new(dir);
+            let manifest = small_json(&dir.join(".claude-plugin").join("plugin.json"));
+            !UNSEEN
+                .iter()
+                .any(|x| dir.join(x).exists() || manifest.contains_key(*x))
+        })
         .collect()
 }
 
@@ -3274,23 +3346,30 @@ pub fn data_by(
         "branches".to_string(),
         Value::Array(branches_res.into_iter().map(Value::Object).collect()),
     );
-    let fixed = fixed_cost(&con, ctx, app, &wc, &a, &t, f_of(&kpi_range, "cost"))?;
-    res.insert("fixed".to_string(), Value::Object(fixed.clone()));
-    let mut recs: Vec<Rec> = Vec::new();
-    // only a period with other agents and no Claude Code skips Claude's cards: without them nothing changes
     let agents: Vec<String> = db::q(
         &con,
-        &format!("SELECT DISTINCT src FROM msgs WHERE {}", w),
+        &format!("SELECT DISTINCT src FROM msgs WHERE {} ORDER BY src", w),
         &a,
     )?
     .iter()
     .map(|r| str_of(r, "src"))
     .collect();
+    // with several agents in the period, Claude Code comes first
+    let loader = match agents.first() {
+        Some(x) if !one_agent => x.as_str(),
+        _ if one_agent => src,
+        _ => "claude",
+    };
+    let (fixed, lists) = fixed_cost(&con, app, loader, &w, &a, &t, f_of(&kpi_range, "cost"))?;
+    res.insert("fixed".to_string(), Value::Object(fixed.clone()));
+    let mut recs: Vec<Rec> = Vec::new();
+    // only a period with other agents and no Claude Code skips Claude's cards: without them nothing changes
     if agents.is_empty() || agents.iter().any(|x| x == "claude") {
         recs = recs::recommendations(
             &con, ctx, app, &wc, &a, &cutd_iso, &kpi_range, &c_expr, &t, ctx_expr,
         )?;
         recs.extend(recs::mcp_rec(&con, ctx, app, &wc, &a, &fixed)?);
+        recs.extend(recs::unused_rec(&con, ctx, app, "claude", &fixed, &lists)?);
         let chain = recs::main_chain(&con, &wc, &a, &t)?;
         let cfg = read_config(app);
         if let Some(r) = recs::cache_miss_rec(ctx, app, &chain) {
@@ -3316,6 +3395,13 @@ pub fn data_by(
     if src != "claude" {
         let wx = format!("{} AND src = 'codex'", w);
         recs.extend(recs::codex_recs(&con, ctx, app, &wx, &a, &t)?);
+        if agents.iter().any(|x| x == "codex") {
+            let (fixed, lists) = match loader {
+                "codex" => (fixed, lists),
+                _ => fixed_cost(&con, app, "codex", &w, &a, &t, 0.0)?,
+            };
+            recs.extend(recs::unused_rec(&con, ctx, app, "codex", &fixed, &lists)?);
+        }
         let wx = format!("{} AND src = 'opencode'", w);
         recs.extend(recs::opencode_recs(&con, ctx, app, &wx, &a, &t)?);
     }

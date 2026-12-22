@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use support::*;
 use tokenometro::config::{App, Ctx, ALL};
 use tokenometro::data::{data_by, year_by, year_card};
-use tokenometro::db;
 use tokenometro::ingest::ingest;
 use tokenometro::prices::{cost_expr, load_prices};
 use tokenometro::pyfmt::Obj;
@@ -195,15 +194,6 @@ impl Oc {
         );
         oc
     }
-}
-
-fn rows(app: &App, sql: &str) -> Value {
-    let con = db::connect(app).unwrap();
-    db::q(&con, sql, &[])
-        .unwrap()
-        .into_iter()
-        .map(|r| Value::Array(r.into_iter().map(|(_, v)| v).collect()))
-        .collect()
 }
 
 fn ids(app: &App) -> Value {
@@ -615,6 +605,13 @@ fn the_filter_separates_the_agents_everywhere() {
     assert_eq!(r["kpi_range"]["sessions"], 1);
     assert_eq!(r["sessions"][0]["session"], MAIN);
     only_opencode(&r);
+    // its database does not say what each session loads: only how much it is
+    let fx = &r["fixed"];
+    assert_eq!(
+        json!([fx["agent"], fx["sessions"], fx["base"], fx["parts"]]),
+        json!(["opencode", 1, 1050, []])
+    );
+    assert!(fx["cost"].as_f64().unwrap() > 0.0);
     let claude = by_src(&app, 7, "claude");
     assert_eq!(claude["kpi_range"]["turns"], 1);
     assert!(!card_ids(&claude).iter().any(|x| x.starts_with("opencode-")));
