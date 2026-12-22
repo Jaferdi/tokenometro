@@ -1,16 +1,20 @@
-<h1 align="center">Tokenómetro</h1>
+<h1 align="center"><img alt="Tokenómetro" src="docs/banner.es.svg" width="880"></h1>
 
 <p align="center">
-  <b>Mira cuánto cuestan tus sesiones de Claude Code, en qué se van los tokens y qué cambiar para gastar menos.</b><br>
+  <b>Mira cuánto cuestan tus sesiones de Claude Code, Codex y OpenCode, en qué se van los tokens y qué cambiar para gastar menos.</b><br>
   Un solo ejecutable · sin dependencias · tus datos no salen de tu equipo · inglés y español · claro y oscuro
 </p>
 
 <p align="center">
+  <a href="https://github.com/Jaferdi/tokenometro/releases/latest"><img alt="Última versión" src="https://img.shields.io/github/v/release/Jaferdi/tokenometro?label=versi%C3%B3n&color=B4442F"></a>
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/licencia-MIT-3B55CF"></a>
   <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust-0A7A67">
   <img alt="Sin dependencias" src="https://img.shields.io/badge/dependencias-ninguna-8A5C00">
   <img alt="Linux, macOS, WSL y Windows" src="https://img.shields.io/badge/funciona%20en-Linux%20%C2%B7%20macOS%20%C2%B7%20WSL%20%C2%B7%20Windows-6D49D6">
-  <br><a href="README.md">Read in English</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Jaferdi/tokenometro/releases/latest"><b>Descargar</b></a> &nbsp;·&nbsp; <a href="#instalación">Instalación</a> &nbsp;·&nbsp; <a href="#qué-te-da">Qué te da</a> &nbsp;·&nbsp; <a href="#privacidad">Privacidad</a> &nbsp;·&nbsp; <a href="README.md">Read in English</a>
 </p>
 
 <p align="center">
@@ -19,19 +23,20 @@
 
 ## Qué te da
 
-| | |
-|---|---|
-| **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
-| **Tu plan** | % de la ventana de 5 horas y de la semana, cuándo se reinician, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. |
-| **Mejoras recomendadas** | Tarjetas hechas con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
-| **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
-| **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
-| **Por rama / tarea** | Coste por rama de git. Si el nombre de la rama lleva un ticket (`feature/7067`, `fix/ABC-123`), todos los repos que tocaste para él suman una sola tarea; si no, igualmente ves el coste por rama. Las sesiones abiertas en una carpeta que contiene varios repos toman la rama de los comandos git que lanzaron (`switch`, `checkout -b`, `push`). |
-| **Ritmo del mes** | Bajo el gasto de hoy: lo que llevas este mes, dónde acabará al ritmo de los últimos 7 días y el mes pasado. Un aviso señala un día fuera de lo normal (más del doble de tu día mediano y por encima de tu percentil 90) y nombra la sesión que lo provocó. |
-| **Coste fijo por sesión** | Lo que lleva cada sesión antes de que escribas nada: prompt de sistema, herramientas integradas, cada servidor MCP, tu CLAUDE.md, memoria y skills. Cuánto costó en el periodo, y una tarjeta cuando un servidor MCP se carga en todas partes pero casi no se usa. |
-| **Resumen semanal** | Cada lunes un Markdown en `~/.claude/reports/` con el gasto de la semana pasada frente a la anterior, las sesiones y tareas más caras, el coste fijo y las recomendaciones que cambiaron. |
-| **Informes** | Un CSV mensual por sesión o por cliente, para compartirlo o repercutirlo a un cliente, desde el panel o por consola. |
-| **Antes / después** | Elige la fecha de un cambio (un ajuste nuevo, una costumbre nueva) y compara el coste por mensaje, el contexto y las compactaciones a cada lado. |
+<table>
+  <tr>
+    <td width="50%" valign="top"><b>¿Cuánto estoy gastando?</b><br>El gasto de hoy en un cuentakilómetros, lo que llevas de mes y dónde acabará al ritmo actual. Si un día se dispara, te avisa y nombra la sesión que lo provocó.</td>
+    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Tarjetas hechas con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
+    <td width="50%" valign="top"><b>¿Ha funcionado?</b><br>Lo que has ahorrado con cada recomendación aplicada desde el panel, y una comparación antes/después de la fecha que elijas.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>¿Cuánto ha costado esta tarea?</b><br>Coste por rama de git. Si el nombre lleva un ticket, todos los repos que tocaste para él suman una sola tarea.</td>
+    <td width="50%" valign="top"><b>¿Por qué salió tan cara esa sesión?</b><br>Entrada, salida y caché por separado, los subagentes, las llamadas más gordas y el modelo más barato que habría bastado.</td>
+  </tr>
+</table>
 
 <table>
   <tr>
@@ -50,6 +55,26 @@
   </tr>
 </table>
 
+<details>
+<summary><b>Todas las partes del panel, en detalle</b></summary>
+<br>
+
+| | |
+|---|---|
+| **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
+| **Tu plan** | % de la ventana de 5 horas y de la semana, cuándo se reinician, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. |
+| **Mejoras recomendadas** | Tarjetas hechas con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
+| **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
+| **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
+| **Por rama / tarea** | Coste por rama de git. Si el nombre de la rama lleva un ticket (`feature/7067`, `fix/ABC-123`), todos los repos que tocaste para él suman una sola tarea; si no, igualmente ves el coste por rama. Las sesiones abiertas en una carpeta que contiene varios repos toman la rama de los comandos git que lanzaron (`switch`, `checkout -b`, `push`). |
+| **Ritmo del mes** | Bajo el gasto de hoy: lo que llevas este mes, dónde acabará al ritmo de los últimos 7 días y el mes pasado. Un aviso señala un día fuera de lo normal (más del doble de tu día mediano y por encima de tu percentil 90) y nombra la sesión que lo provocó. |
+| **Coste fijo por sesión** | Lo que lleva cada sesión antes de que escribas nada: prompt de sistema, herramientas integradas, cada servidor MCP, tu CLAUDE.md, memoria y skills. Cuánto costó en el periodo, y una tarjeta cuando un servidor MCP se carga en todas partes pero casi no se usa. |
+| **Resumen semanal** | Cada lunes un Markdown en `~/.claude/reports/` con el gasto de la semana pasada frente a la anterior, las sesiones y tareas más caras, el coste fijo y las recomendaciones que cambiaron. |
+| **Informes** | Un CSV mensual por sesión o por cliente, para compartirlo o repercutirlo a un cliente, desde el panel o por consola. |
+| **Antes / después** | Elige la fecha de un cambio (un ajuste nuevo, una costumbre nueva) y compara el coste por mensaje, el contexto y las compactaciones a cada lado. |
+
+</details>
+
 Arriba eliges periodo, cliente, moneda (€ o $), idioma (inglés o castellano) y tema. Al cambiar el idioma cambia también la moneda (castellano en €, inglés en $); puedes elegir la otra a mano. Pulsa una sesión para ver su detalle.
 
 > Sin relación con Anthropic. Claude y Claude Code son marcas de Anthropic.
@@ -66,7 +91,8 @@ No necesita nada más: es un único ejecutable (sin Python ni Node). Linux (x86_
 ./tokenometro install --statusline  # además muestra el % del plan en la statusLine
 ```
 
-Para probarlo antes sin instalar nada, `./tokenometro demo` abre el panel con un año de sesiones inventadas. No lee ni cambia tus datos, y lo borra todo al pararlo con Ctrl+C.
+> [!TIP]
+> **¿Quieres verlo antes?** `./tokenometro demo` abre el panel con un año de sesiones inventadas, sin instalar nada. No lee ni cambia tus datos, y lo borra todo al pararlo con Ctrl+C.
 
 El instalador:
 

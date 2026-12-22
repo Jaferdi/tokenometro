@@ -1,16 +1,20 @@
-<h1 align="center">Tokenometro</h1>
+<h1 align="center"><img alt="Tokenometro" src="docs/banner.svg" width="880"></h1>
 
 <p align="center">
-  <b>See what your Claude Code sessions cost, where the tokens go, and what to change to spend less.</b><br>
+  <b>See what your Claude Code, Codex and OpenCode sessions cost, where the tokens go, and what to change to spend less.</b><br>
   One executable · no dependencies · your data stays on your machine · English &amp; Spanish · light &amp; dark
 </p>
 
 <p align="center">
+  <a href="https://github.com/Jaferdi/tokenometro/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Jaferdi/tokenometro?label=release&color=B4442F"></a>
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-3B55CF"></a>
   <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust-0A7A67">
   <img alt="No dependencies" src="https://img.shields.io/badge/dependencies-none-8A5C00">
   <img alt="Linux, macOS, WSL and Windows" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20WSL%20%C2%B7%20Windows-6D49D6">
-  <br><a href="README.es.md">Leer en español</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Jaferdi/tokenometro/releases/latest"><b>Download</b></a> &nbsp;·&nbsp; <a href="#install">Install</a> &nbsp;·&nbsp; <a href="#what-you-get">What you get</a> &nbsp;·&nbsp; <a href="#privacy">Privacy</a> &nbsp;·&nbsp; <a href="README.es.md">Leer en español</a>
 </p>
 
 <p align="center">
@@ -19,19 +23,20 @@
 
 ## What you get
 
-| | |
-|---|---|
-| **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
-| **Your plan** | % of the 5-hour window and of the week, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. |
-| **Recommended improvements** | Cards built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
-| **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
-| **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. |
-| **By branch / task** | Cost per git branch. If the branch name carries a ticket (`feature/7067`, `fix/ABC-123`), all the repos you touched for it add up into one task; if not, you still get cost per branch. Sessions opened in a folder that holds several repos take the branch from the git commands they ran (`switch`, `checkout -b`, `push`). |
-| **Month pace** | Under today's spend: this month so far, where it ends at the pace of the last 7 days, and last month. A chip warns about an unusual day (over twice your median day and your 90th percentile) and names the session behind it. |
-| **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, your CLAUDE.md, memory and skills. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used. |
-| **Weekly summary** | Every Monday a Markdown file in `~/.claude/reports/` with last week's spend against the week before, top sessions and tasks, fixed cost and recommendations that changed. |
-| **Reports** | A monthly CSV per session or per client, to share or to bill a client, from the dashboard or the command line. |
-| **Before / after** | Pick the date of a change (a new setting, a new habit) and compare cost per message, context and compactions on each side. |
+<table>
+  <tr>
+    <td width="50%" valign="top"><b>How much am I spending?</b><br>Today's spend on a rolling odometer, the month so far and where it ends at your current pace. An unusual day gets a warning that names the session behind it.</td>
+    <td width="50%" valign="top"><b>Will my plan last?</b><br>How much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>What should I change?</b><br>Cards built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
+    <td width="50%" valign="top"><b>Did it work?</b><br>What you have saved with each recommendation applied from the dashboard, and a before/after comparison around any date.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>What did this task cost?</b><br>Cost per git branch. If the name carries a ticket, every repo you touched for it adds up into one task.</td>
+    <td width="50%" valign="top"><b>Why was that session so expensive?</b><br>Input, output and cache apart, subagents, the biggest tool calls, and the cheapest model that would have done the job.</td>
+  </tr>
+</table>
 
 <table>
   <tr>
@@ -50,6 +55,26 @@
   </tr>
 </table>
 
+<details>
+<summary><b>Every part of the dashboard, in detail</b></summary>
+<br>
+
+| | |
+|---|---|
+| **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
+| **Your plan** | % of the 5-hour window and of the week, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. |
+| **Recommended improvements** | Cards built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
+| **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
+| **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. |
+| **By branch / task** | Cost per git branch. If the branch name carries a ticket (`feature/7067`, `fix/ABC-123`), all the repos you touched for it add up into one task; if not, you still get cost per branch. Sessions opened in a folder that holds several repos take the branch from the git commands they ran (`switch`, `checkout -b`, `push`). |
+| **Month pace** | Under today's spend: this month so far, where it ends at the pace of the last 7 days, and last month. A chip warns about an unusual day (over twice your median day and your 90th percentile) and names the session behind it. |
+| **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, your CLAUDE.md, memory and skills. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used. |
+| **Weekly summary** | Every Monday a Markdown file in `~/.claude/reports/` with last week's spend against the week before, top sessions and tasks, fixed cost and recommendations that changed. |
+| **Reports** | A monthly CSV per session or per client, to share or to bill a client, from the dashboard or the command line. |
+| **Before / after** | Pick the date of a change (a new setting, a new habit) and compare cost per message, context and compactions on each side. |
+
+</details>
+
 The top bar picks period, client, currency (€ or $), language (English or Spanish) and theme. Changing the language also changes the currency (Spanish shows €, English shows $); you can still pick the other one by hand. Click a session for its details.
 
 > Not affiliated with Anthropic. Claude and Claude Code are trademarks of Anthropic.
@@ -66,7 +91,8 @@ Needs nothing else: it is a single executable (no Python, no Node). Linux (x86_6
 ./tokenometro install --statusline  # also shows plan usage % in the statusLine
 ```
 
-To try it first without installing anything, `./tokenometro demo` opens the dashboard with a year of made-up sessions. It does not read or change your data, and it deletes everything when you stop it with Ctrl+C.
+> [!TIP]
+> **Want a look first?** `./tokenometro demo` opens the dashboard with a year of made-up sessions, without installing anything. It does not read or change your data, and it deletes everything when you stop it with Ctrl+C.
 
 The installer:
 
