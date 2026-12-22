@@ -1058,6 +1058,43 @@ fn plugin_versions(app: &App, name: &str, mkt: &str) -> Vec<String> {
         .collect()
 }
 
+/// Enabled plugins with nothing that works without leaving a name behind, as a hook does: when no skill,
+/// agent or MCP server of theirs is used, they are not used at all.
+pub fn plain_plugins(app: &App) -> HashSet<String> {
+    const UNSEEN: [&str; 12] = [
+        "hooks",
+        ".lsp.json",
+        "lspServers",
+        "output-styles",
+        "outputStyles",
+        "monitors",
+        "themes",
+        "experimental",
+        "workflows",
+        "channels",
+        "bin",
+        "settings.json",
+    ];
+    let settings = crate::settings::read_settings(&app.paths.settings).unwrap_or_default();
+    let enabled = settings.get("enabledPlugins").and_then(Value::as_object);
+    enabled
+        .into_iter()
+        .flatten()
+        .filter(|(_, on)| py_truthy(on))
+        .filter_map(|(key, _)| key.split_once('@'))
+        .filter(|(name, mkt)| {
+            plugin_versions(app, name, mkt).last().is_some_and(|dir| {
+                let dir = std::path::Path::new(dir);
+                let manifest = small_json(&dir.join(".claude-plugin").join("plugin.json"));
+                !UNSEEN
+                    .iter()
+                    .any(|x| dir.join(x).exists() || manifest.contains_key(*x))
+            })
+        })
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// Only the keys that affect cost; the whole settings.json is never returned.
 /// What sits between the opening `---` and the next one: nothing else in an agent file sets its model.
 fn front_matter(text: String) -> String {
@@ -3308,7 +3345,7 @@ pub fn data_by(
         _ if one_agent => src,
         _ => "claude",
     };
-    let (fixed, _) = fixed_cost(&con, app, loader, &w, &a, &t, f_of(&kpi_range, "cost"))?;
+    let (fixed, lists) = fixed_cost(&con, app, loader, &w, &a, &t, f_of(&kpi_range, "cost"))?;
     res.insert("fixed".to_string(), Value::Object(fixed.clone()));
     let mut recs: Vec<Rec> = Vec::new();
     // only a period with other agents and no Claude Code skips Claude's cards: without them nothing changes
@@ -3317,6 +3354,7 @@ pub fn data_by(
             &con, ctx, app, &wc, &a, &cutd_iso, &kpi_range, &c_expr, &t, ctx_expr,
         )?;
         recs.extend(recs::mcp_rec(&con, ctx, app, &wc, &a, &fixed)?);
+        recs.extend(recs::unused_rec(&con, ctx, app, "claude", &fixed, &lists)?);
         let chain = recs::main_chain(&con, &wc, &a, &t)?;
         let cfg = read_config(app);
         if let Some(r) = recs::cache_miss_rec(ctx, app, &chain) {
@@ -3342,6 +3380,13 @@ pub fn data_by(
     if src != "claude" {
         let wx = format!("{} AND src = 'codex'", w);
         recs.extend(recs::codex_recs(&con, ctx, app, &wx, &a, &t)?);
+        if agents.iter().any(|x| x == "codex") {
+            let (fixed, lists) = match loader {
+                "codex" => (fixed, lists),
+                _ => fixed_cost(&con, app, "codex", &w, &a, &t, 0.0)?,
+            };
+            recs.extend(recs::unused_rec(&con, ctx, app, "codex", &fixed, &lists)?);
+        }
         let wx = format!("{} AND src = 'opencode'", w);
         recs.extend(recs::opencode_recs(&con, ctx, app, &wx, &a, &t)?);
     }

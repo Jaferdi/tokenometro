@@ -2,7 +2,7 @@
 use crate::obj;
 
 use crate::config::{App, Ctx, OTHERS};
-use crate::data::fmt_tok;
+use crate::data::{fmt_tok, plain_plugins, Lists};
 use crate::db::{self, f, s, seen_since, SqlArg};
 use crate::ingest::known_agent_meta;
 use crate::prices::{price_f, price_of, qualify};
@@ -11,7 +11,7 @@ use crate::settings::{self, apply_items, in_apply};
 use crate::timeutil::{self, local, parse_date, total_seconds};
 use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub type Rec = Obj;
 
@@ -2659,6 +2659,212 @@ pub fn mcp_rec(
         out.push(rec);
     }
     Ok(out)
+}
+
+/// How long something has to be on offer before not using it means something.
+const UNUSED_DAYS: i64 = 14;
+
+/// Every request carries the name and description of each skill and agent: what the ones never called cost,
+/// and how to turn off each of them.
+pub fn unused_rec(
+    con: &rusqlite::Connection,
+    ctx: &Ctx,
+    app: &App,
+    agent: &str,
+    fx: &Obj,
+    lists: &Lists,
+) -> Result<Option<Rec>, String> {
+    let claude = agent == "claude";
+    let sessions = i_of(fx, "listed");
+    if sessions < 3 {
+        return Ok(None);
+    }
+    let rows = db::q(con, "SELECT kind, name FROM used WHERE src=?", &[s(agent)])?;
+    let used: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (str_of(r, "kind"), str_of(r, "name")))
+        .collect();
+    // the prefix is optional when it is typed
+    let short = |name: &str| name.rsplit(':').next().unwrap_or(name).to_lowercase();
+    let calls: HashSet<(&str, String)> = used.iter().map(|(k, n)| (k.as_str(), short(n))).collect();
+    let is_used = |kind: &str, name: &str| calls.contains(&(kind, short(name)));
+
+    // a plugin is turned off whole: using anything of it keeps the rest
+    let mut plugins = if claude {
+        plain_plugins(app)
+    } else {
+        HashSet::new()
+    };
+    for (kind, name) in used.iter().chain(lists.keys()) {
+        if let Some((plugin, _)) = name.split_once(':').filter(|_| is_used(kind, name)) {
+            plugins.remove(plugin);
+        }
+    }
+    if !plugins.is_empty() {
+        for r in db::q(
+            con,
+            "SELECT DISTINCT name FROM tools WHERE name LIKE 'mcp\\_\\_plugin\\_%' ESCAPE '\\'",
+            &[],
+        )? {
+            let tool = str_of(&r, "name");
+            plugins.retain(|p| !tool.starts_with(&format!("mcp__plugin_{p}_")));
+        }
+    }
+
+    // what the last sessions still load, if it is not new. Opening the lists of thousands of sessions
+    // takes long: the ones just before that date are enough
+    let old = timeutil::today_local() - chrono::Duration::days(UNUSED_DAYS);
+    let rows = db::q(
+        con,
+        "SELECT kind, key name FROM (SELECT kind, ts, names, \
+         ROW_NUMBER() OVER (PARTITION BY kind ORDER BY ts DESC) n, \
+         ROW_NUMBER() OVER (PARTITION BY kind, ts < ?2 ORDER BY ts DESC) before FROM startup \
+         WHERE src=?1 AND kind IN ('skills', 'agents')), json_each(names) \
+         WHERE n <= 5 OR (ts < ?2 AND before <= 50) \
+         GROUP BY kind, key HAVING MIN(n) <= 5 AND MIN(ts) < ?2",
+        &[s(agent), s(&old.format("%Y-%m-%d").to_string())],
+    )?;
+    let settled: HashSet<(String, String)> = rows
+        .iter()
+        .map(|r| (str_of(r, "kind"), str_of(r, "name")))
+        .collect();
+
+    // how it is turned off, and its name -> tokens per session
+    let mut off: BTreeMap<(&str, &str), f64> = BTreeMap::new();
+    let (mut skills, mut agents, mut cost) = (0, 0, 0.0);
+    for (item, (tokens, _, price)) in lists {
+        let (kind, name) = (item.0.as_str(), item.1.as_str());
+        if is_used(kind, name) || !settled.contains(item) {
+            continue;
+        }
+        let key = match name.split_once(':') {
+            Some(("anthropic-skills", skill)) if claude => ("claude.ai", skill),
+            Some((plugin, _)) if plugins.contains(plugin) => ("plugin", plugin),
+            // from an MCP server, or from a plugin that is not turned on here
+            Some(_) if claude => continue,
+            _ => (kind, name),
+        };
+        *off.entry(key).or_default() += tokens / sessions as f64;
+        cost += price;
+        if kind == "skills" {
+            skills += 1;
+        } else {
+            agents += 1;
+        }
+    }
+    let tokens: f64 = off.values().sum();
+    if tokens < 2000.0 {
+        return Ok(None);
+    }
+
+    let count = |and: &str, an_agent: &str| match (skills, agents) {
+        (n, 0) => format!("{n} skill(s)"),
+        (0, n) => format!("{n} {an_agent}"),
+        (n, m) => format!("{n} skill(s) {and} {m} {an_agent}"),
+    };
+    let (what_en, what_es) = (count("and", "agent(s)"), count("y", "agente(s)"));
+    let mut top: Vec<_> = off.iter().collect();
+    top.sort_by(|a, b| b.1.total_cmp(a.1));
+    let top: Vec<String> = top
+        .iter()
+        .take(5)
+        .map(|((way, name), n)| {
+            let plugin = if *way == "plugin" { "plugin " } else { "" };
+            format!("{plugin}{name} (~{})", fmt_tok(ctx, app, **n))
+        })
+        .collect();
+    let top = top.join(", ");
+    let first = db::q(
+        con,
+        "SELECT MIN(ts) ts FROM startup WHERE src=? AND kind IN ('skills', 'agents')",
+        &[s(agent)],
+    )?;
+    let since = first
+        .first()
+        .and_then(|r| local(&r["ts"]))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+
+    let names = |way: &str| -> String {
+        let of_way = off.keys().filter(|(w, _)| *w == way);
+        of_way.map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
+    };
+    let mut action: Vec<String> = Vec::new();
+    let mut prompt: Vec<String> = Vec::new();
+    let mut step = |way: &str, act: (&str, &str), ask: (&str, &str)| {
+        let list = names(way);
+        if !list.is_empty() {
+            action.push(ctx.tr(app, act.0, act.1).replace("{}", &list));
+            if !ask.0.is_empty() {
+                prompt.push(format!("{}: {list}.", ctx.tr(app, ask.0, ask.1)));
+            }
+        }
+    };
+    if claude {
+        step("plugin",
+            ("Turn off the plugins in /plugin > Installed.", "Desactiva los plugins en /plugin > Installed."),
+            ("Plugins to turn off in enabledPlugins of ~/.claude/settings.json, after checking what else each one brings",
+             "Plugins que desactivar en enabledPlugins de ~/.claude/settings.json, tras mirar qué más trae cada uno"));
+        step("skills",
+            ("Leave the skills that are not from a plugin only for when you type them: \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json (/skills does it for one project).",
+             "Deja las skills que no son de un plugin solo para cuando las escribas tú: \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json (/skills lo hace en un solo proyecto)."),
+            ("Skills to set to \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json (disable-model-invocation: true in the frontmatter if it is a file of ~/.claude/commands; leave the ones that belong to a project alone)",
+             "Skills que poner a \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json (disable-model-invocation: true en el frontmatter si es un fichero de ~/.claude/commands; las que sean de un proyecto no se tocan)"));
+        step("agents",
+            ("Move the agents out of ~/.claude/agents.", "Saca los agentes de ~/.claude/agents."),
+            ("Agents to move from ~/.claude/agents to a folder that is not loaded (leave the ones that belong to a project alone)",
+             "Agentes que mover de ~/.claude/agents a una carpeta que no se cargue (los que sean de un proyecto no se tocan)"));
+        step("claude.ai",
+            ("The ones from claude.ai ({}) are turned off there, in Customize > Skills. Some of Anthropic's always come: only syncClaudeAiSkills: false in ~/.claude/settings.json stops them, and it stops all of them.",
+             "Las de claude.ai ({}) se desactivan allí, en Customize > Skills. Algunas de Anthropic vienen siempre: solo las quita syncClaudeAiSkills: false en ~/.claude/settings.json, y las quita todas."),
+            ("", ""));
+    } else {
+        step("skills",
+            ("Turn them off in ~/.codex/config.toml: a [[skills.config]] entry with enabled = false for each one, or its whole plugin.",
+             "Desactívalas en ~/.codex/config.toml: una entrada [[skills.config]] con enabled = false por cada una, o su plugin entero."),
+            ("Skills to turn off in ~/.codex/config.toml, with a [[skills.config]] entry and enabled = false, or with their plugin if all of its skills are here (don't show or touch any other line of the file)",
+             "Skills que desactivar en ~/.codex/config.toml, con una entrada [[skills.config]] y enabled = false, o con su plugin si están aquí todas las suyas (no enseñes ni toques ninguna otra línea del fichero)"));
+    }
+    if !prompt.is_empty() {
+        prompt.insert(0, ctx.trf(app,
+            format!("I have not used any of these since {since}, and their descriptions go into every request. Propose how to stop loading them and show me the diff before saving."),
+            format!("No he usado nada de esto desde el {since}, y sus descripciones van en cada petición. Propón cómo dejar de cargarlo y enséñame el diff antes de guardar.")));
+    }
+    let title = ctx.trf(
+        app,
+        format!("Every session loads {what_en} you have never used"),
+        format!("Cada sesión carga {what_es} que nunca has usado"),
+    );
+    let money = ctx.money(app, cost, 2);
+    let size = fmt_tok(ctx, app, tokens);
+    let rec = match obj! {
+        "id" => val_s(if claude { "unused-skills" } else { "codex-unused-skills" }),
+        "title" => val_s(&if claude { title } else { format!("Codex: {title}") }),
+        "status" => val_s("todo"),
+        "impact" => val_f(cost),
+        "impact_note" => val_s(ctx.tr(app, "their share of the fixed cost of every session", "su parte del coste fijo de cada sesión")),
+        "confidence" => val_s(ctx.tr(app, "medium", "media")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("Every request carries the name and description of each skill and agent. Not one of these has been used since {since}: ~{size} tokens in each of {sessions} session(s), ~{money} in the period. The heaviest: {top}."),
+            format!("Cada petición lleva el nombre y la descripción de cada skill y agente. Estos no se han usado ni una vez desde el {since}: ~{size} tokens en cada una de {sessions} sesión(es), ~{money} en el periodo. Los que más ocupan: {top}."))),
+        "action" => val_s(&action.join(" ")),
+        "verify" => val_s(ctx.tr(app, "In new sessions, the fixed cost card shows skills and agents smaller.", "En las sesiones nuevas, la tarjeta de coste fijo muestra skills y agentes más pequeños.")),
+        "tradeoff" => val_s(if claude {
+            ctx.tr(app, "Claude stops picking them by itself: you have to type /name, or turn the plugin or the agent back on. An agent can count on one of these skills. If the descriptions were being cut to fit, the ones that stay grow back a little.",
+                "Claude deja de elegirlos por su cuenta: hay que escribir /nombre, o volver a activar el plugin o el agente. Un agente puede contar con una de estas skills. Si las descripciones se estaban recortando para caber, las que se quedan crecen un poco.")
+        } else {
+            ctx.tr(app, "Codex stops picking them by itself. If the descriptions were being cut to fit, the ones that stay grow back a little.",
+                "Codex deja de elegirlas por su cuenta. Si las descripciones se estaban recortando para caber, las que se quedan crecen un poco.")
+        }),
+        "metric" => val_i(round_int(tokens)),
+        "metric_label" => val_s(ctx.tr(app, "tokens per session", "tokens por sesión")),
+        "tools" => Value::Array(Vec::new()),
+        "prompt" => val_s(&prompt.join(" ")),
+    } {
+        Value::Object(m) => m,
+        _ => Obj::new(),
+    };
+    Ok(Some(rec))
 }
 
 // ---------------------------------------------------------------- dynamic findings

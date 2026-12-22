@@ -826,6 +826,54 @@ fn codex_skills_in_the_list_and_their_uses() {
 }
 
 #[test]
+fn codex_skills_never_used_get_their_own_card() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let day = |lines: Vec<String>, days: i64, id: &str| -> Vec<String> {
+        let (now, then) = (ts(0), ts(-days * 86_400));
+        lines
+            .iter()
+            .map(|l| {
+                l.replace(&now[..10], &then[..10])
+                    .replace(MAIN, id)
+                    .replace("resp_", &format!("{id}_"))
+                    // a list worth a card
+                    .replace("- pdf: ", &format!("- pdf: {}", "p".repeat(10_000)))
+            })
+            .collect()
+    };
+    for (i, days) in [20, 3, 2, 1].into_iter().enumerate() {
+        let id = format!("{}{i}", &MAIN[..MAIN.len() - 1]);
+        rollout(&env, &id, &day(loaded_session(), days, &id));
+    }
+    ingest(&app).unwrap();
+    for src in ["codex", ALL] {
+        let r = by_src(&app, 30, src);
+        let card = r["recs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "codex-unused-skills")
+            .unwrap_or_else(|| panic!("{src}: {:?}", card_ids(&r)));
+        let text = |k: &str| card[k].as_str().unwrap();
+        assert!(text("title").starts_with("Codex: "), "{}", text("title"));
+        assert!(text("title").contains("2 skill(s)"), "{}", text("title"));
+        assert!(
+            text("prompt").contains(": pdf, team:ship."),
+            "{}",
+            text("prompt")
+        );
+        let all = card.to_string();
+        assert!(
+            all.contains("[[skills.config]]") && !all.contains(".claude"),
+            "{all}"
+        );
+    }
+    assert!(!card_ids(&by_src(&app, 30, "claude")).contains(&"codex-unused-skills".to_string()));
+}
+
+#[test]
 fn the_weekly_summary_takes_the_fixed_cost_from_claude_only() {
     let _g = lock();
     let env = Env::new();
