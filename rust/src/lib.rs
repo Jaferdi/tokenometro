@@ -1,11 +1,13 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod background;
+pub mod codex;
 pub mod config;
 pub mod data;
 pub mod db;
 pub mod demo;
 pub mod ingest;
 pub mod install;
+pub mod opencode;
 pub mod paths;
 pub mod prices;
 pub mod pyfmt;

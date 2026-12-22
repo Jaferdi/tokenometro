@@ -1,7 +1,7 @@
 //! Files written by the tracker: report (CSV/JSON), digest (Markdown/JSON), the weekly digest and improvements files.
 use crate::obj;
 
-use crate::config::{short_path, App, Ctx, ALL, OTHERS};
+use crate::config::{short_path, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::data::{branches, fixed_cost, fmt_tok, recs_file_path};
 use crate::db::{self, s, SqlArg};
 use crate::paths::{self, join};
@@ -76,33 +76,46 @@ pub fn report(
     client: &str,
     as_json: bool,
 ) -> Result<String, String> {
+    report_by(app, ctx, month, by, client, as_json, ALL)
+}
+
+/// Same report for one agent (one of `SOURCES`); any other `src` means all of them.
+pub fn report_by(
+    app: &App,
+    ctx: &Ctx,
+    month: &str,
+    by: &str,
+    client: &str,
+    as_json: bool,
+    src: &str,
+) -> Result<String, String> {
     let con = db::connect(app)?;
     let prices = load_prices(&app.paths);
     let c_expr = cost_expr(&prices);
     let mut w = "substr(m.day,1,7) = ?".to_string();
-    let mut a: Vec<SqlArg> = vec![s(month)];
+    // the first month is for the messages subquery, the second for the WHERE
+    let mut args: Vec<SqlArg> = vec![s(month), s(month)];
     if client != ALL {
         w += " AND m.client = ?";
-        a.push(s(client));
+        args.push(s(client));
+    }
+    let one_agent = SOURCES.contains(&src);
+    if one_agent {
+        w += " AND m.src = ?";
+        args.push(s(src));
     }
     let (rows, head): (Vec<Obj>, Vec<&str>) = if by == "client" {
-        let mut args: Vec<SqlArg> = vec![s(month), s(month)];
-        if client != ALL {
-            args.push(s(client));
-        }
         let sql = format!(
-            "SELECT m.client, COUNT(DISTINCT m.session) sessions, (SELECT COUNT(*) FROM prompts p WHERE substr(p.day,1,7)=? AND p.client=m.client) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost FROM msgs m WHERE {} GROUP BY m.client ORDER BY cost DESC",
-            c_expr, w
+            "SELECT m.client, COUNT(DISTINCT m.session) sessions, (SELECT COUNT(*) FROM prompts p WHERE substr(p.day,1,7)=? AND p.client=m.client{}) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost FROM msgs m WHERE {} GROUP BY m.client ORDER BY cost DESC",
+            if one_agent { " AND p.src=m.src" } else { "" },
+            c_expr,
+            w
         );
         let rows = db::q(&con, &sql, &args)?;
         (rows, vec!["client", "sessions", "messages"])
     } else {
-        let mut args: Vec<SqlArg> = vec![s(month), s(month)];
-        if client != ALL {
-            args.push(s(client));
-        }
         let sql = format!(
-            "SELECT m.client, MIN(m.day) date, m.session, COALESCE(t.title,'') title, MIN(m.project) project, COALESCE(MAX(m.branch),'') branch, GROUP_CONCAT(DISTINCT m.model) models, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND substr(p.day,1,7)=?) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY m.client, date",
+            "SELECT m.client, MIN(m.day) date, m.session, COALESCE(t.title,'') title, MIN(m.project) project, COALESCE(MAX(m.branch),'') branch, GROUP_CONCAT(DISTINCT m.model) models, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND substr(p.day,1,7)=?) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost, MIN(m.src) agent FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY m.client, date",
             c_expr, w
         );
         let rows = db::q(&con, &sql, &args)?;
@@ -113,7 +126,6 @@ pub fn report(
             ],
         )
     };
-    let _ = &a;
     let rate = currency_cfg(&app.paths).0;
     let eur = ctx.currency(app).code == "EUR" && rate > 0.0;
     if as_json {
@@ -157,6 +169,7 @@ pub fn report(
             "month" => val_s(month),
             "by" => val_s(by),
             "client" => if client == ALL { Value::Null } else { val_s(client) },
+            "agent" => if one_agent { val_s(src) } else { Value::Null },
             "rows" => Value::Array(out_rows),
         };
         return Ok(format!("{}\n", dumps_indent(&payload, 2, false)));
@@ -175,6 +188,9 @@ pub fn report(
     );
     if eur {
         header.push("cost_eur".to_string());
+    }
+    if by != "client" {
+        header.push("agent".to_string());
     }
     let mut out = csv_row(&header);
     for mut r in rows {
@@ -211,6 +227,9 @@ pub fn report(
                 Some(c) => py_float_repr(round_n(c * rate, 4)),
                 None => "0.0".to_string(),
             });
+        }
+        if by != "client" {
+            fields.push(csv_cell_text(r.get("agent").unwrap_or(&Value::Null)));
         }
         out.push_str(&csv_row(&fields));
     }
@@ -280,7 +299,9 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
     )?;
     let mut br = branches(&con, ctx, app, w, &a, &c_expr)?;
     br.truncate(5);
-    let fx = fixed_cost(&con, ctx, app, w, &a, &t, f_of(&now_, "c"))?;
+    // measured on Claude's captured requests; other agents would skew the average, as in the dashboard
+    let wc = format!("{} AND src = 'claude'", w);
+    let fx = fixed_cost(&con, ctx, app, &wc, &a, &t, f_of(&now_, "c"))?;
     let hist_rows = db::q(
         &con,
         "SELECT day, id, status, impact FROM recs_hist WHERE day <= ? ORDER BY day",

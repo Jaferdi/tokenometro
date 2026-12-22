@@ -51,8 +51,11 @@ fn demo_setup() -> (Env, App) {
 #[test]
 fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     let _g = lock();
-    // demo.py is not migrated (section 1); this is the same environment contract the comparison harness builds.
     std::env::set_var("CLAUDE_CONFIG_DIR", "/real/claude");
+    std::env::set_var("CODEX_HOME", "/real/codex");
+    std::env::set_var("XDG_DATA_HOME", "/real/data");
+    std::env::set_var("XDG_CONFIG_HOME", "/real/config");
+    std::env::set_var("OPENCODE_DB", "/real/opencode.db");
     std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
     std::env::set_var("WSL_INTEROP", "/run/WSL/1");
     std::env::set_var("TOKENOMETRO_AUTO_APPLY", "1");
@@ -60,6 +63,10 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     for k in [
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "OPENCODE_DB",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "TOKENOMETRO_AUTO_APPLY",
@@ -85,6 +92,10 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     );
     for k in [
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "OPENCODE_DB",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "TOKENOMETRO_AUTO_APPLY",
@@ -93,6 +104,10 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     }
     for k in [
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "OPENCODE_DB",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "TOKENOMETRO_AUTO_APPLY",
@@ -639,6 +654,10 @@ fn run_installer(
     cmd.env_remove("TOKENOMETRO_HOME")
         .env_remove("TOKENOMETRO_AUTO_APPLY")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("OPENCODE_DB")
         .env("HOME", &env.home)
         .env("USERPROFILE", &env.home)
         .env("LOCALAPPDATA", &env.localappdata)
@@ -714,6 +733,66 @@ fn test_install_replaces_old_hooks_and_uninstall_cleans_up() {
     let (rc, _, err) = uninstall_run(&src, &env);
     assert_eq!(rc, 0, "{}", err);
     assert_eq!(hooks_of(&env), vec!["echo mine"]);
+}
+
+#[test]
+fn test_install_from_a_lone_executable_brings_its_prices() {
+    let _g = lock();
+    let env = installer_env();
+    let src = paths::join(&env.tmp.path().to_string_lossy(), "lone");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy(bin_path(), paths::join(&src, &start::exe_name())).unwrap();
+    let dest = paths::data_dir();
+    env.assert_safe_dest("install dest", &dest);
+    std::fs::create_dir_all(&dest).unwrap();
+    let mine = r#"{"claude-opus-5-5": {"input": 4.5}}"#;
+    std::fs::write(paths::join(&dest, "prices.json"), "{}").unwrap();
+    std::fs::write(paths::join(&dest, "prices.local.json"), mine).unwrap();
+    let (rc, _, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    assert_eq!(
+        std::fs::read_to_string(paths::join(&dest, "prices.json")).unwrap(),
+        std::fs::read_to_string(paths::join(&repo_root(), "prices.json")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(paths::join(&dest, "prices.local.json")).unwrap(),
+        mine
+    );
+}
+
+#[test]
+fn test_install_replaces_the_hooks_of_the_rust_executable() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    std::fs::write(
+        env.settings(),
+        json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" start"}]},
+            {"hooks": [{"type": "command", "command": "\"C:/Users/x/AppData/tokenometro/tokenometro.exe\" start --port 7999"}]},
+            {"hooks": [{"type": "command", "command": "echo tokenometro starts"}]}]},
+            "statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}})
+        .to_string(),
+    )
+    .unwrap();
+    let (rc, _, err) = install_run(&src, &env, &["--statusline"]);
+    assert_eq!(rc, 0, "{}", err);
+    let hooks = hooks_of(&env);
+    assert_eq!(hooks.len(), 2, "{:?}", hooks);
+    assert!(hooks.iter().any(|h| h == "echo tokenometro starts"));
+    assert!(hooks
+        .iter()
+        .any(|h| install::is_ours_command(h) && h.contains("--port 7998")));
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    let cmd = s["statusLine"]["command"].as_str().unwrap();
+    assert!(
+        install::is_ours_command(cmd) && cmd.contains("statusline"),
+        "{}",
+        cmd
+    );
+    let (rc, _, err) = uninstall_run(&src, &env);
+    assert_eq!(rc, 0, "{}", err);
+    assert_eq!(hooks_of(&env), ["echo tokenometro starts"]);
 }
 
 #[test]
@@ -961,6 +1040,10 @@ fn test_plugin_start_brings_the_server_back_when_the_update_fails() {
             .env_remove("TOKENOMETRO_HOME")
             .env_remove("TOKENOMETRO_NO_START")
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("OPENCODE_DB")
             .env("HOME", &env.home)
             .env("USERPROFILE", &env.home)
             .env("LOCALAPPDATA", &env.localappdata)

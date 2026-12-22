@@ -11,6 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const ALL: &str = "all";
+/// The agents a report can be narrowed to.
+pub const SOURCES: [&str; 3] = ["claude", "codex", "opencode"];
+
+pub fn agent_name(src: &str) -> &'static str {
+    match src {
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        _ => "Claude Code",
+    }
+}
+
 pub const OTHERS: &str = "otros";
 
 #[derive(Clone, Debug)]

@@ -1,4 +1,4 @@
-//! SQLite connection, schema, migrations and the q() helper. The SQL text is copied literally from tracker.py.
+//! SQLite connection, schema, migrations and the q() helper.
 
 use crate::config::App;
 use crate::pyfmt::{val_i, val_s, Obj};
@@ -223,8 +223,20 @@ pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
         con.execute("UPDATE files SET offset=0", [])
             .map_err(err_str)?;
     }
+    for tb in ["msgs", "tools", "prompts"] {
+        if !table_columns(con, tb)?.iter().any(|c| c == "src") {
+            // which agent wrote it
+            con.execute(
+                &format!("ALTER TABLE {tb} ADD COLUMN src TEXT NOT NULL DEFAULT 'claude'"),
+                [],
+            )
+            .map_err(err_str)?;
+        }
+    }
     con.execute_batch(
         r#"
+        CREATE INDEX IF NOT EXISTS i_msgs_src ON msgs(src);
+        CREATE TABLE IF NOT EXISTS codex_files(path TEXT PRIMARY KEY, state TEXT);
         CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY, at TEXT, day TEXT, prev TEXT, backup TEXT);
         CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts TEXT);
         CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, day TEXT, impact REAL);

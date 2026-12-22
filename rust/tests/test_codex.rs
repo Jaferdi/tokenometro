@@ -1,0 +1,692 @@
+mod support;
+
+use chrono::{Duration, NaiveDate, Utc};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use support::*;
+use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::data::{data_by, year_by, year_card};
+use tokenometro::db;
+use tokenometro::ingest::ingest;
+use tokenometro::paths;
+use tokenometro::prices::{cost_expr, load_prices, unpriced_indices};
+use tokenometro::pyfmt::Obj;
+use tokenometro::reports::{digest, report_by};
+
+const MAIN: &str = "0000aaaa-0000-7000-8000-000000000001";
+const SUB: &str = "0000aaaa-0000-7000-8000-000000000002";
+const CLAUDE_A: &str = "11111111-1111-4111-a111-111111111111";
+const CLAUDE_B: &str = "22222222-2222-4222-a222-222222222222";
+
+fn ts(s: i64) -> String {
+    (Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap() + Duration::seconds(s))
+        .format("%Y-%m-%dT%H:%M:%S.000Z")
+        .to_string()
+}
+
+fn usage(inp: i64, cached: i64, out: i64, reasoning: i64) -> Value {
+    json!({"input_tokens": inp, "cached_input_tokens": cached, "cache_write_input_tokens": 0,
+        "output_tokens": out, "reasoning_output_tokens": reasoning, "total_tokens": inp + out})
+}
+
+fn line(s: i64, kind: &str, payload: Value) -> String {
+    json!({"timestamp": ts(s), "type": kind, "payload": payload}).to_string()
+}
+
+fn count(s: i64, total: Value, last: Value) -> String {
+    line(
+        s,
+        "event_msg",
+        json!({"type": "token_count", "info": {"total_token_usage": total, "last_token_usage": last}}),
+    )
+}
+
+fn message(s: i64, text: &str) -> String {
+    line(
+        s,
+        "response_item",
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}),
+    )
+}
+
+fn response(s: i64, thread: &str, id: &str, usage: Value) -> String {
+    line(
+        s,
+        "token_usage_record",
+        json!({"thread_id": thread, "session_id": MAIN, "turn_id": "t1", "response_id": id, "usage": usage}),
+    )
+}
+
+fn main_session() -> Vec<String> {
+    vec![
+        line(
+            0,
+            "session_meta",
+            json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo",
+                "originator": "codex_work_desktop", "git": {"branch": "feature/ABC-7"}}),
+        ),
+        line(
+            1,
+            "turn_context",
+            json!({"turn_id": "t1", "cwd": "/work/demo", "model": "gpt-9"}),
+        ),
+        message(
+            2,
+            "<environment_context><cwd>/work/demo</cwd></environment_context>",
+        ),
+        message(3, "fix the login form"),
+        line(
+            4,
+            "response_item",
+            json!({"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "git status --short"}),
+        ),
+        line(
+            5,
+            "response_item",
+            json!({"type": "custom_tool_call_output", "call_id": "call_1",
+                "output": [{"type": "input_text", "text": "M login.py"}]}),
+        ),
+        response(6, MAIN, "resp_1", usage(1000, 600, 50, 20)),
+        count(6, usage(1000, 600, 50, 0), usage(1000, 600, 50, 0)),
+        response(7, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
+    ]
+}
+
+fn write_lines(path: &Path, lines: &[String]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(path, text).unwrap();
+}
+
+fn append(path: &Path, lines: &[String]) {
+    let mut text = std::fs::read_to_string(path).unwrap();
+    text.push_str(&lines.join("\n"));
+    text.push('\n');
+    std::fs::write(path, text).unwrap();
+}
+
+fn rollout(env: &Env, name: &str, lines: &[String]) -> PathBuf {
+    let path = Path::new(&env.home)
+        .join(".codex/sessions")
+        .join(Utc::now().format("%Y/%m/%d").to_string())
+        .join(format!("rollout-{}.jsonl", name));
+    write_lines(&path, lines);
+    path
+}
+
+fn rows(app: &App, sql: &str) -> Value {
+    let con = db::connect(app).unwrap();
+    db::q(&con, sql, &[])
+        .unwrap()
+        .into_iter()
+        .map(|r| Value::Array(r.into_iter().map(|(_, v)| v).collect()))
+        .collect()
+}
+
+fn by_src(app: &App, days: i64, src: &str) -> Obj {
+    data_by(app, &Ctx::new(), days, ALL, &app.cut_default, src).unwrap()
+}
+
+fn card_ids(r: &Obj) -> Vec<String> {
+    r["recs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const RESPONSES: &str = "SELECT id, session, model FROM msgs ORDER BY id";
+
+fn both_responses() -> Value {
+    json!([["resp_1", MAIN, "gpt-9"], ["resp_2", MAIN, "gpt-9"]])
+}
+
+#[test]
+fn reads_each_response_once() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    write_lines(
+        &Path::new(&env.home).join(".codex/session_index.jsonl"),
+        &[json!({"id": MAIN, "thread_name": "Fix the login"}).to_string()],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT id, session, model, inp, cr, out, think, sidechain, src, branch FROM msgs ORDER BY id"
+        ),
+        json!([
+            ["resp_1", MAIN, "gpt-9", 400, 600, 50, 20, 0, "codex", "feature/ABC-7"],
+            ["resp_2", MAIN, "gpt-9", 500, 1500, 100, 0, 0, "codex", "feature/ABC-7"]
+        ])
+    );
+    // the injected environment context is not a message of the user
+    assert_eq!(
+        rows(&app, "SELECT chars, src FROM prompts"),
+        json!([["fix the login form".len(), "codex"]])
+    );
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT name, msg_id, result_chars, input_head, src FROM tools"
+        ),
+        json!([[
+            "exec",
+            "resp_1",
+            "M login.py".len(),
+            "git status --short",
+            "codex"
+        ]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT title FROM titles"),
+        json!([["Fix the login"]])
+    );
+    assert_eq!(ingest(&app).unwrap(), 0);
+}
+
+#[test]
+fn cached_input_is_not_charged_twice() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    std::fs::write(
+        env.app_path("prices.json"),
+        json!({"gpt-9": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write_5m": 2, "cache_write_1h": 2}})
+            .to_string(),
+    )
+    .unwrap();
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    let sql = format!(
+        "SELECT SUM({}) FROM msgs",
+        cost_expr(&load_prices(&app.paths))
+    );
+    let cost = rows(&app, &sql)[0][0].as_f64().unwrap();
+    let expected = (900.0 * 2.0 + 2100.0 * 0.2 + 150.0 * 10.0) / 1e6;
+    assert!((cost - expected).abs() < 1e-12, "{} {}", cost, expected);
+}
+
+#[test]
+fn a_thread_read_in_two_passes_keeps_model_and_session() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = main_session();
+    let path = rollout(&env, "main", &lines[..7]);
+    ingest(&app).unwrap();
+    append(&path, &lines[7..]);
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, RESPONSES), both_responses());
+}
+
+#[test]
+fn duplicate_records_count_once() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = main_session();
+    lines.push(lines[6].clone());
+    lines.push(lines[8].clone());
+    rollout(&env, "main", &lines);
+    rollout(&env, "copy", &main_session());
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, RESPONSES), both_responses());
+    assert_eq!(rows(&app, "SELECT COUNT(*) FROM prompts"), json!([[1]]));
+    assert_eq!(rows(&app, "SELECT COUNT(*) FROM tools"), json!([[1]]));
+}
+
+#[test]
+fn the_automatic_review_hangs_from_its_session() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    rollout(
+        &env,
+        "review",
+        &[
+            line(
+                10,
+                "session_meta",
+                json!({"id": SUB, "session_id": MAIN, "parent_thread_id": MAIN,
+                    "cwd": "/work/demo", "thread_source": "guardian_review"}),
+            ),
+            line(
+                11,
+                "turn_context",
+                json!({"turn_id": "t9", "model": "codex-auto-review"}),
+            ),
+            count(11, usage(3000, 2100, 150, 0), usage(2000, 1500, 100, 0)),
+            message(12, "review this command"),
+            response(13, SUB, "resp_9", usage(800, 0, 10, 0)),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT session, sidechain, agent, model FROM msgs WHERE id NOT IN ('resp_1','resp_2')"
+        ),
+        json!([[MAIN, 1, SUB, "codex-auto-review"]])
+    );
+    // the review request is not a message of the user
+    assert_eq!(rows(&app, "SELECT COUNT(*) FROM prompts"), json!([[1]]));
+}
+
+#[test]
+fn older_rollouts_use_the_running_counts() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let first = || usage(1000, 600, 50, 0);
+    rollout(
+        &env,
+        "old",
+        &[
+            line(0, "session_meta", json!({"id": MAIN, "cwd": "/work/demo"})),
+            line(1, "turn_context", json!({"model": "gpt-9"})),
+            count(2, first(), first()),
+            count(3, first(), first()),
+            count(4, usage(3000, 2100, 150, 0), usage(2000, 1500, 100, 0)),
+            line(5, "event_msg", json!({"type": "token_count", "info": null})),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT inp, cr, out FROM msgs ORDER BY ts"),
+        json!([[400, 600, 50], [500, 1500, 100]])
+    );
+}
+
+#[test]
+fn a_record_that_arrives_later_replaces_its_running_count() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = main_session();
+    let mut start = lines[..6].to_vec();
+    start.push(count(5, usage(1000, 600, 50, 0), usage(1000, 600, 50, 0)));
+    let path = rollout(&env, "main", &start);
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, "SELECT COUNT(*) FROM msgs"), json!([[1]]));
+    append(&path, &lines[6..]);
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, RESPONSES), both_responses());
+}
+
+#[test]
+fn a_fork_that_replays_its_parent_adds_nothing() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    rollout(
+        &env,
+        "sub",
+        &[
+            line(
+                10,
+                "session_meta",
+                json!({"id": SUB, "session_id": MAIN, "parent_thread_id": MAIN}),
+            ),
+            response(11, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, sidechain FROM msgs ORDER BY id"),
+        json!([["resp_1", 0], ["resp_2", 0]])
+    );
+}
+
+#[test]
+fn a_shell_command_list_reads_as_a_command() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = main_session();
+    let arguments = json!({"command": ["bash", "-lc", "git status"], "workdir": "/work"});
+    lines.insert(
+        6,
+        line(
+            5,
+            "response_item",
+            json!({"type": "function_call", "call_id": "call_2", "name": "shell",
+                "arguments": arguments.to_string()}),
+        ),
+    );
+    rollout(&env, "main", &lines);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT input_head FROM tools WHERE id='call_2'"),
+        json!([["bash -lc git status"]])
+    );
+}
+
+#[test]
+fn the_filter_separates_both_agents_everywhere() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let ctx = Ctx::new();
+    rollout(&env, "main", &main_session());
+    env.write("s.jsonl", &[rec(CLAUDE_A, &now_ts(0), "m1")]);
+    ingest(&app).unwrap();
+
+    let all = by_src(&app, 7, ALL);
+    let mut sources: Vec<&str> = all["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["src"].as_str().unwrap())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(sources, ["claude", "codex"]);
+    assert_eq!(all["kpi_range"]["sessions"], 2);
+
+    let codex = by_src(&app, 7, "codex");
+    assert_eq!(codex["kpi_range"]["sessions"], 1);
+    let sessions = codex["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session"], MAIN);
+    let ids = card_ids(&codex);
+    assert!(
+        !ids.is_empty() && ids.iter().all(|x| x.starts_with("codex-")),
+        "{:?}",
+        ids
+    );
+
+    let claude = by_src(&app, 7, "claude");
+    assert_eq!(claude["kpi_range"]["turns"], 1);
+    assert!(!card_ids(&claude).iter().any(|x| x.starts_with("codex-")));
+    assert_eq!(by_src(&app, 7, "nope")["src"], ALL);
+
+    let today: NaiveDate = Utc::now().date_naive();
+    let year = |src| Value::Object(year_by(&app, &ctx, ALL, today, src).unwrap());
+    assert_ne!(year("claude"), year("codex"));
+    let mut both: Vec<Value> = year_card(&app, &ctx, today).unwrap()["sources"]
+        .as_array()
+        .unwrap()
+        .clone();
+    both.sort_by_key(|x| x.to_string());
+    assert_eq!(both, [json!("claude"), json!("codex")]);
+
+    let month = Utc::now().format("%Y-%m").to_string();
+    let text = report_by(&app, &ctx, &month, "session", ALL, true, "codex").unwrap();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    let found = r["rows"].as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["session"], MAIN);
+    assert_eq!(found[0]["agent"], "codex");
+    assert_eq!(found[0]["messages"], 1);
+    let csv = report_by(&app, &ctx, &month, "session", ALL, false, ALL).unwrap();
+    let header: Vec<&str> = csv
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .unwrap()
+        .split([',', ';'])
+        .collect();
+    assert_eq!(
+        (header[0], *header.last().unwrap()),
+        ("client", "agent"),
+        "{:?}",
+        header
+    );
+}
+
+#[test]
+fn only_codex_gets_only_codex_cards() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    let r = by_src(&app, 7, ALL);
+    assert_eq!(r["sources"].as_array().unwrap().len(), 1);
+    let ids = card_ids(&r);
+    assert!(
+        !ids.is_empty() && ids.iter().all(|x| x.starts_with("codex-")),
+        "{:?}",
+        ids
+    );
+}
+
+#[test]
+fn a_machine_without_either_agent_still_answers() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    assert_eq!(ingest(&app).unwrap(), 0);
+    for src in [ALL, "claude", "codex"] {
+        let r = by_src(&app, 30, src);
+        assert_eq!(r["sources"], json!([]));
+        assert_eq!(r["sessions"], json!([]));
+    }
+    let today = Utc::now().date_naive();
+    year_by(&app, &Ctx::new(), ALL, today, ALL).unwrap();
+    year_card(&app, &Ctx::new(), today).unwrap();
+}
+
+#[test]
+fn cards_read_the_config_but_never_its_tables() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = main_session();
+    for i in 0..3 {
+        lines.push(line(
+            19,
+            "response_item",
+            json!({"type": "custom_tool_call", "call_id": format!("big_{}", i), "name": "exec", "input": "cat big"}),
+        ));
+        lines.push(line(
+            20 + i,
+            "response_item",
+            json!({"type": "custom_tool_call_output", "call_id": format!("big_{}", i),
+                "output": [{"type": "input_text", "text": "x".repeat(30000)}]}),
+        ));
+    }
+    lines.push(response(
+        30,
+        MAIN,
+        "resp_3",
+        usage(200_000, 190_000, 50_000, 45_000),
+    ));
+    rollout(&env, "main", &lines);
+    std::fs::write(
+        Path::new(&env.home).join(".codex/config.toml"),
+        "model = \"gpt-9\"\nmodel_reasoning_effort = \"high\"\n[mcp_servers.x.env]\nmodel_reasoning_effort = \"secret\"\n",
+    )
+    .unwrap();
+    ingest(&app).unwrap();
+    let r = by_src(&app, 7, "codex");
+    let card = |id: &str| {
+        r["recs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id)
+            .unwrap_or_else(|| panic!("no {} in {:?}", id, card_ids(&r)))
+    };
+    assert_eq!(card("codex-ctx")["status"], "todo");
+    assert_eq!(card("codex-tool-output")["metric"], 3);
+    let reasoning = card("codex-reasoning");
+    assert_eq!(reasoning["status"], "todo");
+    assert!(reasoning["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("model_reasoning_effort"));
+    assert_eq!(card("codex-cache")["status"], "ok");
+    assert!(!card_ids(&r).contains(&"codex-reviews".to_string()));
+    let all = r["recs"].to_string();
+    assert!(all.contains("high") && !all.contains("secret"));
+}
+
+#[test]
+fn wsl_reads_the_windows_folder_only_when_there_is_one() {
+    let _g = lock();
+    let env = Env::new();
+    let root = env.tmp.path().join("mnt");
+    let user = |u: &str| root.join("c").join("Users").join(u).join(".codex");
+    let found = || paths::windows_homes_from_wsl(&root.to_string_lossy(), ".codex", "sessions");
+    std::fs::create_dir_all(user("ana").join("sessions")).unwrap();
+    std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
+    assert_eq!(found(), [user("ana").to_string_lossy()]);
+    std::fs::create_dir_all(user("luis").join("sessions")).unwrap();
+    assert!(found().is_empty());
+}
+
+#[test]
+fn only_officially_published_prices() {
+    let _g = lock();
+    let env = Env::new();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../prices.json"),
+        env.app_path("prices.json"),
+    )
+    .unwrap();
+    let app = App::new();
+    let models: Vec<Obj> = ["gpt-5.6-terra", "gpt-5.3-codex", "gpt-5.5-pro"]
+        .iter()
+        .map(|m| {
+            json!({"model": m, "src": "codex"})
+                .as_object()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    assert_eq!(unpriced_indices(&models, &load_prices(&app.paths)), [2]);
+}
+
+#[test]
+fn a_database_from_before_codex_is_migrated() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("s.jsonl", &paused(CLAUDE_A, 1));
+    ingest(&app).unwrap();
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch(
+        "DROP INDEX i_msgs_src; ALTER TABLE msgs DROP COLUMN src; ALTER TABLE tools DROP COLUMN src;
+         ALTER TABLE prompts DROP COLUMN src; DROP TABLE codex_files;",
+    )
+    .unwrap();
+    drop(raw);
+    let app = App::new();
+    let sql = "SELECT src, COUNT(*) FROM msgs GROUP BY src ORDER BY src";
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, sql), json!([["claude", 2]]));
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, sql), json!([["claude", 2], ["codex", 2]]));
+}
+
+#[test]
+fn codex_never_changes_the_claude_figures() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &paused(CLAUDE_A, 5));
+    // different sizes: with a tie, the largest session depends on the index SQLite picks
+    env.write("b.jsonl", &paused_cw(CLAUDE_B, 1, 3_000_000));
+    ingest(&app).unwrap();
+    let before = by_src(&app, 30, "claude");
+    let unfiltered = by_src(&app, 30, ALL);
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    let after = by_src(&app, 30, "claude");
+    for key in ["kpi_range", "sessions", "models", "recs"] {
+        assert_eq!(before[key], unfiltered[key], "{}", key);
+        assert_eq!(before[key], after[key], "{}", key);
+    }
+    let cards: Value = by_src(&app, 30, ALL)["recs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| !x["id"].as_str().unwrap().starts_with("codex-"))
+        .cloned()
+        .collect();
+    assert_eq!(cards, before["recs"]);
+}
+
+#[test]
+fn the_report_command_rejects_an_unknown_agent() {
+    let _g = lock();
+    let _env = Env::new();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tokenometro"))
+        .args(["report", "--agent", "nope"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--agent"), "{}", text);
+}
+
+#[test]
+fn a_thread_resumed_on_a_newer_version_keeps_its_earlier_turns() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = main_session();
+    let turn = |s: i64| {
+        line(
+            s,
+            "turn_context",
+            json!({"cwd": "/work/demo", "model": "gpt-9"}),
+        )
+    };
+    let mut start = lines[..6].to_vec();
+    start.push(count(6, usage(100, 0, 10, 0), usage(100, 0, 10, 0)));
+    start.push(turn(7));
+    start.push(count(8, usage(300, 0, 30, 0), usage(200, 0, 20, 0)));
+    let path = rollout(&env, "main", &start);
+    ingest(&app).unwrap();
+    append(
+        &path,
+        &[
+            turn(9),
+            count(10, usage(600, 0, 60, 0), usage(300, 0, 30, 0)),
+            response(10, MAIN, "resp_1", usage(300, 0, 30, 0)),
+            response(11, MAIN, "resp_2", usage(400, 0, 40, 0)),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT inp, out FROM msgs ORDER BY ts, inp"),
+        json!([[100, 10], [200, 20], [300, 30], [400, 40]])
+    );
+}
+
+#[test]
+fn the_weekly_summary_takes_the_fixed_cost_from_claude_only() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("s.jsonl", &[rec(CLAUDE_A, &now_ts(0), "m1")]);
+    ingest(&app).unwrap();
+    db::exec(
+        &db::connect(&app).unwrap(),
+        "INSERT INTO shapes(session, ts, system_chars, parts) VALUES(?,?,?,?)",
+        &[db::s(CLAUDE_A), db::s(&now_ts(0)), db::i(400), db::s("{}")],
+    )
+    .unwrap();
+    let today = tokenometro::timeutil::today_local();
+    let monday = today - Duration::days(tokenometro::timeutil::weekday_mon0(today));
+    let fixed = || -> Value {
+        let text = digest(&app, &Ctx::new(), monday, true).unwrap();
+        let d: Value = serde_json::from_str(&text).unwrap();
+        json!([d["fixed_cost"]["tokens"], d["fixed_cost"]["cost_usd"]])
+    };
+    let claude = fixed();
+    assert!(claude[0].as_f64().unwrap() > 0.0);
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, "SELECT COUNT(*) FROM msgs"), json!([[3]]));
+    assert_eq!(fixed(), claude);
+}

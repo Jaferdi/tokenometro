@@ -74,9 +74,9 @@ fn name_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\A[A-Za-z0-9._:/@-]{1,80}\z").unwrap())
 }
 
-fn claude_regex() -> &'static Regex {
+fn model_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\Aclaude-[a-z0-9-]{1,60}\z").unwrap())
+    RE.get_or_init(|| Regex::new(r"\A[a-z0-9][a-z0-9.-]{0,63}\z").unwrap())
 }
 
 pub fn valid_prices(models: &Value) -> Obj {
@@ -84,7 +84,7 @@ pub fn valid_prices(models: &Value) -> Obj {
     let Value::Object(models) = models else {
         return out;
     };
-    let re = claude_regex();
+    let re = model_regex();
     for (k, v) in models {
         if !re.is_match(k) {
             continue;
@@ -128,13 +128,23 @@ pub fn py_float(v: &Value) -> Option<f64> {
     }
 }
 
-/// LiteLLM's Anthropic entries in our units (USD per million tokens). Missing cache prices follow Anthropic's rule.
+/// LiteLLM's Anthropic, OpenAI and OpenCode Go entries in our units (USD per million tokens). Missing cache prices
+/// follow each provider's rule: Anthropic reads at 0.1x, writes 5 minutes at 1.25x and 1 hour at 2x of input; OpenAI
+/// reads at 0.1x and charges nothing extra for writing, and OpenCode Go is taken the same way. A model that its maker
+/// also lists keeps the maker's price.
 pub fn from_litellm(raw: &Value) -> Obj {
     let mut out = Obj::new();
     let Value::Object(raw) = raw else { return out };
     for (k, v) in raw {
         let Value::Object(v) = v else { continue };
-        if v.get("litellm_provider").and_then(|x| x.as_str()) != Some("anthropic") {
+        let (name, w5, w1) = match v.get("litellm_provider").and_then(|x| x.as_str()) {
+            Some("anthropic") => (k.as_str(), 1.25, 2.0),
+            Some("openai") => (k.as_str(), 1.0, 1.0),
+            Some("opencode_go") => (k.strip_prefix("opencode_go/").unwrap_or(k), 1.0, 1.0),
+            _ => continue,
+        };
+        let maker = raw.get(name).and_then(|x| x.get("litellm_provider"));
+        if name != k && maker.is_some_and(|m| m == "anthropic" || m == "openai") {
             continue;
         }
         let inp_v = match v.get("input_cost_per_token") {
@@ -154,19 +164,19 @@ pub fn from_litellm(raw: &Value) -> Obj {
         };
         let get_or = |key: &str, default: f64| -> Option<f64> {
             match v.get(key) {
+                None | Some(Value::Null) => Some(default),
                 Some(x) => py_float(x),
-                None => Some(default),
             }
         };
         let cr = match get_or("cache_read_input_token_cost", inp / 1e7) {
             Some(x) => x * 1e6,
             None => continue,
         };
-        let cw5 = match get_or("cache_creation_input_token_cost", inp * 1.25 / 1e6) {
+        let cw5 = match get_or("cache_creation_input_token_cost", inp * w5 / 1e6) {
             Some(x) => x * 1e6,
             None => continue,
         };
-        let cw1h = match get_or("cache_creation_input_token_cost_above_1hr", inp * 2.0 / 1e6) {
+        let cw1h = match get_or("cache_creation_input_token_cost_above_1hr", inp * w1 / 1e6) {
             Some(x) => x * 1e6,
             None => continue,
         };
@@ -182,7 +192,7 @@ pub fn from_litellm(raw: &Value) -> Obj {
             let x = entry.get(f).and_then(|x| x.as_f64()).unwrap_or(0.0);
             rounded.insert(f.to_string(), val_f(round_n(x, 6)));
         }
-        out.insert(k.clone(), Value::Object(rounded));
+        out.insert(name.to_string(), Value::Object(rounded));
     }
     valid_prices(&Value::Object(out))
 }
