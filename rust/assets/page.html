@@ -244,6 +244,22 @@ dialog canvas{display:block;width:100%;height:auto;border-radius:10px;margin-top
 @media (max-width:389px){.nav a{font-size:12px;padding:3px 3px 0;gap:4px}
  .det :is(td,th):first-child{min-width:64px}}
 @media (pointer:coarse){button,select,input[type=date],input[type=month],.btn,.prefs>summary,.more>summary,details.rec>summary{min-height:44px}.ico,.prefs>summary,.pager button{width:44px}.leg .lg,.cards th .cell{min-height:38px}td button.cell{min-height:0}}
+/* the lists that drop down are drawn by the page where the browser lets it; elsewhere they stay the system's */
+@supports (appearance:base-select){select,::picker(select){appearance:base-select}
+ select,.ctl select{align-items:center;gap:10px;padding:0 13px 0 12px;background-image:none;white-space:nowrap;cursor:pointer}
+ select:open{border-color:var(--focus)}select>button{all:unset;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+ select::picker-icon{content:"";flex:none;width:6px;height:6px;margin-left:auto;border:solid var(--mut);border-width:0 1.8px 1.8px 0;transform:translateY(-2px) rotate(45deg)}
+ select:open::picker-icon{border-color:var(--focus);transform:translateY(1px) rotate(-135deg)}
+ ::picker(select){margin:6px 0;padding:6px;min-width:max(anchor-size(width),150px);max-width:min(320px,100vw - 24px);max-height:min(380px,70vh);background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgb(10 14 28/.22);scrollbar-width:thin}
+ option{display:flex;align-items:center;gap:14px;min-height:36px;padding:7px 10px;border-radius:8px;line-height:1.35;color:var(--mut);white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+ option:is(:checked,:hover,:focus-visible){color:var(--fg)}option:checked{font-weight:650}option:hover{background:var(--sunk);outline:2px solid transparent;outline-offset:-2px}option:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+ option::checkmark{content:"";order:1;flex:none;width:6px;height:11px;margin:0 4px 3px auto;border:solid var(--focus);border-width:0 2px 2px 0;transform:rotate(45deg)}
+ @media (min-width:721px){#days{min-width:92px}#client,#src{min-width:138px}}
+ @media (max-width:720px){.ctl select{gap:6px;padding:0 10px}}
+ @media (pointer:coarse){option{min-height:44px}}
+ @media (prefers-reduced-motion:no-preference){select::picker-icon{transition:transform .2s}
+  ::picker(select){opacity:0;transform:translateY(-6px);transition:opacity .14s,transform .18s var(--ease),overlay .14s allow-discrete,display .14s allow-discrete}::picker(select):popover-open{opacity:1;transform:none}
+  @starting-style{::picker(select):popover-open{opacity:0;transform:translateY(-6px)}}}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 @media (forced-colors:active){.hours i::before,.fill,.track,.mark,.bar,.sbar i,.stk i,.leg i,.sq i,.pair i,.amt i,.st::before,.auto input,.auto input::before,.dial path,.dial circle,svg rect{forced-color-adjust:none}}
 </style></head><body>
@@ -252,8 +268,8 @@ dialog canvas{display:block;width:100%;height:auto;border-radius:10px;margin-top
 <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#171C2E"/><path d="M6.5 21.5a9.5 9.5 0 0 1 19 0" fill="none" stroke="url(#arc)" stroke-width="4" stroke-linecap="round"/><path d="M14.6 20.4 21.4 13.6 17.4 22.6z" fill="#EEF1FF"/><circle cx="16" cy="21.5" r="2.2" fill="#EEF1FF"/></svg><h1 data-i18n="title">Tokenometro</h1></div>
 <nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections"><a href="#s-now" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a><a href="#s-evo" data-i18n="nav_evo">Trends</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a></nav>
 <div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
-<select id="client" data-i18n-aria="client" aria-label="Client"><option value="all" data-i18n="allclients">All clients</option></select>
-<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option></select></div>
+<select id="client" data-i18n-aria="client" aria-label="Client"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allclients">All clients</option></select>
+<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option></select></div>
 <div class="tools"><details class="prefs" id="prefs"><summary data-i18n-aria="prefs" data-i18n-title="prefs" aria-label="Preferences"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></summary><div class="pop">
 <label><span data-i18n="currency">Currency</span><select id="cur"><option value="EUR">€</option><option value="USD">$</option></select></label>
 <label><span data-i18n="language">Language</span><select id="lang"><option value="en">English</option><option value="es">Español</option></select></label>
@@ -372,7 +388,9 @@ function applyI18n(){document.documentElement.lang=LANG;document.title=t('title'
  document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.dataset.i18n));
  document.querySelectorAll('[data-i18n-aria]').forEach(e=>e.setAttribute('aria-label',t(e.dataset.i18nAria)));
  document.querySelectorAll('[data-i18n-title]').forEach(e=>e.title=t(e.dataset.i18nTitle));
- $('lang').value=LANG;const o=$('client').querySelector('[value=otros]');if(o)o.textContent=t('others')}
+ $('lang').value=LANG;const o=$('client').querySelector('[value=otros]');if(o)o.textContent=t('others');
+ // a closed list shows a copy of its option, taken when it was chosen: choosing it again brings the new language
+ document.querySelectorAll('selectedcontent').forEach(e=>{const s=e.closest('select');s.value=s.value})}
 const num=(v,d)=>(v||0).toLocaleString(LOC(),{minimumFractionDigits:d,maximumFractionDigits:d});
 const tok=n=>{n=n||0;return n>=999.95e6?num(n/1e9,1)+(LANG=='es'?'\u00a0mil\u00a0M':'B'):n>=999.5e3?num(n/1e6,1)+'M':n>=1e3?num(n/1e3,n<9950?1:0)+'K':Math.round(n)+''};
 let CUR={code:'USD',sym:'$',rate:1};
@@ -714,7 +732,7 @@ $('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete documen
 $('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;CURSEL=CUR_OF_LANG(LANG);
  try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();load()};
 ['days','client','src'].forEach(i=>$(i).onchange=load);let CUTT;$('cut').min='2020-01-01';$('cut').onchange=()=>{clearTimeout(CUTT);CUTT=setTimeout(()=>{CUTSET=!!$('cut').value;load()},700)};$('re').onclick=async()=>{const b=$('re');b.classList.add('busy');b.setAttribute('aria-label',t('refreshing'));try{await load()}finally{b.classList.remove('busy');b.setAttribute('aria-label',t('refresh'))}};
-{const p=$('prefs');addEventListener('click',e=>{if(!p.contains(e.target))p.open=false});p.addEventListener('keydown',e=>{if(e.key=='Escape'&&p.open){p.open=false;p.firstElementChild.focus()}})}
+{const p=$('prefs');addEventListener('click',e=>{if(!p.contains(e.target))p.open=false});p.addEventListener('keydown',e=>{if(e.key=='Escape'&&p.open&&!e.target.closest('option')){p.open=false;p.firstElementChild.focus()}})}
 applyI18n();odometer($('odo'),0);
 {const d=new Date();$('month').value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');$('month').max=$('month').value;$('month').onchange=csvLinks}
 fetch('/api/clients').then(r=>r.json()).then(cs=>cs.forEach(c=>$('client').insertAdjacentHTML('beforeend','<option value="'+esc(c)+'">'+esc(c)+'</option>'))).catch(()=>{}).then(()=>{applyI18n();load()});
