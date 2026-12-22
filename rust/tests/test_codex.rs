@@ -11,7 +11,7 @@ use tokenometro::ingest::ingest;
 use tokenometro::paths;
 use tokenometro::prices::{cost_expr, load_prices, unpriced_indices};
 use tokenometro::pyfmt::Obj;
-use tokenometro::reports::report_by;
+use tokenometro::reports::{digest, report_by};
 
 const MAIN: &str = "0000aaaa-0000-7000-8000-000000000001";
 const SUB: &str = "0000aaaa-0000-7000-8000-000000000002";
@@ -626,4 +626,67 @@ fn the_report_command_rejects_an_unknown_agent() {
     assert!(!out.status.success());
     let text = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("--agent"), "{}", text);
+}
+
+#[test]
+fn a_thread_resumed_on_a_newer_version_keeps_its_earlier_turns() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = main_session();
+    let turn = |s: i64| {
+        line(
+            s,
+            "turn_context",
+            json!({"cwd": "/work/demo", "model": "gpt-9"}),
+        )
+    };
+    let mut start = lines[..6].to_vec();
+    start.push(count(6, usage(100, 0, 10, 0), usage(100, 0, 10, 0)));
+    start.push(turn(7));
+    start.push(count(8, usage(300, 0, 30, 0), usage(200, 0, 20, 0)));
+    let path = rollout(&env, "main", &start);
+    ingest(&app).unwrap();
+    append(
+        &path,
+        &[
+            turn(9),
+            count(10, usage(600, 0, 60, 0), usage(300, 0, 30, 0)),
+            response(10, MAIN, "resp_1", usage(300, 0, 30, 0)),
+            response(11, MAIN, "resp_2", usage(400, 0, 40, 0)),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT inp, out FROM msgs ORDER BY ts, inp"),
+        json!([[100, 10], [200, 20], [300, 30], [400, 40]])
+    );
+}
+
+#[test]
+fn the_weekly_summary_takes_the_fixed_cost_from_claude_only() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("s.jsonl", &[rec(CLAUDE_A, &now_ts(0), "m1")]);
+    ingest(&app).unwrap();
+    db::exec(
+        &db::connect(&app).unwrap(),
+        "INSERT INTO shapes(session, ts, system_chars, parts) VALUES(?,?,?,?)",
+        &[db::s(CLAUDE_A), db::s(&now_ts(0)), db::i(400), db::s("{}")],
+    )
+    .unwrap();
+    let today = tokenometro::timeutil::today_local();
+    let monday = today - Duration::days(tokenometro::timeutil::weekday_mon0(today));
+    let fixed = || -> Value {
+        let text = digest(&app, &Ctx::new(), monday, true).unwrap();
+        let d: Value = serde_json::from_str(&text).unwrap();
+        json!([d["fixed_cost"]["tokens"], d["fixed_cost"]["cost_usd"]])
+    };
+    let claude = fixed();
+    assert!(claude[0].as_f64().unwrap() > 0.0);
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, "SELECT COUNT(*) FROM msgs"), json!([[3]]));
+    assert_eq!(fixed(), claude);
 }

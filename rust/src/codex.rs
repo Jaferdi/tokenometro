@@ -153,17 +153,16 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             let cwd = either(p.get("cwd"), st.get("cwd"));
             st.insert("model".into(), model);
             st.insert("cwd".into(), cwd);
+            st.remove("count");
         }
         "token_usage_record" => {
             let thread = thread_of(st);
             if !mode_rec {
-                // what token_count put in before the first record is counted again here
                 st.insert("mode".into(), json!("rec"));
-                db::exec(
-                    con,
-                    "DELETE FROM msgs WHERE id LIKE ? AND src='codex'",
-                    &[db::s(&format!("codex:{thread}:%"))],
-                )?;
+                // its token_count may come first; those of earlier turns have no record to replace them
+                if let Some(last) = st.remove("count") {
+                    db::exec(con, "DELETE FROM msgs WHERE id=?", &[db::from_json(&last)])?;
+                }
             }
             let u = either(p.get("usage"), p.get("turn_token_usage"));
             let mid = match p.get("response_id").filter(|v| py_truthy(v)) {
@@ -191,6 +190,7 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             let mid = format!("codex:{}:{}", thread_of(st), py_str_value(total));
             let last = info.and_then(|i| i.get("last_token_usage"));
             usage(con, app, st, &mid, &ts, last)?;
+            st.insert("count".into(), json!(mid));
         }
         "compacted" if !truthy(st.get("sub")) => {
             if let Some(lt) = local(&ts) {

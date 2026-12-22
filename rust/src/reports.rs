@@ -299,7 +299,9 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
     )?;
     let mut br = branches(&con, ctx, app, w, &a, &c_expr)?;
     br.truncate(5);
-    let fx = fixed_cost(&con, ctx, app, w, &a, &t, f_of(&now_, "c"))?;
+    // measured on Claude's captured requests; other agents would skew the average, as in the dashboard
+    let wc = format!("{} AND src = 'claude'", w);
+    let fx = fixed_cost(&con, ctx, app, &wc, &a, &t, f_of(&now_, "c"))?;
     let hist_rows = db::q(
         &con,
         "SELECT day, id, status, impact FROM recs_hist WHERE day <= ? ORDER BY day",
