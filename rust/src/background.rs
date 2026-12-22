@@ -100,10 +100,6 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
     }
     let mut c = small_json(std::path::Path::new(&app.paths.litellm_file));
     let checked = c.get("checked").and_then(num_f).unwrap_or(0.0);
-    if !force && db::_now_epoch() - checked < 86400.0 {
-        return;
-    }
-    c.insert("checked".to_string(), val_f(db::_now_epoch()));
     let used_rows = db::connect(app)
         .and_then(|con| db::q(&con, "SELECT DISTINCT model FROM msgs", &[]))
         .unwrap_or_default();
@@ -119,10 +115,19 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
         })
         .collect();
     let ours = prices::own_prices(&app.paths);
-    let need: Vec<Value> = prices::unpriced_indices(&used, &ours)
+    let mut need: Vec<Value> = prices::unpriced_indices(&used, &ours)
         .into_iter()
         .map(|i| used[i].get("model").cloned().unwrap_or(Value::Null))
         .collect();
+    need.sort_by_key(py_str_value);
+    // a model seen for the first time (the first Codex session…) does not wait for tomorrow's check
+    let asked = c.get("asked").and_then(Value::as_array);
+    let all_asked = need.iter().all(|m| asked.is_some_and(|a| a.contains(m)));
+    if !force && db::_now_epoch() - checked < 86400.0 && all_asked {
+        return;
+    }
+    c.insert("checked".to_string(), val_f(db::_now_epoch()));
+    c.insert("asked".to_string(), Value::Array(need.clone()));
     if need.is_empty() {
         c.insert("models".to_string(), Value::Object(Obj::new()));
     } else {

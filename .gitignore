@@ -7,10 +7,6 @@ tracker.log
 .unslop-anything/
 clients.json
 *.bak-*
-__pycache__/
-build/
-dist/
-*.egg-info/
 install.json
 rust/target/
 update.json

@@ -1,7 +1,7 @@
 use chrono::Duration;
 use std::io::Write;
 use std::sync::OnceLock;
-use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::config::{App, Ctx, ALL, SOURCES};
 use tokenometro::pyfmt::*;
 use tokenometro::timeutil::{parse_date, today_local, weekday_mon0};
 
@@ -9,7 +9,8 @@ const USAGE: &str = "usage: tokenometro <command> [options]
 
   serve                               ingest periodically and serve the dashboard
   ingest                              read new logs and print a short summary
-  report [YYYY-MM] [--by client] [--client NAME] [--cur EUR] [--json]   monthly CSV (or JSON) to stdout
+  report [YYYY-MM] [--by client] [--client NAME] [--agent claude|codex|opencode] [--cur EUR] [--json]
+                                      monthly CSV (or JSON) to stdout
   digest [YYYY-MM-DD] [--json]        weekly Markdown (or JSON) summary to stdout
   statusline [--tee]                  Claude Code statusLine
   start [--port N] [--restart] [--plugin]   SessionStart hook: start the dashboard in the background
@@ -163,17 +164,30 @@ fn main() {
                 });
             ctx.set_lang(&app.lang_default, &app);
             ctx.set_currency(&opt(&rest, "--cur", "").to_uppercase(), &app);
+            let src = opt(&rest, "--agent", ALL);
+            if src != ALL && !SOURCES.contains(&src) {
+                eprintln!(
+                    "{}",
+                    ctx.tr(
+                        &app,
+                        "--agent must be one of: claude, codex, opencode",
+                        "--agent tiene que ser uno de: claude, codex, opencode"
+                    )
+                );
+                std::process::exit(1);
+            }
             if let Err(e) = tokenometro::ingest::ingest(&app) {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }
-            match tokenometro::reports::report(
+            match tokenometro::reports::report_by(
                 &app,
                 &ctx,
                 &month,
                 opt(&rest, "--by", "session"),
                 opt(&rest, "--client", ALL),
                 rest.iter().any(|x| x == "--json"),
+                src,
             ) {
                 Ok(text) => {
                     let _ = std::io::stdout().write_all(text.as_bytes());

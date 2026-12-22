@@ -19,11 +19,6 @@ body:
     attributes:
       label: System
       options: [Linux, macOS, WSL, Windows, Other]
-  - type: input
-    id: python
-    attributes:
-      label: Python version
-      placeholder: python3 --version
   - type: textarea
     id: log
     attributes:

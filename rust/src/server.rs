@@ -1,4 +1,4 @@
-//! HTTP server: the exact local-only contract of tracker.py (127.0.0.1, Host check, page/API tokens, Origin check).
+//! HTTP server: local only (127.0.0.1, Host check, page/API tokens, Origin check).
 use crate::obj;
 
 use crate::config::{compare_digest, App, Ctx, ALL, OTHERS};
@@ -452,7 +452,9 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                 let mut ctx = Ctx::new();
                 ctx.set_currency(&qs_get(&qs, "cur", "").to_uppercase(), app);
                 ctx.set_lang(&qs_get(&qs, "lang", "").to_lowercase(), app);
-                let data = crate::data::data(app, &ctx, days, &client, &cut).map_err(fail)?;
+                let data =
+                    crate::data::data_by(app, &ctx, days, &client, &cut, &qs_get(&qs, "src", ALL))
+                        .map_err(fail)?;
                 let body = dumps_ascii(&Value::Object(data));
                 return Ok(Outcome::ok("application/json", body.into_bytes()));
             }
@@ -464,8 +466,14 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                 }
                 let mut ctx = Ctx::new();
                 ctx.set_currency(&qs_get(&qs, "cur", "").to_uppercase(), app);
-                let year = crate::data::year(app, &ctx, &client, crate::timeutil::today_local())
-                    .map_err(fail)?;
+                let year = crate::data::year_by(
+                    app,
+                    &ctx,
+                    &client,
+                    crate::timeutil::today_local(),
+                    &qs_get(&qs, "src", ALL),
+                )
+                .map_err(fail)?;
                 let body = dumps_ascii(&Value::Object(year));
                 return Ok(Outcome::ok("application/json", body.into_bytes()));
             }
@@ -480,7 +488,7 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
             if path == "/api/session" {
                 let qs = parse_qs(query);
                 let sid = qs_get(&qs, "id", "");
-                if !re_fullmatch(r"[0-9a-f-]{36}", &sid) {
+                if !re_fullmatch(r"[0-9a-f-]{36}|ses_[0-9A-Za-z]+", &sid) {
                     return Err(error_outcome(400, None, None));
                 }
                 let detail = crate::data::session_detail(app, &sid).map_err(fail)?;
@@ -509,7 +517,16 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                 let mut ctx = Ctx::new();
                 ctx.set_currency(&qs_get(&qs, "cur", "").to_uppercase(), app);
                 ctx.set_lang(&qs_get(&qs, "lang", "").to_lowercase(), app);
-                let text = reports::report(app, &ctx, &month, by, &client, false).map_err(fail)?;
+                let text = reports::report_by(
+                    app,
+                    &ctx,
+                    &month,
+                    by,
+                    &client,
+                    false,
+                    &qs_get(&qs, "src", ALL),
+                )
+                .map_err(fail)?;
                 let body = format!("\u{feff}{}", text).into_bytes();
                 let fname = format!(
                     "tokenometro-{}-{}.csv",

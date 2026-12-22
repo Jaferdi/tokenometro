@@ -1,7 +1,7 @@
 //! data(), pace, branches, fixed_cost, plan_info, insights, read_config, model_fit, session_detail.
 use crate::obj;
 
-use crate::config::{App, Ctx, ALL, OTHERS};
+use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
 use crate::ingest::{agent_meta, maybe_ingest};
 use crate::paths::{self, tenv, Paths};
@@ -154,7 +154,7 @@ pub fn pace(
                 &format!(
                     "SELECT m.session, t.title, SUM({}) cost FROM msgs m LEFT JOIN titles t ON t.session = m.session WHERE m.day = ?{} GROUP BY m.session ORDER BY cost DESC LIMIT 1",
                     c_expr.replace("model", "m.model"),
-                    cw_cond.replace("client", "m.client")
+                    cw_cond.replace("client", "m.client").replace("src", "m.src")
                 ),
                 &ta,
             )?;
@@ -1408,7 +1408,7 @@ fn rolling(
     let r = db::q(
         con,
         &format!(
-            "SELECT COALESCE(SUM({}),0) c, COALESCE(SUM({}),0) t FROM msgs WHERE ts >= ?",
+            "SELECT COALESCE(SUM({}),0) c, COALESCE(SUM({}),0) t FROM msgs WHERE ts >= ? AND src='claude'",
             c_expr, tot
         ),
         &[s(&since)],
@@ -1421,7 +1421,7 @@ fn rolling(
         let sc = db::q(
             con,
             &format!(
-                "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE session=? AND ts >= ?",
+                "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE session=? AND ts >= ? AND src='claude'",
                 c_expr
             ),
             &[db::from_json(&sid), s(&since)],
@@ -1549,7 +1549,7 @@ pub fn plan_info(
         let at_cost_row = db::q(
             con,
             &format!(
-                "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE ts >= ? AND ts <= ?",
+                "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE ts >= ? AND ts <= ? AND src='claude'",
                 c_expr
             ),
             &[s(&iso_off(&start)), s(&format!("{}Z", at_iso))],
@@ -1573,7 +1573,7 @@ pub fn plan_info(
         let now_ = db::q(
             con,
             &format!(
-                "SELECT COALESCE(SUM({}),0) c, COALESCE(SUM({}),0) t FROM msgs WHERE ts >= ? AND ts < ?",
+                "SELECT COALESCE(SUM({}),0) c, COALESCE(SUM({}),0) t FROM msgs WHERE ts >= ? AND ts < ? AND src='claude'",
                 c_expr, tot
             ),
             &[s(&iso_off(&start)), s(&iso_off(&reset))],
@@ -1667,7 +1667,7 @@ pub fn plan_info(
             let sc = db::q(
                 con,
                 &format!(
-                    "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE session=? AND ts >= ?",
+                    "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE session=? AND ts >= ? AND src='claude'",
                     c_expr
                 ),
                 &[db::from_json(&sid), s(&iso_off(&start))],
@@ -1988,7 +1988,8 @@ pub fn recs_file_path(app: &App, day: Option<&str>) -> String {
 fn kpi(
     con: &Connection,
     since_day: &str,
-    client: &str,
+    cw_cond: &str,
+    ca: &[SqlArg],
     tot: &str,
     c_expr: &str,
     ov: &str,
@@ -1998,12 +1999,9 @@ fn kpi(
     t_think: &str,
     ctx_expr: &str,
 ) -> Result<Obj, String> {
-    let mut ww = "day >= ?".to_string();
+    let ww = format!("day >= ?{}", cw_cond);
     let mut aa: Vec<SqlArg> = vec![s(since_day)];
-    if client != ALL {
-        ww += " AND client = ?";
-        aa.push(s(client));
-    }
+    aa.extend(ca.iter().cloned());
     let r = db::q(
         con,
         &format!(
@@ -2037,7 +2035,7 @@ fn kpi(
         &format!(
             "SELECT m.session, t.title, MAX(CASE WHEN m.sidechain=0 THEN {} END) peak FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session HAVING peak > {} ORDER BY peak DESC",
             ctx_expr,
-            ww.replace("day", "m.day").replace("client", "m.client"),
+            ww.replace("day", "m.day").replace("client", "m.client").replace("src", "m.src"),
             CTX_LIMIT
         ),
         &aa,
@@ -2177,6 +2175,17 @@ fn period(
 /// The 365 days ending on `today`, only those with activity. `first` is the oldest day on record for
 /// anyone: before it nothing is known, which is not the same as having spent nothing.
 pub fn year(app: &App, ctx: &Ctx, client: &str, today: NaiveDate) -> Result<Obj, String> {
+    year_by(app, ctx, client, today, ALL)
+}
+
+/// Same year for one agent (one of `SOURCES`); any other `src` means all of them.
+pub fn year_by(
+    app: &App,
+    ctx: &Ctx,
+    client: &str,
+    today: NaiveDate,
+    src: &str,
+) -> Result<Obj, String> {
     maybe_ingest(app, 20.0)?;
     let con = db::connect(app)?;
     let c_expr = cost_expr(&load_prices(&app.paths));
@@ -2189,6 +2198,10 @@ pub fn year(app: &App, ctx: &Ctx, client: &str, today: NaiveDate) -> Result<Obj,
     if client != ALL {
         w += " AND client = ?";
         a.push(s(client));
+    }
+    if SOURCES.contains(&src) {
+        w += " AND src = ?";
+        a.push(s(src));
     }
     let days = db::q(
         &con,
@@ -2282,6 +2295,11 @@ pub fn year_card(app: &App, ctx: &Ctx, today: NaiveDate) -> Result<Value, String
          GROUP BY model HAVING tokens > 0 ORDER BY tokens DESC, model LIMIT 1",
         &[s(&from), s(&to)],
     )?;
+    let sources = db::q(
+        &con,
+        "SELECT DISTINCT src FROM msgs WHERE day BETWEEN ? AND ? ORDER BY src",
+        &[s(&from), s(&to)],
+    )?;
     // a Bedrock or Vertex model is a path that starts with the account it is billed to
     let top_model = models.first().map_or(Value::Null, |r| {
         let m = str_of(r, "model");
@@ -2298,6 +2316,7 @@ pub fn year_card(app: &App, ctx: &Ctx, today: NaiveDate) -> Result<Value, String
         "currency" => y["currency"].clone(),
         "tokens" => val_f(rows.iter().map(|r| val(r, "tokens")).sum()),
         "cost" => val_f(rows.iter().map(|r| val(r, "cost")).sum()),
+        "sources" => Value::Array(sources.iter().map(|r| r["src"].clone()).collect()),
         "top_model" => top_model,
         "busiest_day" => busiest.map_or(Value::Null, |r| Value::Object(r.clone())),
         "streak" => val_i(longest_streak(&dates)),
@@ -2312,6 +2331,18 @@ pub fn year_card(app: &App, ctx: &Ctx, today: NaiveDate) -> Result<Value, String
 
 /// The dashboard payload.
 pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<Obj, String> {
+    data_by(app, ctx, days, client, cut, ALL)
+}
+
+/// The dashboard payload of one agent (one of `SOURCES`); any other `src` means all of them.
+pub fn data_by(
+    app: &App,
+    ctx: &Ctx,
+    days: i64,
+    client: &str,
+    cut: &str,
+    src: &str,
+) -> Result<Obj, String> {
     maybe_ingest(app, 20.0)?;
     let con = db::connect(app)?;
     let prices = load_prices(&app.paths);
@@ -2353,24 +2384,31 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     let since = (today_date - Duration::days(days - 1))
         .format("%Y-%m-%d")
         .to_string();
-    let mut w = "day >= ?".to_string();
-    let mut a: Vec<SqlArg> = vec![s(&since)];
+    let one_agent = SOURCES.contains(&src);
+    let mut cw_cond = String::new();
+    let mut ca: Vec<SqlArg> = Vec::new();
     if client != ALL {
-        w += " AND client = ?";
-        a.push(s(client));
+        cw_cond += " AND client = ?";
+        ca.push(s(client));
     }
-    let cw_cond = if client == ALL { "" } else { " AND client = ?" };
-    let ca: Vec<SqlArg> = if client == ALL {
-        Vec::new()
-    } else {
-        vec![s(client)]
-    };
+    if one_agent {
+        cw_cond += " AND src = ?";
+        ca.push(s(src));
+    }
+    let cw_cond = cw_cond.as_str();
+    let w = format!("day >= ?{}", cw_cond);
+    let mut a: Vec<SqlArg> = vec![s(&since)];
+    a.extend(ca.iter().cloned());
+    // each agent gets its own improvement cards: Claude's read Claude Code's settings, the others read their own
+    let wc = format!("{} AND src = 'claude'", w);
     let kpi_today = kpi(
-        &con, &today, client, tot_expr, &c_expr, &ov, &t_cr, &t_cw, &t_out, &t_think, ctx_expr,
+        &con, &today, cw_cond, &ca, tot_expr, &c_expr, &ov, &t_cr, &t_cw, &t_out, &t_think,
+        ctx_expr,
     )?;
     let pace_res = pace(&con, ctx, app, &c_expr, cw_cond, &ca, None)?;
     let kpi_range = kpi(
-        &con, &since, client, tot_expr, &c_expr, &ov, &t_cr, &t_cw, &t_out, &t_think, ctx_expr,
+        &con, &since, cw_cond, &ca, tot_expr, &c_expr, &ov, &t_cr, &t_cw, &t_out, &t_think,
+        ctx_expr,
     )?;
     let mut res = Obj::new();
     res.insert(
@@ -2383,6 +2421,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     );
     res.insert("days".to_string(), val_i(days));
     res.insert("client".to_string(), val_s(client));
+    res.insert("src".to_string(), val_s(if one_agent { src } else { ALL }));
     res.insert("kpi_today".to_string(), Value::Object(kpi_today));
     res.insert("pace".to_string(), Value::Object(pace_res));
     res.insert("kpi_range".to_string(), Value::Object(kpi_range.clone()));
@@ -2401,7 +2440,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     let models = db::q(
         &con,
         &format!(
-            "SELECT model, COUNT(*) turns, SUM({}) tokens, SUM({}) cost, SUM(think) think, SUM(out) out FROM msgs WHERE {} GROUP BY model ORDER BY cost DESC",
+            "SELECT model, COUNT(*) turns, SUM({}) tokens, SUM({}) cost, SUM(think) think, SUM(out) out, MIN(src) src FROM msgs WHERE {} GROUP BY model ORDER BY cost DESC",
             tot_expr, c_expr, w
         ),
         &a,
@@ -2409,6 +2448,18 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     res.insert(
         "models".to_string(),
         Value::Array(models.iter().cloned().map(Value::Object).collect()),
+    );
+    let sources = db::q(
+        &con,
+        &format!(
+            "SELECT src, SUM({}) tokens, SUM({}) cost, COUNT(DISTINCT session) sessions FROM msgs WHERE {} GROUP BY src ORDER BY cost DESC",
+            tot_expr, c_expr, w
+        ),
+        &a,
+    )?;
+    res.insert(
+        "sources".to_string(),
+        Value::Array(sources.into_iter().map(Value::Object).collect()),
     );
     let clients = db::q(
         &con,
@@ -2425,8 +2476,8 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     let mut sessions = db::q(
         &con,
         &format!(
-            "SELECT m.session, t.title, m.project, MIN(m.ts) first, MAX(m.ts) last, SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx, SUM(CASE WHEN m.sidechain=1 THEN {} ELSE 0 END) sub_cost, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cr, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cw, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_inp, SUM(CASE WHEN m.sidechain=0 THEN {} - {} ELSE 0 END) c_out, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_think, SUM({}) over, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session) prompts, (SELECT COUNT(*) FROM compacts c WHERE c.session=m.session) compacts FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY cost DESC LIMIT 60",
-            c_expr, c_expr, t_cr, t_cw, t_inp, t_out, t_think, t_think, ov, w.replace("day", "m.day").replace("client", "m.client")
+            "SELECT m.session, t.title, m.project, MIN(m.src) src, MIN(m.ts) first, MAX(m.ts) last, SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx, SUM(CASE WHEN m.sidechain=1 THEN {} ELSE 0 END) sub_cost, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cr, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cw, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_inp, SUM(CASE WHEN m.sidechain=0 THEN {} - {} ELSE 0 END) c_out, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_think, SUM({}) over, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session) prompts, (SELECT COUNT(*) FROM compacts c WHERE c.session=m.session) compacts FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY cost DESC LIMIT 60",
+            c_expr, c_expr, t_cr, t_cw, t_inp, t_out, t_think, t_think, ov, w.replace("day", "m.day").replace("client", "m.client").replace("src", "m.src")
         ),
         &a,
     )?;
@@ -2477,7 +2528,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     let mut ag = db::q(
         &con,
         &format!(
-            "SELECT agent, session, GROUP_CONCAT(DISTINCT model) models, COUNT(*) turns, SUM({}) cost, MAX({}) peak_ctx, MIN(ts) first FROM msgs WHERE sidechain=1 AND agent IS NOT NULL AND {} GROUP BY agent ORDER BY cost DESC LIMIT 15",
+            "SELECT agent, session, MIN(src) src, GROUP_CONCAT(DISTINCT model) models, COUNT(*) turns, SUM({}) cost, MAX({}) peak_ctx, MIN(ts) first FROM msgs WHERE sidechain=1 AND agent IS NOT NULL AND {} GROUP BY agent ORDER BY cost DESC LIMIT 15",
             c_expr, ctx_expr, w
         ),
         &a,
@@ -2511,7 +2562,11 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
         for r in ag.iter_mut() {
             let session = r.get("session").cloned().unwrap_or(Value::Null);
             let agent = r.get("agent").cloned().unwrap_or(Value::Null);
-            let meta = agent_meta(&app.paths, Some(&session), Some(&agent));
+            let meta = if str_of(r, "src") == "claude" {
+                agent_meta(&app.paths, Some(&session), Some(&agent))
+            } else {
+                obj! {"agentType" => val_s(agent_name(&str_of(r, "src")))}
+            };
             let agent_key = py_str_value(&agent);
             let tch = tch_rows.iter().find(|x| str_of(x, "agent") == agent_key);
             let calls = tch
@@ -2551,7 +2606,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
         &con,
         &format!(
             "SELECT COUNT(DISTINCT agent) n, COALESCE(SUM({}),0) cost FROM msgs WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {}",
-            c_expr, w
+            c_expr, wc
         ),
         &oa_args,
     )?
@@ -2692,35 +2747,53 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
         "branches".to_string(),
         Value::Array(branches_res.into_iter().map(Value::Object).collect()),
     );
-    let fixed = fixed_cost(&con, ctx, app, &w, &a, &t, f_of(&kpi_range, "cost"))?;
+    let fixed = fixed_cost(&con, ctx, app, &wc, &a, &t, f_of(&kpi_range, "cost"))?;
     res.insert("fixed".to_string(), Value::Object(fixed.clone()));
-    let mut recs: Vec<Rec> = recs::recommendations(
-        &con, ctx, app, &w, &a, &cutd_iso, &kpi_range, &c_expr, &t, ctx_expr,
-    )?;
-    if let Some(m) = recs::mcp_rec(&con, ctx, app, &w, &a, &fixed)? {
-        recs.push(m);
+    let mut recs: Vec<Rec> = Vec::new();
+    // only a period with other agents and no Claude Code skips Claude's cards: without them nothing changes
+    let agents: Vec<String> = db::q(
+        &con,
+        &format!("SELECT DISTINCT src FROM msgs WHERE {}", w),
+        &a,
+    )?
+    .iter()
+    .map(|r| str_of(r, "src"))
+    .collect();
+    if agents.is_empty() || agents.iter().any(|x| x == "claude") {
+        recs = recs::recommendations(
+            &con, ctx, app, &wc, &a, &cutd_iso, &kpi_range, &c_expr, &t, ctx_expr,
+        )?;
+        if let Some(m) = recs::mcp_rec(&con, ctx, app, &wc, &a, &fixed)? {
+            recs.push(m);
+        }
+        let chain = recs::main_chain(&con, &wc, &a, &t)?;
+        let cfg = read_config(app);
+        if let Some(r) = recs::cache_miss_rec(ctx, app, &chain) {
+            recs.push(r);
+        }
+        if let Some(r) = recs::tool_output_rec(&con, ctx, app, &wc, &a, &chain, &cfg)? {
+            recs.push(r);
+        }
+        if let Some(r) = recs::ttl_rec(&con, ctx, app, &chain, &prices, &cfg)? {
+            recs.push(r);
+        }
+        if let Some(r) = recs::error_loops_rec(&con, ctx, app, &wc, &a, &c_expr)? {
+            recs.push(r);
+        }
+        if let Some(r) = recs::claude_md_rec(ctx, app, &fixed) {
+            recs.push(r);
+        }
+        if let Some(r) = recs::reread_rec(&con, ctx, app, &wc, &a, &chain)? {
+            recs.push(r);
+        }
+        recs.extend(recs::dynamic_recs(&con, ctx, app, &wc, &a, &c_expr, &t)?);
     }
-    let chain = recs::main_chain(&con, &w, &a, &t)?;
-    let cfg = read_config(app);
-    if let Some(r) = recs::cache_miss_rec(ctx, app, &chain) {
-        recs.push(r);
+    if src != "claude" {
+        let wx = format!("{} AND src = 'codex'", w);
+        recs.extend(recs::codex_recs(&con, ctx, app, &wx, &a, &t)?);
+        let wx = format!("{} AND src = 'opencode'", w);
+        recs.extend(recs::opencode_recs(&con, ctx, app, &wx, &a, &t)?);
     }
-    if let Some(r) = recs::tool_output_rec(&con, ctx, app, &w, &a, &chain, &cfg)? {
-        recs.push(r);
-    }
-    if let Some(r) = recs::ttl_rec(&con, ctx, app, &chain, &prices, &cfg)? {
-        recs.push(r);
-    }
-    if let Some(r) = recs::error_loops_rec(&con, ctx, app, &w, &a, &c_expr)? {
-        recs.push(r);
-    }
-    if let Some(r) = recs::claude_md_rec(ctx, app, &fixed) {
-        recs.push(r);
-    }
-    if let Some(r) = recs::reread_rec(&con, ctx, app, &w, &a, &chain)? {
-        recs.push(r);
-    }
-    recs.extend(recs::dynamic_recs(&con, ctx, app, &w, &a, &c_expr, &t)?);
 
     let ids: Vec<Value> = sessions
         .iter()
@@ -2767,7 +2840,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
         }
     }
 
-    let mf = model_fit(&con, ctx, app, &w, &a, &c_expr, &prices)?;
+    let mf = model_fit(&con, ctx, app, &wc, &a, &c_expr, &prices)?;
     let by_session = mf
         .get("by_session")
         .and_then(|v| v.as_object())

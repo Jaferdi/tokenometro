@@ -385,7 +385,7 @@ fn copy_files() -> Result<(), String> {
                 std::fs::copy(&s, &d).map_err(|e| e.to_string())?;
             }
         }
-        start::update_prices(&src, &dest)?;
+        start::update_prices(&dest)?;
     }
     if realpath(&src) != realpath(&dest) {
         start::mark(&dest, "git");

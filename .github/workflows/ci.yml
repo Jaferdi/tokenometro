@@ -9,52 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Python ${{ matrix.python }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-22.04, python: "3.8" }
-          - { os: ubuntu-latest, python: "3.12" }
-          - { os: ubuntu-latest, python: "3.13" }
-          - { os: macos-latest, python: "3.13" }
-          - { os: windows-latest, python: "3.13" }
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Compile
-        run: python -m py_compile tracker.py statusline.py demo.py start.py install.py
-      - name: Unit tests
-        run: python -W error::ResourceWarning -m unittest discover -s tests -v
-      - name: Dashboard script syntax
-        run: |
-          python - <<'PY'
-          src = open("tracker.py", encoding="utf-8").read()
-          page = src[src.index('PAGE = r"""'):]
-          js = page[page.index("<script>", page.index("<body")) + 8:page.index("</script></body>")]
-          open("page.js", "w", encoding="utf-8").write(js)
-          PY
-          node --check page.js
-      - name: Installer in a throwaway HOME
-        env:
-          TOKENOMETRO_NO_START: "1"
-          TOKENOMETRO_PORT: "7999"
-        run: |
-          export HOME="$RUNNER_TEMP/home" USERPROFILE="$RUNNER_TEMP/home" LOCALAPPDATA="$RUNNER_TEMP/home/AppData"
-          mkdir -p "$HOME/.claude/projects"
-          python install.py
-          python -c "import json,os; s=json.load(open(os.path.expanduser('~/.claude/settings.json'))); assert 'tokenometro/start.py' in json.dumps(s)"
-          python install.py --statusline
-          python install.py --uninstall
-          python -c "import json,os; s=json.load(open(os.path.expanduser('~/.claude/settings.json'))); assert 'tokenometro' not in json.dumps(s)"
-
   rust:
     name: Rust ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -77,16 +31,18 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
-      - name: Dashboard page matches tracker.py
+      - name: Dashboard script syntax
         if: matrix.os == 'ubuntu-latest'
-        working-directory: .
-        run: python3 rust/compare/extract_page.py --check
-      - name: Comparison harness
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: .
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release
-          python3 rust/compare/compare.py --rust rust/target/release/tokenometro --fase 7 --datos demo,edge --seed 7
+          node - <<'JS'
+          const fs = require('fs');
+          const page = fs.readFileSync('assets/page.html', 'utf8');
+          const start = page.indexOf('<script>', page.indexOf('<body'));
+          const end = page.indexOf('</script></body>');
+          if (start < 0 || end < start) throw new Error('dashboard script not found');
+          fs.writeFileSync(process.env.RUNNER_TEMP + '/page.js', page.slice(start + 8, end));
+          JS
+          node --check "$RUNNER_TEMP/page.js"
 
   prices:
     name: prices.json is valid
@@ -94,19 +50,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          python3 - <<'PY'
-          import json
-          p = json.load(open("prices.json", encoding="utf-8"))
-          fields = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
-          assert isinstance(p, dict) and "_default" in p and isinstance(p.get("_currency"), dict)
-          for name, v in p.items():
-              if name.startswith("_") and name != "_default":
-                  continue
-              assert isinstance(v, dict), name
-              for f in fields:
-                  x = v.get(f)
-                  assert isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 10000, (name, f, x)
-          PY
+          node - <<'JS'
+          const assert = require('assert');
+          const p = JSON.parse(require('fs').readFileSync('prices.json', 'utf8'));
+          const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+          const fields = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
+          assert(isObject(p) && '_default' in p && isObject(p._currency));
+          for (const [name, v] of Object.entries(p)) {
+            if (name.startsWith('_') && name !== '_default') continue;
+            assert(isObject(v), name);
+            for (const f of fields) assert(typeof v[f] === 'number' && v[f] >= 0 && v[f] < 10000, `${name} ${f} ${v[f]}`);
+          }
+          JS
 
   install-smoke:
     name: Install smoke ${{ matrix.os }}
