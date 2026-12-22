@@ -3055,6 +3055,9 @@ h2{font:600 16px/1.25 var(--fd);margin:0 0 12px;letter-spacing:.01em;display:fle
 .chip:hover{background:color-mix(in srgb,var(--k) 20%,transparent)}.chip:focus-visible{outline:2px solid var(--k);outline-offset:2px}
 .csv{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px}
 .csvc{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#s-summary h2 button{margin-left:auto}
+dialog{width:min(860px,calc(100vw - 32px));border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:18px}dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{margin-top:0}dialog canvas{display:block;width:100%;height:auto;border-radius:8px}dialog .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}dialog .row label{margin-right:auto}
 .btn{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:8px;color:var(--fg);text-decoration:none;font-weight:600;font-size:12px}
 .btn:hover{border-color:var(--c)}.btn:focus-visible,#month:focus-visible{outline:2px solid var(--c);outline-offset:2px}
 .mut{color:var(--mut)}.note{font-size:12px;margin:10px 0 0;color:var(--mut)}
@@ -3206,7 +3209,7 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 </section>
 <section class="card wide" id="plancard" hidden><h2><span data-i18n="your_plan">Your plan</span> <span class="badge" id="planage"></span></h2><div class="plan" id="plan"></div>
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="plan_note"></p></section>
-<section class="card wide" id="s-summary"><h2 data-i18n="summary">Period summary</h2><div class="kpis" id="kpis"></div><div id="saved"></div>
+<section class="card wide" id="s-summary"><h2><span data-i18n="summary">Period summary</span><button id="card_open" data-i18n="card_open" hidden>Create my card</button></h2><div class="kpis" id="kpis"></div><div id="saved"></div>
 <p class="note"><span id="eqn"></span> <span data-i18n="eq_rest"></span></p></section>
 <section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span><label class="auto" data-i18n-title="auto_apply_tip"><input type="checkbox" id="autoap"><span data-i18n="auto_apply">Autopilot</span></label></h2><div class="recs" id="recs"></div><div id="recs_more"></div>
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="recs_legend"></p></section>
@@ -3227,6 +3230,9 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 <section class="card wide" id="s-sessions"><h2><span data-i18n="costliest_sessions"></span> <span class="badge" data-i18n="sess_badge"></span></h2><div class="leg" id="sleg"></div><div id="sessions"></div></section>
 <section class="card wide"><h2 data-i18n="costliest_agents"></h2><div id="agents"></div></section>
 </main>
+<dialog id="card_dlg" aria-labelledby="card_h"><h2 id="card_h" data-i18n="card_dlg">Your card to share</h2><canvas id="card_cv" width="1200" height="630" role="img"></canvas>
+<div class="row"><label><input type="checkbox" id="card_hide"> <span data-i18n="card_hide">Hide amounts</span></label><span id="card_msg" class="mut" role="status"></span><button id="card_copy" data-i18n="card_copy">Copy image</button><button id="card_png" data-i18n="card_png">Download PNG</button><button id="card_close" data-i18n="card_close">Close</button></div>
+<p class="note" data-i18n="card_note">It is drawn in your browser and nothing is uploaded.</p></dialog>
 <script>
 const I18N={
 en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_now:'Now',nav_plan:'Plan',nav_summary:'Summary',nav_recs:'Improvements',nav_daily:'By day',nav_ba:'Before/after',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
@@ -3235,6 +3241,7 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  summary:'Period summary',eq_rest:'With a subscription (Pro, Max, Team…) you do not pay this amount, but it lets you compare periods and habits; with the API it is roughly your real bill.',
  eq_usd:'"$ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json).',eq_eur:'"€ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json, in dollars), converted to euros at {rate} €/$',
  recs_title:'Recommended improvements',recs_badge:'based on your data and your settings.json',recs_legend:'Orange: pending · yellow: applied but no clear effect · green: applied and noticeable · blue: informational. The impact is for the selected period.',
+ card_open:'Create my card',card_dlg:'Your card to share',card_title:'My year with Claude Code',card_title_n:'My last {n} days with Claude Code',card_title_1:'My first day with Claude Code',card_tokens:'tokens',card_cost:'{c} API equivalent',card_model:'Most used model',card_busy:'Busiest day',card_streak:'Longest streak',card_active:'Active days',card_saved:'Estimated savings',card_day:'1 day',card_days:'{n} days',card_hide:'Hide amounts',card_png:'Download PNG',card_copy:'Copy image',card_copied:'Copied',card_copy_err:'Could not copy the image: download it instead.',card_close:'Close',card_note:'It is drawn in your browser and nothing is uploaded. It adds up all clients and never shows projects, clients, branches or session titles.',
  nav_year:'Year',year_title:'Equivalent cost over the last year',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: no spending',year_none:'{d}: no records yet',year_sum:'{n} days with spending · {c} in total',year_aria:'Calendar of daily spending from {a} to {b}. Move between days with the arrow keys.',year_less:'Less',year_more:'More',year_norec:'No records yet',year_note:'Each color covers a quarter of the days with spending, from the cheapest to the most expensive.',year_since:'Records start on {d}: what was spent before that day is unknown.',
  daily_title:'Equivalent cost per day and token type',before_after:'Before / after',ba_note:'Same number of days on each side of the date. It follows the client filter, not the period one. Use it to see whether a change you made (e.g. a new setting) moved the numbers.',
  by_branch:'By branch / task',branch_badge:'from git',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions opened outside a git repo (say, a folder holding several repos) take the branch from the git commands they ran (switch, checkout, push); with none, they are not listed.',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_mcp:'MCP server {n}',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and the request shape Claude Code logs. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
@@ -3268,6 +3275,7 @@ es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos
  summary:'Resumen del periodo',eq_rest:'Con suscripción (Pro, Max, Team…) no pagas esta cantidad, pero sirve para comparar periodos y hábitos; con la API es, aproximadamente, tu factura real.',
  eq_usd:'«$ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json).',eq_eur:'«€ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json, en dólares), pasado a euros a {rate} €/$',
  recs_title:'Mejoras recomendadas',recs_badge:'según tus datos y tu settings.json',recs_legend:'Naranja: pendiente · amarillo: aplicada pero sin efecto claro · verde: aplicada y se nota · azul: informativa. El impacto es del periodo elegido.',
+ card_open:'Crear mi tarjeta',card_dlg:'Tu tarjeta para compartir',card_title:'Mi año con Claude Code',card_title_n:'Mis últimos {n} días con Claude Code',card_title_1:'Mi primer día con Claude Code',card_tokens:'tokens',card_cost:'{c} equivalente en API',card_model:'Modelo más usado',card_busy:'Día más intenso',card_streak:'Racha más larga',card_active:'Días activos',card_saved:'Ahorro estimado',card_day:'1 día',card_days:'{n} días',card_hide:'Ocultar importes',card_png:'Descargar PNG',card_copy:'Copiar imagen',card_copied:'Copiada',card_copy_err:'No se pudo copiar la imagen: descárgala.',card_close:'Cerrar',card_note:'Se dibuja en tu navegador y no se sube nada. Suma todos los clientes y nunca muestra proyectos, clientes, ramas ni títulos de sesión.',
  nav_year:'Año',year_title:'Coste equivalente del último año',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: sin gasto',year_none:'{d}: aún sin registros',year_sum:'{n} días con gasto · {c} en total',year_aria:'Calendario del gasto diario del {a} al {b}. Muévete entre los días con las flechas.',year_less:'Menos',year_more:'Más',year_norec:'Aún sin registros',year_note:'Cada color abarca una cuarta parte de los días con gasto, de los más baratos a los más caros.',year_since:'Los registros empiezan el {d}: lo que se gastó antes de ese día no se sabe.',
  daily_title:'Coste equivalente por día y tipo de token',before_after:'Antes / después del',ba_note:'Mismo número de días a cada lado de la fecha. Respeta el filtro de cliente, no el de periodo. Sirve para ver si un cambio que hiciste (p. ej. un ajuste nuevo) movió las cifras.',
  by_branch:'Por rama / tarea',branch_badge:'de git',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones abiertas fuera de un repo git (por ejemplo, una carpeta con varios repos) toman la rama de los comandos git que lanzaron (switch, checkout, push); si no hay ninguno, no aparecen.',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_mcp:'Servidor MCP {n}',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y la forma de la petición que registra Claude Code. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
@@ -3395,7 +3403,45 @@ function stacked(el,rows,keys){const W=Math.max(el.clientWidth,320),H=180,P=28;
 async function loadYear(c,my){let y=null;
  try{const res=await fetch('/api/year?client='+encodeURIComponent(c)+'&cur='+CUR.code);if(res.ok)y=await res.json()}catch(e){}
  if(my!==SEQ)return;
- $('s-year').hidden=$('nav_y').hidden=!y;if(y)drawYear(y)}
+ $('s-year').hidden=$('nav_y').hidden=!y;$('card_open').hidden=!(y&&y.first);if(y)drawYear(y)}
+// ---- card to share: fixed colors, so that it looks the same whatever the theme of the dashboard
+let CARD=null;
+async function openCard(){const b=$('card_open');b.classList.add('busy');
+ try{const res=await fetch('/api/year-card?cur='+CUR.code);if(!res.ok)throw new Error(res.status);CARD=await res.json()}catch(e){$('gen').textContent=t('load_err');return}finally{b.classList.remove('busy')}
+ $('card_copy').hidden=!(navigator.clipboard&&window.ClipboardItem);$('card_msg').textContent='';drawCard();$('card_dlg').showModal()}
+function drawCard(){const y=CARD,hide=$('card_hide').checked,cv=$('card_cv'),g=cv.getContext('2d'),W=1200,M=64,IN=W-2*M;
+ const css=getComputedStyle(document.documentElement),FD=css.getPropertyValue('--fd'),FB=css.getPropertyValue('--fb');
+ const DAY=864e5,at=Date.parse,date=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',day:'numeric',month:'short',year:'numeric',...o});
+ const money=n=>n*y.currency.rate<1e4?usd(n):Math.round(n*y.currency.rate).toLocaleString(LOC())+'\u00a0'+y.currency.sym,days=n=>n==1?t('card_day'):t('card_days',{n});
+ const said=[],put=(s,x,base,size,color,o={})=>{const font=z=>(o.bold?'700 ':'400 ')+z+'px '+(o.bold?FD:FB);g.font=font(size);
+  const w=g.measureText(s).width;if(o.max&&w>o.max)g.font=font(Math.floor(size*o.max/w));g.fillStyle=color;g.textAlign=o.align||'left';g.fillText(s,x,base);said.push(s);return Math.min(w,o.max||w)};
+ g.fillStyle='#151C2E';g.fillRect(0,0,W,630);
+ const start=y.first>y.from?y.first:y.from,range=date(at(start))+(start<y.to?' – '+date(at(y.to)):'');
+ const rw=put(range,W-M,88,26,'#A9B3CB',{align:'right'});
+ put(y.days_covered>=365?t('card_title'):y.days_covered==1?t('card_title_1'):t('card_title_n',{n:y.days_covered}),M,88,50,'#F4F1E6',{bold:1,max:IN-rw-32});
+ // the total on odometer reels, in full: the length of the number is the point
+ const digits=String(Math.round(y.tokens)),gaps=Math.floor((digits.length-1)/3),cw=Math.min(76,IN/(digits.length+gaps*.3)),top=122,h=108;let x=M;
+ [...digits].forEach((c,i)=>{if(i&&(digits.length-i)%3==0)x+=cw*.3;
+  g.fillStyle='#0B101C';g.beginPath();g.roundRect(x+2,top,cw-4,h,8);g.fill();
+  g.font='700 '+Math.min(84,Math.floor(cw*1.15))+'px '+FD;g.fillStyle='#F4F1E6';g.textAlign='center';g.textBaseline='middle';g.fillText(c,x+cw/2,top+h/2+4);x+=cw});
+ g.textBaseline='alphabetic';said.push(digits);
+ const tw=put(t('card_tokens'),M,274,32,'#F4F1E6');
+ if(!hide)put(t('card_cost',{c:money(y.cost)}),M+tw+28,274,32,'#F2B33D',{max:IN-tw-28});
+ const stats=[];if(y.top_model)stats.push(['card_model',y.top_model.replace(/^.*claude-/,'').replace(/[-@]\d{8}.*$/,'').replace(/^(.{17}).{2,}$/,'$1…')]);
+ if(y.busiest_day)stats.push(['card_busy',date(at(y.busiest_day.day),{year:undefined})+' · '+tok(y.busiest_day.tokens)]);
+ stats.push(['card_streak',days(y.streak)],['card_active',days(y.active_days)]);
+ if(!hide&&y.savings>0)stats.push(['card_saved',money(y.savings)]);
+ const col=IN/stats.length;
+ stats.forEach(([k,v],i)=>{put(t(k),M+i*col,334,25,'#A9B3CB',{max:col-24});put(v,M+i*col,376,36,'#F4F1E6',{bold:1,max:col-24})});
+ const a=at(y.from),n=(at(y.to)-a)/DAY+1,off=(new Date(a).getUTCDay()+6)%7,G=IN/Math.ceil((off+n)/7),lv={};y.days.forEach(d=>lv[d.day]=d.level);
+ for(let i=0;i<n;i++){const k=new Date(a+i*DAY).toISOString().slice(0,10);if(k<start)g.fillStyle='#1A2236';else g.fillStyle=['#26304A','#6B5530','#9A7532','#C99635','#F2B33D'][lv[k]||0];
+  g.beginPath();g.roundRect(M+Math.floor((i+off)/7)*G,408+(i+off)%7*G,G-4,G-4,3);g.fill()}
+ put('github.com/Jaferdi/tokenometro',M,594,26,'#A9B3CB');
+ cv.setAttribute('aria-label',said.join(', '))}
+$('card_open').onclick=openCard;$('card_hide').onchange=drawCard;$('card_close').onclick=()=>$('card_dlg').close();
+$('card_png').onclick=()=>$('card_cv').toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='tokenometro-'+CARD.to.slice(0,4)+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)});
+// the promise goes inside the item because Safari only copies within the click itself
+$('card_copy').onclick=async()=>{let m='card_copied';try{await navigator.clipboard.write([new ClipboardItem({'image/png':new Promise(ok=>$('card_cv').toBlob(ok))})])}catch(e){m='card_copy_err'}$('card_msg').textContent=t(m)};
 function drawYear(y){const el=$('heat'),info=$('heat_info'),old=el.querySelector('svg')?el.scrollLeft:null;
  info.textContent=$('heat_leg').innerHTML=$('heat_note').textContent='';
  if(!y.days.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
