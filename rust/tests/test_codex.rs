@@ -779,6 +779,31 @@ fn the_codex_filter_has_its_own_fixed_cost() {
 }
 
 #[test]
+fn the_claude_md_of_the_user_is_not_part_of_codex() {
+    let _g = lock();
+    let env = Env::new();
+    let claude_md = Path::new(&env.home).join(".claude/CLAUDE.md");
+    std::fs::write(claude_md, "x".repeat(2_000)).unwrap();
+    // only the instructions are known, not what comes after them
+    let mut lines = main_session();
+    lines.retain(|l| !l.contains("environment_context"));
+    lines[0] = line(
+        0,
+        "session_meta",
+        json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo",
+            "base_instructions": {"text": "b".repeat(1_000)}}),
+    );
+    rollout(&env, "main", &lines);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let r = by_src(&app, 7, "codex");
+    assert_eq!(
+        r["fixed"]["parts"],
+        json!([{"k": "rest", "tokens": 750}, {"k": "system", "tokens": 250}])
+    );
+}
+
+#[test]
 fn codex_skills_in_the_list_and_their_uses() {
     let _g = lock();
     let env = Env::new();
@@ -798,11 +823,8 @@ fn codex_skills_in_the_list_and_their_uses() {
             "c1",
             r"Get-Content -Raw 'C:\Users\x\.codex\skills\imagegen\SKILL.md'",
         ),
-        command(
-            7,
-            "c2",
-            "python /h/.codex/skills/sheets/scripts/run.py --all",
-        ),
+        // the folder of a project
+        command(7, "c2", "python /work/sheets/scripts/run.py --all"),
         command(8, "c3", "cat README.md"),
         message(
             9,
@@ -819,7 +841,6 @@ fn codex_skills_in_the_list_and_their_uses() {
         rows(&app, "SELECT src, kind, name FROM used ORDER BY name"),
         json!([
             ["codex", "skills", "imagegen"],
-            ["codex", "skills", "sheets"],
             ["codex", "skills", "team:ship"],
         ])
     );

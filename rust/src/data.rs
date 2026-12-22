@@ -944,7 +944,7 @@ pub fn fixed_cost(
             }
         }
     }
-    if n != 0.0 && listed == 0 {
+    if agent == "claude" && n != 0.0 && listed == 0 {
         let g = claude_md_chars(
             &app.paths,
             &paths::join(&app.paths.claude_home, "CLAUDE.md"),
