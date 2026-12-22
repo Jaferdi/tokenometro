@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 330" role="img" aria-label="Tokenómetro: lo que cuestan tus agentes de código">
+<defs>
+  <linearGradient id="arc"><stop offset="0" stop-color="#3CC9B0"/><stop offset=".5" stop-color="#F2B23A"/><stop offset="1" stop-color="#FF7A6B"/></linearGradient>
+  <linearGradient id="drum" x2="0" y2="1"><stop offset="0" stop-color="#1D233A"/><stop offset=".5" stop-color="#343D60"/><stop offset="1" stop-color="#1D233A"/></linearGradient>
+</defs>
+<style>
+  text{font-family:ui-sans-serif,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .drums text{font-size:60px;font-weight:700;text-anchor:middle}
+  .needle{transform-origin:210px 232px;animation:sweep 1.6s cubic-bezier(.3,1.3,.5,1) both}
+  @keyframes sweep{from{transform:rotate(-122deg)}}
+  @media (prefers-reduced-motion:reduce){.needle{animation:none}}
+</style>
+<rect width="1280" height="330" rx="24" fill="#171C2E"/>
+<path d="M64.0 232.0L48.0 232.0M65.4 185.0L55.9 181.9M87.0 142.7L78.9 136.8M120.7 109.0L114.8 100.9M163.0 87.4L159.9 77.9M210.0 86.0L210.0 70.0M257.0 87.4L260.1 77.9M299.3 109.0L305.2 100.9M333.0 142.7L341.1 136.8M354.6 185.0L364.1 181.9M356.0 232.0L372.0 232.0" stroke="#5A648C" stroke-width="4" stroke-linecap="round"/>
+<path d="M92 232A118 118 0 0 1 328 232" fill="none" stroke="url(#arc)" stroke-width="30" stroke-linecap="round"/>
+<g class="needle"><path d="M197 224L278 146L219 243Z" fill="#EEF1FF"/></g>
+<circle cx="210" cy="232" r="21" fill="#EEF1FF"/><circle cx="210" cy="232" r="8" fill="#171C2E"/>
+<g class="drums">
+  <rect x="402" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="436" y="164" fill="#EEF1FF">T</text>
+  <rect x="477" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="511" y="164" fill="#EEF1FF">O</text>
+  <rect x="552" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="586" y="164" fill="#EEF1FF">K</text>
+  <rect x="627" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="661" y="164" fill="#EEF1FF">E</text>
+  <rect x="702" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="736" y="164" fill="#EEF1FF">N</text>
+  <rect x="777" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="811" y="164" fill="#EEF1FF">Ó</text>
+  <rect x="852" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="886" y="164" fill="#EEF1FF">M</text>
+  <rect x="927" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="961" y="164" fill="#EEF1FF">E</text>
+  <rect x="1002" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="1036" y="164" fill="#EEF1FF">T</text>
+  <rect x="1077" y="92" width="68" height="104" rx="10" fill="url(#drum)"/>
+  <text x="1111" y="164" fill="#EEF1FF">R</text>
+  <rect x="1152" y="92" width="68" height="104" rx="10" fill="#F2B23A"/>
+  <text x="1186" y="164" fill="#171C2E">O</text>
+</g>
+<text x="402" y="254" font-size="36" fill="#C9D0EE">Lo que cuestan tus agentes de código</text>
+</svg>
