@@ -25,7 +25,7 @@ TZS_DEFAULT = "UTC,Europe/Madrid,America/Los_Angeles"
 PYTHON = sys.executable
 
 DROP_ENV_PREFIX = "TOKENOMETRO_"
-DROP_ENV = ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP", "LOCALAPPDATA")
+DROP_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "WSL_DISTRO_NAME", "WSL_INTEROP", "LOCALAPPDATA")
 
 
 def base_env(home, tz, extra=None):
@@ -720,6 +720,8 @@ def phase2_case(rust, dataset, tz, results, root, env_for=None, app_cfg=None, ma
                             extra = dict(base_extra or {})
                             extra.update(TOKENOMETRO_LANG=lang, TOKENOMETRO_CURRENCY=cur)
                             args = [mo, "--by", by, "--client", client, "--cur", cur]
+                            if lang == "es":
+                                args += ["--agent", "codex" if cur == "EUR" else "claude"]
                             e_py = base_env(home, tz, extra)
                             e_rs = base_env(home, tz, extra)
                             o1, o2, err = run_pair(py_report(args, e_py), rs_report(args), py_app, rs_app, rs_app, e_py, e_rs)
@@ -975,10 +977,12 @@ def serve_case(rust, dataset, tz, results, root, phase, env_for=None, app_cfg=No
         def data_matrix():
             for days in (1, 7, 30, 365):
                 for client in clients:
-                    for lang in ("en", "es"):
+                    for lang, src in (("en", ""), ("es", ""), ("en", "claude"), ("es", "codex"), ("en", "bad")):
                         for cur in ("USD", "EUR"):
                             for cut in cuts:
                                 qs = f"days={days}&client={client}&cut={cut}&lang={lang}&cur={cur}"
+                                if src:
+                                    qs += f"&src={src}"
                                 path = "/api/data?" + qs.replace(" ", "%20")
                                 last = None
                                 for _attempt in range(3):
@@ -1051,7 +1055,8 @@ def serve_case(rust, dataset, tz, results, root, phase, env_for=None, app_cfg=No
         def sessions_check():
             con = sqlite3.connect(os.path.join(py_app, "usage.db"))
             try:
-                sids = [r[0] for r in con.execute("SELECT DISTINCT session FROM msgs WHERE session IS NOT NULL ORDER BY session LIMIT 20")]
+                sids = [r[0] for src in ("claude", "codex") for r in con.execute(
+                    "SELECT DISTINCT session FROM msgs WHERE session IS NOT NULL AND src=? ORDER BY session LIMIT 20", (src,))]
             finally:
                 con.close()
             for sid in sids:
@@ -1080,6 +1085,8 @@ def serve_case(rust, dataset, tz, results, root, phase, env_for=None, app_cfg=No
                         for lang in ("en", "es"):
                             for cur in ("USD", "EUR"):
                                 path = f"/api/report.csv?month={mo}&by={by}&client=all&cur={cur}&lang={lang}"
+                                if lang == "es":
+                                    path += "&src=" + ("codex" if cur == "EUR" else "claude")
                                 s1, c1_, b1, h1 = http_req(py_port, "GET", path)
                                 s2, c2_, b2, h2 = http_req(rs_port, "GET", path)
                                 if s1 != s2 or c1_ != c2_:
@@ -1403,7 +1410,7 @@ def main():
 
 
 def real_copy(root):
-    """Copy the local Claude Code history into the temp folder; never printed, deleted with root."""
+    """Copy the local Claude Code and Codex history into the temp folder; never printed, deleted with root."""
     home = os.path.expanduser("~")
     candidates = [os.path.join(home, ".claude", "projects")]
     cfg = os.environ.get("CLAUDE_CONFIG_DIR", "")
@@ -1414,6 +1421,9 @@ def real_copy(root):
         return None
     master = os.path.join(root, "masters", "real", "home")
     shutil.copytree(src, os.path.join(master, ".claude", "projects"))
+    codex = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "sessions")
+    if os.path.isdir(codex):
+        shutil.copytree(codex, os.path.join(master, ".codex", "sessions"))
     os.makedirs(os.path.join(master, ".claude"), exist_ok=True)
     with open(os.path.join(master, ".claude", "settings.json"), "w", encoding="utf-8") as f:
         json.dump({}, f)
