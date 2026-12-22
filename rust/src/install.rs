@@ -41,9 +41,11 @@ fn alone_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
-            r#"^\s*(?:(?:& )?["']?(?:[^"';&|\r\n]*[/\\])?tokenometro(?:\.exe)?["']?\s+(?:start|statusline)"#,
+            r#"^\s*(?:(?:& )?(?:"(?:[^"\r\n]*[/\\])?tokenometro(?:\.exe)?""#,
+            r#"|'(?:(?:[^'\r\n]|'')*[/\\])?tokenometro(?:\.exe)?'"#,
+            r#"|(?:[^"';&|\r\n]*[/\\])?tokenometro(?:\.exe)?)\s+(?:start|statusline)"#,
             r#"|[^;&|\r\n]*tokenometro[/\\](?:start\.(?:sh|py)|statusline\.py)["']?"#,
-            r#"|powershell [^;&|\r\n]*& '[^']*tokenometro(?:\.exe)?' statusline")"#,
+            r#"|powershell [^;&|\r\n]*& '(?:[^'\r\n]|'')*tokenometro(?:\.exe)?' statusline")"#,
             r#"(?:\s+--[a-z]+(?:[ =]\d+)?)*\s*$"#
         ))
         .unwrap()
@@ -117,7 +119,7 @@ pub fn commands(port: &str) -> (String, String) {
         let path = join(&start::data_dir(), &exe);
         (format!("{} start", q(&path)), windows_statusline(&path))
     } else {
-        let base = format!("\"$HOME/.local/share/tokenometro/{}\"", exe);
+        let base = unix_exe();
         (format!("{} start", base), format!("{} statusline", base))
     };
     if port != "7878" {
@@ -126,13 +128,23 @@ pub fn commands(port: &str) -> (String, String) {
     (hook, status)
 }
 
+/// The quoted program for a Unix shell: under $HOME unless another folder was chosen.
+fn unix_exe() -> String {
+    let (dir, exe) = (start::data_dir(), start::exe_name());
+    if dir == paths::data_dir() {
+        format!("\"$HOME/.local/share/tokenometro/{exe}\"")
+    } else {
+        q(&join(&dir, &exe))
+    }
+}
+
 fn uninstall_command() -> String {
     let exe = start::exe_name();
     if cfg!(windows) {
         // the call operator is what PowerShell needs to run a quoted path
         format!("& {} uninstall", q(&join(&start::data_dir(), &exe)))
     } else {
-        format!("\"$HOME/.local/share/tokenometro/{}\" uninstall", exe)
+        format!("{} uninstall", unix_exe())
     }
 }
 
@@ -469,6 +481,10 @@ fn copy_files() -> Result<(), String> {
     }
     if realpath(&src) != realpath(&dest) {
         start::mark(&dest, "git");
+    }
+    // the hook runs without the variable that chose this folder
+    if dest != paths::data_dir() {
+        std::fs::write(join(&dest, paths::HOME_MARKER), "").map_err(|e| e.to_string())?;
     }
     #[cfg(unix)]
     {

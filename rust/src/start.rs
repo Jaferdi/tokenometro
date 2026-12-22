@@ -23,7 +23,8 @@ pub fn exe_name() -> String {
 
 /// Where an installed Tokenometro lives: the plugin cache changes on every update, this doesn't.
 pub fn data_dir() -> String {
-    paths::env_or("TOKENOMETRO_HOME", &paths::data_dir())
+    let fallback = paths::marked_home().unwrap_or_else(paths::data_dir);
+    paths::env_or("TOKENOMETRO_HOME", &fallback)
 }
 
 /// The port Tokenometro last listened on, from the .control it left in d.

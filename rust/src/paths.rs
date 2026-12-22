@@ -124,11 +124,25 @@ pub fn save_options(dir: &str) -> std::io::Result<()> {
     std::fs::write(join(dir, "options.json"), serde_json::to_string(&all)?)
 }
 
+/// Left by install in a folder chosen with TOKENOMETRO_HOME: the program in it knows it lives there.
+pub const HOME_MARKER: &str = ".home";
+
+pub fn marked_home() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join(HOME_MARKER)
+        .is_file()
+        .then(|| dir.to_string_lossy().into_owned())
+}
+
 pub fn base_dir() -> String {
     if let Ok(v) = std::env::var("TOKENOMETRO_HOME") {
         if !v.is_empty() {
             return v;
         }
+    }
+    if let Some(dir) = marked_home() {
+        return dir;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(p) = exe.parent() {

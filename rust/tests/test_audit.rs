@@ -619,3 +619,142 @@ fn i15_install_and_uninstall_follow_tokenometro_home() {
     std::env::remove_var("TOKENOMETRO_HOME");
     assert_eq!(std::path::Path::new(&got), other);
 }
+
+/// A folder link that needs no special rights: a junction on Windows.
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let native = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &native(link), &native(target)])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn r53_a_linked_project_folder_is_read_once() {
+    let _g = lock();
+    let env = Env::new();
+    env.write("a.jsonl", &[in_dir("a", "m1", "/work/demo", None)]);
+    let projects = std::path::PathBuf::from(env.projects());
+    let moved = env.tmp.path().join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(
+        moved.join("b.jsonl"),
+        in_dir("b", "m2", "/work/demo", None) + "\n",
+    )
+    .unwrap();
+    link_dir(&moved, &projects.join("linked"));
+    // a link back to the top must not loop
+    link_dir(&projects, &moved.join("back"));
+    let app = tokenometro::config::App::new();
+    tokenometro::ingest::ingest(&app).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM msgs"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM files"), 2);
+}
+
+#[test]
+fn r53_a_custom_folder_with_an_apostrophe_installs_and_uninstalls_clean() {
+    let _g = lock();
+    let env = Env::new();
+    let other = env.tmp.path().join("O'Brien & co");
+    std::env::set_var("TOKENOMETRO_HOME", &other);
+    let (hook, status) = tokenometro::install::commands("7878");
+    tokenometro::install::edit_settings("add", true, "7878").unwrap();
+    tokenometro::install::edit_settings("add", true, "7878").unwrap();
+    let app = tokenometro::config::App::new();
+    let settings = tokenometro::paths::settings_file(&app.paths.home);
+    let read =
+        || -> Value { serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap() };
+    let installed = read();
+    tokenometro::install::edit_settings("remove", false, "7878").unwrap();
+    let removed = read();
+    std::env::remove_var("TOKENOMETRO_HOME");
+    assert!(hook.contains("Brien"), "{hook}");
+    assert!(status.contains("Brien"), "{status}");
+    assert_eq!(
+        installed["hooks"]["SessionStart"].as_array().unwrap().len(),
+        1
+    );
+    assert!(removed.get("hooks").is_none(), "{removed}");
+    assert!(removed.get("statusLine").is_none(), "{removed}");
+}
+
+#[test]
+fn r53_reading_again_repairs_the_old_compactions_and_messages() {
+    let _g = lock();
+    let env = Env::new();
+    let compact = json!({"type": "system", "subtype": "compact_boundary", "uuid": "c1",
+                         "isSidechain": true, "sessionId": "a", "timestamp": support::now_ts(2),
+                         "cwd": "/work/demo"})
+    .to_string();
+    let mut summary: Value = serde_json::from_str(&user_rec(
+        "u1",
+        "",
+        false,
+        "This session is being continued",
+    ))
+    .unwrap();
+    summary["isCompactSummary"] = json!(true);
+    env.write(
+        "a.jsonl",
+        &[
+            compact,
+            summary.to_string(),
+            user_rec("u2", "", false, "[Request interrupted by user]"),
+        ],
+    );
+    let app = tokenometro::config::App::new();
+    tokenometro::ingest::ingest(&app).unwrap();
+    // what an older version had stored
+    tokenometro::db::connect(&app)
+        .unwrap()
+        .execute_batch(
+            "UPDATE compacts SET sidechain=0, ts=NULL;
+             INSERT INTO prompts(uuid, day, session, client, chars) VALUES('u1','d','a','c',1),('u2','d','a','c',1);
+             UPDATE files SET offset=0",
+        )
+        .unwrap();
+    tokenometro::ingest::ingest(&app).unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM compacts WHERE sidechain=1 AND ts IS NOT NULL"),
+        1
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM prompts"), 0);
+}
+
+#[test]
+fn r53_the_program_in_a_custom_folder_uses_it_without_the_variable() {
+    let _g = lock();
+    let env = Env::new();
+    let other = env.tmp.path().join("custom");
+    let run = |program: &std::path::Path, arg: &str, home: Option<&std::path::Path>| {
+        let mut c = std::process::Command::new(program);
+        c.arg(arg).env("TOKENOMETRO_NO_START", "1");
+        if arg == "install" {
+            // any free port: the real Tokenometro of this computer may hold 7878
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            c.args(["--port", &free.local_addr().unwrap().port().to_string()]);
+        }
+        match home {
+            Some(h) => c.env("TOKENOMETRO_HOME", h),
+            None => c.env_remove("TOKENOMETRO_HOME"),
+        };
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_tokenometro"));
+    run(built, "install", Some(&other));
+    // an older install left in the default folder must not take over
+    let name = tokenometro::start::exe_name();
+    let default = std::path::PathBuf::from(tokenometro::paths::data_dir());
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::write(default.join(&name), "old").unwrap();
+    run(&other.join(&name), "ingest", None);
+    assert!(other.join("usage.db").is_file());
+    assert!(!default.join("usage.db").is_file());
+}

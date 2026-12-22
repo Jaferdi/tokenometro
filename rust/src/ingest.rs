@@ -502,22 +502,30 @@ fn read_known(
 }
 
 pub(crate) fn walk_jsonl(root: &str, out: &mut Vec<String>) {
+    walk_once(root, &mut std::collections::HashSet::new(), out);
+}
+
+/// Linked folders are followed (projects moved to another disk), and `seen` stops the loops.
+fn walk_once(
+    root: &str,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    out: &mut Vec<String>,
+) {
+    match std::fs::canonicalize(root) {
+        Ok(real) if !seen.insert(real.clone()) => return,
+        _ => {}
+    }
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
+    let mut links: Vec<String> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     for e in rd.flatten() {
         let path = e.path().to_string_lossy().into_owned();
         match e.file_type() {
             Ok(ft) if ft.is_dir() => dirs.push(path),
-            Ok(ft) if ft.is_symlink() => {
-                // os.walk(followlinks=False): a symlink to a directory is listed but not descended,
-                // and is not treated as a file either
-                if !e.path().is_dir() {
-                    files.push(path);
-                }
-            }
+            Ok(ft) if ft.is_symlink() && e.path().is_dir() => links.push(path),
             _ => files.push(path),
         }
     }
@@ -526,8 +534,9 @@ pub(crate) fn walk_jsonl(root: &str, out: &mut Vec<String>) {
             out.push(f);
         }
     }
-    for d in dirs {
-        walk_jsonl(&d, out);
+    // the real folders first, so their files keep their own path
+    for d in dirs.into_iter().chain(links) {
+        walk_once(&d, seen, out);
     }
 }
 
@@ -905,7 +914,8 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
     {
         db::exec(
             con,
-            "INSERT OR IGNORE INTO compacts(uuid, day, session, sidechain, ts) VALUES(?,?,?,?,?)",
+            "INSERT INTO compacts(uuid, day, session, sidechain, ts) VALUES(?,?,?,?,?)\
+             ON CONFLICT(uuid) DO UPDATE SET sidechain=excluded.sidechain, ts=excluded.ts",
             &[
                 db::from_json(dobj.get("uuid").unwrap_or(&Value::Null)),
                 db::s(&day),
@@ -1143,7 +1153,7 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                 &[db::from_json(dobj.get("parentUuid").unwrap_or(&Value::Null))],
             )?;
         }
-        if !has_result && side == 0 && !automatic {
+        if !has_result && side == 0 {
             let typed = |t: &str| {
                 let s = crate::pyfmt::py_lstrip(t);
                 !s.is_empty()
@@ -1162,7 +1172,7 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                     .any(|p| s.starts_with(p))
             };
             // one by one: an automatic block must not hide or swell what was typed next to it
-            let text: String = match content {
+            let text: String = match content.filter(|_| !automatic) {
                 Some(Value::String(s)) if typed(s) => s.clone(),
                 Some(Value::Array(a)) => {
                     let mut parts: Vec<&str> = Vec::new();
@@ -1193,6 +1203,14 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                         db::s(&cl),
                         db::i(clen(&text) as i64),
                     ],
+                )?;
+            } else {
+                // reading again repairs what an older version counted; a command with an
+                // expansion comes back with the record that follows it
+                db::exec(
+                    con,
+                    "DELETE FROM prompts WHERE uuid=?",
+                    &[db::from_json(uuid)],
                 )?;
             }
         }
