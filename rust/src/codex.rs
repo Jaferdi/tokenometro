@@ -196,7 +196,7 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             if let Some(lt) = local(&ts) {
                 db::exec(
                     con,
-                    "INSERT OR IGNORE INTO compacts VALUES(?,?,?)",
+                    "INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)",
                     &[
                         db::s(&format!("codex:{}:{ts_s}", thread_of(st))),
                         db::s(&lt.format("%Y-%m-%d").to_string()),
@@ -382,7 +382,7 @@ fn read_rollout(
         if !wanted_re().is_match(&buf[..buf.len().min(400)]) {
             continue;
         }
-        let Ok(d) = serde_json::from_slice::<Value>(&buf) else {
+        let Some(d) = crate::ingest::parse_record(&buf) else {
             continue;
         };
         match handle(con, app, &d, &mut st) {

@@ -21,7 +21,7 @@ fn rec_by_id<'a>(res: &'a Obj, id: &str) -> Option<&'a Obj> {
 }
 
 fn data_all(app: &App, days: i64) -> Obj {
-    data(app, &Ctx::new(), days, ALL, &app.cut_default).unwrap()
+    data(app, &Ctx::new(), days, ALL, &app.cut_default()).unwrap()
 }
 
 fn rec_for(app: &App, rid: &str) -> Option<Obj> {
@@ -37,7 +37,7 @@ fn ctx_today_plus(days: i64) -> String {
 
 // ---------------------------------------------------------------- PausesCardTest
 
-const GAP_HOOK: &str = r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 x.py"}]}]}}"#;
+const GAP_HOOK: &str = r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 tokenometro-x.py"}]}]}}"#;
 
 fn gaps_card(env: &Env, app: &App, hook: bool, since: Option<i64>) -> Vec<Obj> {
     env.write_settings(if hook { GAP_HOOK } else { "{}" });
@@ -177,7 +177,7 @@ fn test_the_hook_is_judged_by_pauses_share_of_the_spend_not_dollars_per_week() {
 
 // ---------------------------------------------------------------- ReadsCardTest
 
-const READ_HOOK: &str = r#"{"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "python3 x.py"}]}]}}"#;
+const READ_HOOK: &str = r#"{"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "python3 tokenometro-x.py"}]}]}}"#;
 
 fn big_read(sid: &str, days_ago: i64) -> Vec<String> {
     let mid = format!("{}_r", sid);
@@ -607,10 +607,22 @@ fn test_month_end_follows_the_last_seven_days() {
     let _g = lock();
     let env = Env::new();
     let app = App::new();
-    let p = pace_days(&env, &app, &[(1, 2), (3, 5)]);
-    assert!((f_of(&p, "rate") - model_cost(&app, "claude-opus-5-5") / 7.0).abs() < 1e-9);
+    // eight equal requests, seven of them in the last week
+    let p = pace_days(&env, &app, &[(1, 2), (3, 5), (10, 1)]);
+    let week = model_cost(&app, "claude-opus-5-5") * 7.0 / 8.0;
+    assert!((f_of(&p, "rate") - week / 7.0).abs() < 1e-9);
     assert!(f_of(&p, "proj") >= f_of(&p, "month"));
     assert!(p["odd"].is_null());
+}
+
+#[test]
+fn test_days_before_the_first_record_are_not_free() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let p = pace_days(&env, &app, &[(1, 2), (3, 5)]);
+    assert!((f_of(&p, "rate") - model_cost(&app, "claude-opus-5-5") / 3.0).abs() < 1e-9);
+    assert!(p["last_month"].is_null());
 }
 
 #[test]
@@ -876,7 +888,7 @@ fn test_the_reason_logged_by_claude_code_wins_over_the_guess() {
 }
 
 #[test]
-fn test_cache_dropped_by_the_server_is_left_out_of_the_impact() {
+fn test_previous_message_not_found_is_deduced_like_unavailable() {
     let _g = lock();
     let env = Env::new();
     let app = App::new();
@@ -902,65 +914,10 @@ fn test_cache_dropped_by_the_server_is_left_out_of_the_impact() {
             &[],
             false,
             Some("previous_message_not_found"),
-        ),
-    ];
-    assert!(detect(&env, &app, &lines, "cache-miss").is_none());
-}
-
-#[test]
-fn test_cache_dropped_by_the_server_is_mentioned_but_not_counted() {
-    let _g = lock();
-    let env = Env::new();
-    let app = App::new();
-    let lines = vec![
-        req(
-            "s1",
-            "a1",
-            30,
-            100_000,
-            2_000,
-            "claude-opus-5-5",
-            &[],
-            false,
-            None,
-        ),
-        req(
-            "s1",
-            "a2",
-            29,
-            101_000,
-            100_000,
-            "claude-opus-5-5",
-            &[],
-            false,
-            Some("previous_message_not_found"),
-        ),
-        req(
-            "s2",
-            "b1",
-            30,
-            100_000,
-            2_000,
-            "claude-opus-5-5",
-            &[],
-            false,
-            None,
-        ),
-        req(
-            "s2",
-            "b2",
-            29,
-            101_000,
-            100_000,
-            "claude-opus-5-5",
-            &[],
-            false,
-            Some("system_changed"),
         ),
     ];
     let r = detect(&env, &app, &lines, "cache-miss").expect("cache-miss");
     assert_eq!(i_of(&r, "metric"), 1);
-    assert!(str_of(&r, "evidence").contains("server had already dropped"));
 }
 
 #[test]

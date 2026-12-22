@@ -4,6 +4,7 @@ mod support;
 
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -93,14 +94,22 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
     let port = free_port();
     let mut child = Running(
         demo(temp.path(), &["--port", &port.to_string()])
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    wait_until("the demo to listen", || {
-        assert!(child.0.try_wait().unwrap().is_none(), "the demo ended");
-        TcpStream::connect(("127.0.0.1", port)).is_ok()
-    });
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    let printed = lines
+        .find_map(|l| {
+            let l = l.unwrap();
+            let at = l.find("/login?code=")?;
+            Some(l[at..].split_whitespace().next().unwrap().to_string())
+        })
+        .expect("the demo prints its address");
+    let (_, headers, _) = support::http(port, "GET", &printed, &[], b"");
+    let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
     let body = ureq::get(format!("http://127.0.0.1:{}/api/data?days=30", port))
+        .header("Cookie", &cookie)
         .call()
         .unwrap()
         .body_mut()

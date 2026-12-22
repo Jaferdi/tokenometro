@@ -30,25 +30,54 @@ fn first_type_re() -> &'static BytesRegex {
 fn wanted_any_re() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
-        BytesRegex::new(r#"(?-u)"type"\s*:\s*"(?:assistant|user)"|"compact_boundary""#).unwrap()
+        BytesRegex::new(
+            r#"(?-u)"type"\s*:\s*"(?:assistant|user|queued_command|ai-title)"|"compact_boundary""#,
+        )
+        .unwrap()
     })
 }
 
 fn secret_res() -> &'static Vec<(FancyRegex, &'static str)> {
     static RE: OnceLock<Vec<(FancyRegex, &'static str)>> = OnceLock::new();
     RE.get_or_init(|| {
-        let pats: [(&str, &str); 7] = [
+        let pats: [(&str, &str); 12] = [
+            // the whole header value, whatever the scheme
+            (r#"(?i)(authorization["']?\s*:\s*)[^'"]+"#, "${1}***"),
             (r"(?i)\b(bearer|basic)\s+\S+", "${1} ***"),
+            // NAME=value, NAME: value and "name": "value"
             (
-                r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|authorization|bearer)(\s*[:=]\s*|\s+)\S+",
+                r#"(?i)((?:[\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*|(?<![\w-])(?:\w+_)?pass)\\?["']?\s*[:=]\s*)(\\?"[^"]*"|'[^']*'|[^\s,}]+)"#,
+                "${1}***",
+            ),
+            // --password value; not "pwd && git …"
+            (
+                r#"(?i)(password|passwd|pwd|secret|token|api[_-]?key|bearer)(\s+)(?![&|;<>$(*])("[^"]*"|'[^']*'|\S+)"#,
                 "${1}${2}***",
             ),
-            (r"(?i)(?<!\S)(--defaults-extra-file=|-p)(?=\S)\S+", "${1}***"),
-            (r"(?i)(://)[^/\s:@]+:[^/\s@]+@", "${1}***@"),
-            (r"(?i)(?<!\S)(-u|--user)(\s+)\S+:\S+", "${1}${2}***"),
-            (r#"(?i)(cookie|set-cookie)(\s*:\s*)[^'"]+"#, "${1}${2}***"),
             (
-                r"(?<![/\w+=-])(?=[A-Za-z0-9+_=-]*\d)(?=[A-Za-z0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{32,}",
+                r#"(?i)\b(sshpass\s+-p\s+|docker\s+login\b[^|;&]*?\s-p\s+)("[^"]*"|'[^']*'|\S+)"#,
+                "${1}***",
+            ),
+            (r"(?i)(?<!\S)(--defaults-extra-file=|-p)(?=\S)\S+", "${1}***"),
+            // user info of a URL, with or without a user or a password
+            (
+                r#"(?i)(://)(?:[^/\s"'@:]*:(?!\d+/)[^\s"'@]*|[^/\s"'@:]+)@"#,
+                "${1}***@",
+            ),
+            (
+                r#"(?i)(hooks\.slack\.com/services/|discord(?:app)?\.com/api/webhooks/)[^\s"']+"#,
+                "${1}***",
+            ),
+            (r"(?<!\S)(-u|--user)(\s+|=|)[^\s:=-][^\s:]*:\S+", "${1}${2}***"),
+            (r#"(?i)(cookie|set-cookie)(\s*:\s*)[^'"]+"#, "${1}${2}***"),
+            // tokens with a known prefix, wherever they are
+            (
+                r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA)[A-Za-z0-9_-]{8,}",
+                "***",
+            ),
+            // any other long random-looking run; a branch made of short words is not one
+            (
+                r"(?<![/\\\w+=-])(?=[A-Za-z0-9+_=-]*\d)(?=[A-Za-z0-9+_=-]*[A-Za-z])(?=[A-Za-z0-9+_=-]*?[A-Za-z0-9+=]{16})[A-Za-z0-9+_=-]{32,}",
                 "***",
             ),
         ];
@@ -56,6 +85,18 @@ fn secret_res() -> &'static Vec<(FancyRegex, &'static str)> {
             .map(|(p, r)| (FancyRegex::new(p).expect("secret regex"), *r))
             .collect()
     })
+}
+
+/// Anything that looks like a secret becomes ***. Also run over what older versions stored.
+pub fn mask(text: &str) -> String {
+    let mut v = text.to_string();
+    for (rx, sub) in secret_res() {
+        match rx.try_replacen(&v, 0, *sub) {
+            Ok(new) => v = new.into_owned(),
+            Err(_) => return "***".to_string(), // never leave a secret unmasked on backtracking failure
+        }
+    }
+    v
 }
 
 /// Short summary of what the tool was asked, with secrets masked (stored locally only).
@@ -92,27 +133,38 @@ pub fn input_head(name: &Value, inp: &Value) -> String {
     let mut v = match v {
         Some(x) => x,
         None => inp
-            .values()
-            .find_map(|x| match x {
+            .iter()
+            .find_map(|(k, x)| match x {
+                // the name says it is a secret: the value alone would not
+                Value::String(s) if mask(&format!("{k}={s}")) != format!("{k}={s}") => {
+                    Some(format!("{k}=***"))
+                }
                 Value::String(s) => Some(s.clone()),
                 _ => None,
             })
             .unwrap_or_default(),
     };
     // git commands keep more: the branch tends to come after a long cd and is needed for "By branch / task"
-    let lim: usize = if matches!(name, Value::String(n) if n == "Bash") && v.contains("git ") {
+    let lim: usize = if matches!(name, Value::String(n) if n == "Bash" || n == "PowerShell")
+        && v.contains("git ")
+    {
         400
     } else {
         160
     };
     v = take_chars(&join_split_ws(&take_chars(&v, 8000)), 4000); // mask before cutting at lim
-    for (rx, sub) in secret_res() {
-        match rx.try_replacen(&v, 0, *sub) {
-            Ok(new) => v = new.into_owned(),
-            Err(_) => return "***".to_string(), // never leave a secret unmasked on backtracking failure
-        }
-    }
+    v = mask(&v);
     take_chars(&v, lim)
+}
+
+/// The whole path, for the tools that read or write one file.
+fn file_of(name: &Value, inp: &Value) -> Option<String> {
+    let name = name.as_str()?;
+    ["Read", "Edit", "Write", "MultiEdit"]
+        .contains(&name)
+        .then(|| inp.get("file_path").and_then(Value::as_str))
+        .flatten()
+        .map(mask)
 }
 
 /// _text_len(content): characters of text blocks, 6000 for each image.
@@ -134,7 +186,7 @@ pub fn text_len(content: Option<&Value>) -> Result<i64, HErr> {
                         _ => return Err(HErr::Skip),
                     },
                     Some("image") => n += 6000,
-                    _ => {}
+                    _ => n += clen(&Value::Object(b.clone()).to_string()) as i64,
                 }
             }
             Ok(n)
@@ -311,9 +363,11 @@ fn ingest_file(
     }
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) => {
             let _ = con.execute_batch("ROLLBACK");
-            return (0, None);
+            // gone between the listing and now is a normal deletion, anything else is worth knowing
+            let worth = e.kind() != std::io::ErrorKind::NotFound;
+            return (0, worth.then(|| e.to_string()));
         }
     };
     let mut reader = BufReader::with_capacity(1 << 16, file);
@@ -342,11 +396,13 @@ fn ingest_file(
         // key its value decides; otherwise look for the wanted types
         if let Some(m) = first_type_re().captures(&buf) {
             let ty = m.get(1).map(|x| x.as_bytes()).unwrap_or(b"");
-            let wanted: [&[u8]; 5] = [
+            let wanted: [&[u8]; 7] = [
                 b"assistant",
                 b"user",
                 b"system",
                 b"custom-title",
+                b"ai-title",
+                b"attachment",
                 b"api-request-shape",
             ];
             if !wanted.contains(&ty) {
@@ -355,9 +411,9 @@ fn ingest_file(
         } else if !wanted_any_re().is_match(&buf) {
             continue;
         }
-        let d: Value = match serde_json::from_slice(&buf) {
-            Ok(v) => v,
-            Err(_) => continue, // malformed or unexpected record: skip it
+        // malformed or unexpected record: skip it
+        let Some(d) = parse_record(&buf) else {
+            continue;
         };
         match handle(con, app, &d, is_sub) {
             Ok(()) => {
@@ -404,11 +460,22 @@ pub(crate) fn save_file_row(
     head: &[u8],
 ) -> Result<(), String> {
     con.execute(
-        "INSERT OR REPLACE INTO files(path, offset, size, head) VALUES(?,?,?,?)",
-        rusqlite::params![path, off, size, head],
+        "INSERT OR REPLACE INTO files(path, offset, size, head, tail) VALUES(?,?,?,?,?)",
+        rusqlite::params![path, off, size, head, tail_before(path, off)],
     )
     .map(|_| ())
     .map_err(db::err_str)
+}
+
+/// The last bytes already read: a file rewritten past its first ones does not keep them.
+fn tail_before(path: &str, off: i64) -> Option<Vec<u8>> {
+    let len = off.clamp(0, HEAD_BYTES as i64);
+    let mut f = File::open(path).ok()?;
+    f.seek(std::io::SeekFrom::Start((off - len).max(0) as u64))
+        .ok()?;
+    let mut buf = Vec::new();
+    f.take(len as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn read_known(
@@ -447,9 +514,7 @@ pub(crate) fn walk_jsonl(root: &str, out: &mut Vec<String>) {
             Ok(ft) if ft.is_symlink() => {
                 // os.walk(followlinks=False): a symlink to a directory is listed but not descended,
                 // and is not treated as a file either
-                if e.path().is_dir() {
-                    dirs.push(path);
-                } else {
+                if !e.path().is_dir() {
                     files.push(path);
                 }
             }
@@ -473,7 +538,7 @@ pub fn ingest(app: &App) -> Result<i64, String> {
 
 /// Same as ingest(), writing the "ingest error" warnings to `log` (tests capture stderr this way).
 pub fn ingest_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Result<i64, String> {
-    let _g = app.ingest_lock.lock().unwrap();
+    let _g = app.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
     ingest_locked_with(app, log)
 }
 
@@ -481,15 +546,22 @@ pub fn ingest_locked(app: &App) -> Result<i64, String> {
     ingest_locked_with(app, &mut std::io::stderr())
 }
 
+/// Walks over the transcripts so far, for the tests.
+pub static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Result<i64, String> {
+    SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let con = db::connect(app)?;
     let known = read_known(&con)?;
     let mut n_lines = 0i64;
     let mut errors: Vec<(String, String)> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
-    for d in &app.paths.projects_dirs {
+    app.paths.remember_projects_dirs();
+    for d in &app.paths.every_projects_dir() {
         walk_jsonl(d, &mut paths);
     }
+    // oldest first, so that a fork is read after the session it copies
+    paths.sort_by_cached_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let mut found: Vec<String> = Vec::new();
     for d in &app.paths.codex_dirs {
         walk_jsonl(d, &mut found);
@@ -533,6 +605,27 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
         {
             off = 0;
         }
+        if off > 0 {
+            let kept = db::q(
+                &con,
+                "SELECT hex(tail) t FROM files WHERE path=?",
+                &[db::s(path)],
+            )?;
+            let kept = kept
+                .first()
+                .and_then(|r| r.get("t"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let now: String = tail_before(path, off)
+                .unwrap_or_default()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect();
+            if !kept.is_empty() && kept != now {
+                off = 0;
+            }
+        }
+        keep_agent_meta(&con, path)?;
         let (n, err) = if rollouts.contains(path) {
             codex::ingest_file(&con, app, path, off, size, &head)
         } else {
@@ -556,7 +649,7 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
         }
     }
     {
-        let mut st = app.ingest_state.lock().unwrap();
+        let mut st = app.ingest_state.lock().unwrap_or_else(|e| e.into_inner());
         st.errors = errors.clone();
         // warn once per file and error (a retry of the same failure stays quiet), grouping identical errors
         let new: Vec<(String, String)> = errors
@@ -596,16 +689,46 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
 }
 
 pub fn maybe_ingest(app: &App, max_age: f64) -> Result<i64, String> {
-    let last = app.ingest_state.lock().unwrap().last_ingest;
-    if db::_now_epoch() - last < max_age {
+    let last = app
+        .ingest_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_ingest;
+    // a clock set back must not freeze the ingest until the old time comes round again
+    let fresh = |last: f64| (0.0..max_age).contains(&(db::_now_epoch() - last));
+    if fresh(last) {
         return Ok(0);
     }
-    let _g = app.ingest_lock.lock().unwrap();
-    let last = app.ingest_state.lock().unwrap().last_ingest;
-    if db::_now_epoch() - last < max_age {
+    let _g = app.ingest_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let last = app
+        .ingest_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_ingest;
+    if fresh(last) {
         return Ok(0);
     }
     ingest_locked_with(app, &mut std::io::stderr())
+}
+
+/// One JSONL record. A string cut in the middle of an emoji leaves half a UTF-16 pair, which is not
+/// valid JSON here: it becomes U+FFFD instead of losing the whole record.
+pub fn parse_record(line: &[u8]) -> Option<Value> {
+    if let Ok(v) = serde_json::from_slice(line) {
+        return Some(v);
+    }
+    static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::bytes::Regex::new(
+            r"(\\[uU][dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\\\)|\\u[dD][89a-fA-F][0-9a-fA-F]{2}",
+        )
+        .unwrap()
+    });
+    let fixed = re.replace_all(line, |c: &regex::bytes::Captures| {
+        c.get(1)
+            .map_or_else(|| br"\ufffd".to_vec(), |kept| kept.as_bytes().to_vec())
+    });
+    serde_json::from_slice(&fixed).ok()
 }
 
 /// glob */<session>/subagents/agent-<id>.meta.json across the projects folders.
@@ -618,24 +741,80 @@ pub fn agent_meta(paths: &Paths, session: Option<&Value>, agent: Option<&Value>)
         Some(v) => py_str_value(v),
         None => "None".to_string(),
     };
-    for d in &paths.projects_dirs {
+    for d in &paths.every_projects_dir() {
         let Ok(rd) = std::fs::read_dir(d) else {
             continue;
         };
         for e in rd.flatten() {
-            let f = e
-                .path()
-                .join(&sess)
-                .join("subagents")
-                .join(format!("agent-{}.meta.json", agent_s));
-            if f.is_file() {
-                if let Ok(v) = read_json(&f) {
-                    return v;
+            // workflows keep their agents in folders below subagents/
+            let mut dirs = vec![e.path().join(&sess).join("subagents")];
+            while let Some(dir) = dirs.pop() {
+                let f = dir.join(format!("agent-{}.meta.json", agent_s));
+                if f.is_file() {
+                    if let Ok(v) = read_json(&f) {
+                        return v;
+                    }
+                }
+                for sub in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    if sub.file_type().is_ok_and(|t| t.is_dir()) {
+                        dirs.push(sub.path());
+                    }
                 }
             }
         }
     }
     Value::Object(Obj::new())
+}
+
+/// Claude Code deletes old transcripts; the type and description of a subagent stay here.
+fn keep_agent_meta(con: &Connection, path: &str) -> Result<(), String> {
+    let path = std::path::Path::new(path);
+    let Some(agent) = path
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .and_then(|x| x.strip_prefix("agent-"))
+    else {
+        return Ok(());
+    };
+    // <session>/subagents[/<workflow>]/agent-<id>.jsonl
+    let session = path
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "subagents"))
+        .and_then(|a| a.parent())
+        .and_then(|a| a.file_name())
+        .and_then(|a| a.to_str());
+    let (Some(session), Ok(meta)) = (session, read_json(&path.with_extension("meta.json"))) else {
+        return Ok(());
+    };
+    db::exec(
+        con,
+        "INSERT OR REPLACE INTO agents(agent, session, meta) VALUES(?,?,?)",
+        &[db::s(agent), db::s(session), db::s(&meta.to_string())],
+    )?;
+    Ok(())
+}
+
+/// What was kept at ingest, or else what is still on disk.
+pub fn known_agent_meta(
+    con: &Connection,
+    paths: &Paths,
+    session: Option<&Value>,
+    agent: Option<&Value>,
+) -> Value {
+    let kept = db::q(
+        con,
+        "SELECT meta FROM agents WHERE session=? AND agent=?",
+        &[
+            session.map_or_else(db::n, db::from_json),
+            agent.map_or_else(db::n, db::from_json),
+        ],
+    )
+    .ok()
+    .and_then(|rows| {
+        let text = rows.first()?.get("meta")?.as_str()?.to_string();
+        serde_json::from_str(&text).ok()
+    });
+    kept.unwrap_or_else(|| agent_meta(paths, session, agent))
 }
 
 // ---- app-aware handler: identical to the Python _handle, with client_of(cwd) from the App ----
@@ -653,6 +832,18 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
             &[
                 db::from_json(dobj.get("sessionId").unwrap_or(&Value::Null)),
                 db::from_json(dobj.get("customTitle").unwrap_or(&Value::Null)),
+            ],
+        )?;
+        return Ok(());
+    }
+    if t_str == Some("ai-title") {
+        // the generated title never replaces one the user typed
+        db::exec(
+            con,
+            "INSERT OR IGNORE INTO titles(session, title) VALUES(?,?)",
+            &[
+                db::from_json(dobj.get("sessionId").unwrap_or(&Value::Null)),
+                db::from_json(dobj.get("aiTitle").unwrap_or(&Value::Null)),
             ],
         )?;
         return Ok(());
@@ -714,11 +905,13 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
     {
         db::exec(
             con,
-            "INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)",
+            "INSERT OR IGNORE INTO compacts(uuid, day, session, sidechain, ts) VALUES(?,?,?,?,?)",
             &[
                 db::from_json(dobj.get("uuid").unwrap_or(&Value::Null)),
                 db::s(&day),
                 db::from_json(&session_val),
+                db::i(side),
+                db::from_json(dobj.get("timestamp").unwrap_or(&Value::Null)),
             ],
         )?;
         return Ok(());
@@ -747,10 +940,14 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
         let cw1h = or_zero(oget(cc, "ephemeral_1h_input_tokens"));
         let cw_total = or_zero(oget(u, "cache_creation_input_tokens"));
         let default_cw5 = num_sub(&cw_total, &cw1h)?;
-        let cw5 = match oget(cc, "ephemeral_5m_input_tokens") {
+        let mut cw5 = match oget(cc, "ephemeral_5m_input_tokens") {
             Some(v) => or_zero(Some(v)),
             None => or_zero(Some(&default_cw5)),
         };
+        // a split that adds up to less than the total leaves writes nobody would pay for
+        if cw5.as_f64().unwrap_or(0.0) < default_cw5.as_f64().unwrap_or(0.0) {
+            cw5 = default_cw5.clone();
+        }
         let think = or_zero(oget(
             oget_obj(u, "output_tokens_details")?,
             "thinking_tokens",
@@ -772,10 +969,22 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
         let inp = or_zero(oget(u, "input_tokens"));
         let cr = or_zero(oget(u, "cache_read_input_tokens"));
         let out = or_zero(oget(u, "output_tokens"));
+        // no single answer gets near this: a broken record would give negative or absurd costs
+        let sane = |v: &Value| v.as_u64().is_some_and(|n| n <= 1_000_000_000);
+        if ![&inp, &cr, &out, &cw5, &cw1h].into_iter().all(sane) {
+            return Err(HErr::Skip);
+        }
         db::exec(
             con,
-            "INSERT OR REPLACE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent,\
-             inp, cw5, cw1h, cr, out, think, web, branch, miss) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            // a forked session repeats the messages: they stay with whoever had them first
+            "INSERT INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent,\
+             inp, cw5, cw1h, cr, out, think, web, branch, miss) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\
+             ON CONFLICT(id) DO UPDATE SET \
+             session=CASE WHEN excluded.sidechain<msgs.sidechain THEN excluded.session ELSE msgs.session END, \
+             agent=CASE WHEN excluded.sidechain<msgs.sidechain THEN excluded.agent ELSE msgs.agent END, \
+             sidechain=MIN(msgs.sidechain, excluded.sidechain), model=excluded.model, inp=excluded.inp, cw5=excluded.cw5, \
+             cw1h=excluded.cw1h, cr=excluded.cr, out=excluded.out, think=excluded.think, \
+             web=excluded.web, miss=excluded.miss",
             &[
                 db::from_json(&mid),
                 db::from_json(&ts_val),
@@ -812,9 +1021,11 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                             _ => val_s("?"),
                         };
                         let head = input_head(&b_name, b.get("input").unwrap_or(&Value::Null));
+                        let file = file_of(&b_name, b.get("input").unwrap_or(&Value::Null));
                         db::exec(
                             con,
-                            "INSERT OR IGNORE INTO tools(id,msg_id,day,session,client,name,sidechain,input_head) VALUES(?,?,?,?,?,?,?,?)",
+                            "INSERT INTO tools(id,msg_id,day,session,client,name,sidechain,input_head,file) VALUES(?,?,?,?,?,?,?,?,?) \
+                             ON CONFLICT(id) DO UPDATE SET input_head=COALESCE(tools.input_head, excluded.input_head), file=excluded.file",
                             &[
                                 db::from_json(b.get("id").unwrap_or(&Value::Null)),
                                 db::from_json(&mid),
@@ -824,6 +1035,7 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                                 db::from_json(&name_val),
                                 db::i(side),
                                 db::s(&head),
+                                file.as_deref().map_or_else(db::n, db::s),
                             ],
                         )?;
                     }
@@ -832,6 +1044,32 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                 _ => return Err(HErr::Skip),
             },
             _ => {}
+        }
+    } else if t_str == Some("attachment") {
+        // what you send while Claude is working arrives as an attachment, not as a user record
+        let Some(a) = dobj.get("attachment").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let text = a.get("prompt").and_then(Value::as_str).unwrap_or("");
+        if a.get("type").and_then(Value::as_str) == Some("queued_command")
+            && a.get("commandMode").and_then(Value::as_str) == Some("prompt")
+            && !truthy_val(dobj.get("isMeta"))
+            && !truthy_val(a.get("isMeta"))
+            && side == 0
+            && !text.trim().is_empty()
+        {
+            let uuid = a.get("source_uuid").or_else(|| dobj.get("uuid"));
+            db::exec(
+                con,
+                "INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars) VALUES(?,?,?,?,?)",
+                &[
+                    db::from_json(uuid.unwrap_or(&Value::Null)),
+                    db::s(&day),
+                    db::from_json(&session_val),
+                    db::s(&cl),
+                    db::i(clen(text) as i64),
+                ],
+            )?;
         }
     } else if t_str == Some("user") {
         let msg = as_obj_truthy(dobj.get("message"))?;
@@ -843,7 +1081,12 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                 if b.get("type").and_then(|x| x.as_str()) == Some("tool_result") {
                     has_result = true;
                     let rc = text_len(b.get("content"))?;
-                    let is_err = if truthy_val(b.get("is_error")) {
+                    // the user saying no, or stopping the turn, is not a failure of the tool
+                    let denied = matches!(
+                        dobj.get("toolDenialKind").and_then(Value::as_str),
+                        Some("user-rejected" | "cancelled" | "interrupted")
+                    );
+                    let is_err = if truthy_val(b.get("is_error")) && !denied {
                         1i64
                     } else {
                         0i64
@@ -860,9 +1103,67 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                 }
             }
         }
-        if !has_result && side == 0 && !truthy_val(dobj.get("isMeta")) {
+        // the compaction summary and other records Claude Code writes by itself are not messages
+        let automatic = ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"]
+            .iter()
+            .any(|k| truthy_val(dobj.get(*k)));
+        // a slash command only counts when the model gets its expansion; /clear and friends get none
+        let text = match content {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .find_map(|b| b.get("text").and_then(Value::as_str))
+                .unwrap_or(""),
+            _ => "",
+        }
+        .trim_start();
+        let uuid = dobj.get("uuid").unwrap_or(&Value::Null);
+        if !has_result && side == 0 && !automatic && text.starts_with("<command-") {
+            db::exec(
+                con,
+                "INSERT OR IGNORE INTO commands(uuid, day, session, client, chars) VALUES(?,?,?,?,?)",
+                &[
+                    db::from_json(uuid),
+                    db::s(&day),
+                    db::from_json(&session_val),
+                    db::s(&cl),
+                    db::i(clen(text) as i64),
+                ],
+            )?;
+        }
+        let expansion = truthy_val(dobj.get("isMeta"))
+            && !text.is_empty()
+            && !["<local-command", "Caveat:", "<system-reminder"]
+                .iter()
+                .any(|p| text.starts_with(p));
+        if side == 0 && expansion {
+            db::exec(
+                con,
+                "INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars) SELECT uuid, day, session, client, chars FROM commands WHERE uuid=?",
+                &[db::from_json(dobj.get("parentUuid").unwrap_or(&Value::Null))],
+            )?;
+        }
+        if !has_result && side == 0 && !automatic {
+            let typed = |t: &str| {
+                let s = crate::pyfmt::py_lstrip(t);
+                !s.is_empty()
+                    && ![
+                        "<command-",
+                        "<local-command",
+                        "<system-reminder",
+                        "<task-notification",
+                        "<bash-input>",
+                        "<bash-stdout>",
+                        "<bash-stderr>",
+                        "[Request interrupted",
+                        "Caveat:",
+                    ]
+                    .iter()
+                    .any(|p| s.starts_with(p))
+            };
+            // one by one: an automatic block must not hide or swell what was typed next to it
             let text: String = match content {
-                Some(Value::String(s)) => s.clone(),
+                Some(Value::String(s)) if typed(s) => s.clone(),
                 Some(Value::Array(a)) => {
                     let mut parts: Vec<&str> = Vec::new();
                     for b in a {
@@ -871,8 +1172,9 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                             continue;
                         }
                         match b.get("text") {
-                            None => parts.push(""),
-                            Some(Value::String(t)) => parts.push(t.as_str()),
+                            None => {}
+                            Some(Value::String(t)) if typed(t) => parts.push(t.as_str()),
+                            Some(Value::String(_)) => {}
                             Some(_) => return Err(HErr::Skip),
                         }
                     }
@@ -880,18 +1182,7 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                 }
                 _ => String::new(),
             };
-            let s = crate::pyfmt::py_lstrip(&text);
-            if !s.is_empty()
-                && ![
-                    "<command-",
-                    "<local-command",
-                    "<system-reminder",
-                    "<task-notification",
-                    "Caveat:",
-                ]
-                .iter()
-                .any(|p| s.starts_with(p))
-            {
+            if !text.is_empty() {
                 db::exec(
                     con,
                     "INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars) VALUES(?,?,?,?,?)",

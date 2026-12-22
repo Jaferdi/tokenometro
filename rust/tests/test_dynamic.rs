@@ -87,11 +87,18 @@ fn recs(_env: &Env, app: &App, days: i64) -> Vec<Obj> {
 
 fn heavy_and_light() -> Vec<String> {
     let mut lines = Vec::new();
+    // around noon of yesterday: relative to now, the groups straddled midnight at some hours
+    let noon = {
+        let day = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+        let at = day.and_hms_opt(12, 0, 0).unwrap();
+        let at = at.and_local_timezone(chrono::Local).unwrap();
+        (chrono::Local::now() - at).num_minutes()
+    };
     for i in 0..15 {
         lines.push(turn(
             &format!("h{}", i % 6),
             &format!("ho{}", i),
-            20 * 1440 + 60 + i,
+            20 * 1440 + noon + i,
             "/work/acme/heavy",
             Some("feature/big"),
             300_000,
@@ -102,7 +109,7 @@ fn heavy_and_light() -> Vec<String> {
         lines.push(turn(
             &format!("h{}", i % 6),
             &format!("hr{}", i),
-            60 + i,
+            noon + i,
             "/work/acme/heavy",
             Some("feature/big"),
             500_000,
@@ -113,7 +120,7 @@ fn heavy_and_light() -> Vec<String> {
         lines.push(turn(
             &format!("l{}", i % 6),
             &format!("lo{}", i),
-            20 * 1440 + 120 + i,
+            20 * 1440 + noon + 60 + i,
             "/work/beta/light",
             Some("main"),
             100_000,
@@ -124,7 +131,7 @@ fn heavy_and_light() -> Vec<String> {
         lines.push(turn(
             &format!("l{}", i % 6),
             &format!("lr{}", i),
-            200 + i,
+            noon + 120 + i,
             "/work/beta/light",
             Some("main"),
             100_000,
@@ -282,7 +289,7 @@ fn test_the_data_endpoint_carries_the_dynamic_card_with_its_benchmark_text() {
     let (env, app) = dyn_env();
     env.write("a.jsonl", &heavy_and_light());
     ingest(&app).unwrap();
-    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default()).unwrap();
     let dyn_recs: Vec<Obj> = r["recs"]
         .as_array()
         .unwrap()
@@ -298,7 +305,7 @@ fn test_the_data_endpoint_carries_the_dynamic_card_with_its_benchmark_text() {
     assert_eq!(str_of(bm, "verdict"), "worse");
     let text = str_of(bm, "text");
     assert!(text.contains("→"), "{}", text);
-    assert!(text.contains("not improving"), "{}", text);
+    assert!(text.contains("21 before: up"), "{}", text);
     let _ = dumps_ascii(&Value::Object(c.clone()));
     let _ = task_of("feature/ABC-1");
     let _ = branches_from_commands(&[]);

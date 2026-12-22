@@ -160,7 +160,7 @@ fn test_the_rust_release_asks_to_download_the_executable_whatever_the_install() 
     save_app(
         &env,
         "update.json",
-        json!({"checked": Utc::now().timestamp() as f64, "latest": "0.9.1", "url": "https://example.test/r"}),
+        json!({"checked": Utc::now().timestamp() as f64, "latest": "999.0.0", "url": "https://example.test/r"}),
     );
     for via in ["git", "plugin", "pipx"] {
         save_app(&env, "install.json", json!({ "via": via }));
@@ -300,7 +300,7 @@ fn test_a_model_we_do_not_know_takes_litellm_price_and_ours_win() {
     assert!((f_of(fut, "cache_write_1h") - 20.0).abs() < 1e-9);
     assert_eq!(p["_sources"], json!({"claude-future-9": "litellm"}));
     assert_ne!(p["claude-opus-5-5"]["input"], 90.0);
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     assert!(r["unpriced"].as_array().unwrap().is_empty());
     assert_eq!(r["litellm"], json!(["claude-future-9-20270101"]));
     assert_eq!(*calls.borrow(), vec![LITELLM_URL]);
@@ -337,7 +337,7 @@ fn test_local_prices_win_field_by_field_and_are_not_fetched() {
     assert_eq!(p["_currency"]["eur_per_usd"], 0.95);
     assert_eq!(p["_note"], repo["_note"]);
     assert!(
-        data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap()["unpriced"]
+        data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap()["unpriced"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -452,7 +452,7 @@ fn test_offline_changes_nothing() {
     let mut f = lite_fetch(calls, fail);
     background::refresh_prices_with(&app, false, &mut f);
     assert!(!load_prices(&app.paths).contains_key("claude-future-9"));
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     let names: Vec<Value> = r["unpriced"]
         .as_array()
         .unwrap()
@@ -616,7 +616,7 @@ fn test_card_offers_apply_and_then_shows_it_applied() {
             .clone(),
     ];
     let con = db::connect(&app).unwrap();
-    recs::attach_applied(&con, &mut recs).unwrap();
+    recs::attach_applied(&con, &app, &mut recs).unwrap();
     assert_eq!(
         (
             recs[0]["can_apply"].as_bool().unwrap(),
@@ -625,7 +625,7 @@ fn test_card_offers_apply_and_then_shows_it_applied() {
         (true, false)
     );
     settings::apply_rec(&app, "ctx").unwrap();
-    recs::attach_applied(&con, &mut recs).unwrap();
+    recs::attach_applied(&con, &app, &mut recs).unwrap();
     assert_eq!(recs[0]["can_apply"], false);
     assert_eq!(
         recs[0]["applied"]["day"],
@@ -800,7 +800,7 @@ fn csv_dicts(text: &str) -> Vec<std::collections::HashMap<String, String>> {
 fn test_unpriced_models_are_reported() {
     let _g = lock();
     let (_env, app) = report_env();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     let names: Vec<Value> = r["unpriced"]
         .as_array()
         .unwrap()

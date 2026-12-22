@@ -1,0 +1,26 @@
+name: Audit
+
+# The weekly run catches advisories published while nothing changes here.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main, develop]
+    paths: ["rust/Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["rust/Cargo.lock", ".github/workflows/audit.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Check Cargo.lock
+        run: cargo audit --file rust/Cargo.lock

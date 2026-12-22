@@ -1067,17 +1067,22 @@ fn serve_until_stopped(a: &Args, open_browser: fn(&str)) -> Result<(), String> {
         }
         if !ready && crate::start::listening(&port) {
             ready = true;
-            let url = format!("http://127.0.0.1:{}", port);
+            let control = folder.app().join(".control");
+            let url = crate::start::dashboard_url(&port, &control.to_string_lossy())?;
             println!(
                 "Demo with {} made-up sessions: {}  (Ctrl+C to stop; nothing is kept)",
                 sessions, url
             );
             if a.open {
-                open_browser(&url);
+                // the printed address keeps its own code, for another browser
+                open_browser(&crate::start::dashboard_url(
+                    &port,
+                    &control.to_string_lossy(),
+                )?);
             }
         }
         ticks += 1;
-        if ticks % 600 == 0 {
+        if ticks.is_multiple_of(600) {
             folder.mark_alive();
         }
         sleep(Wait::from_millis(100));
@@ -1113,7 +1118,7 @@ fn seed_history(app: &App) -> Result<(), String> {
     )?;
     let mut ctx = Ctx::new();
     ctx.set_lang(&app.lang_default, app);
-    let r = crate::data::data(app, &ctx, 7, ALL, &app.cut_default)?;
+    let r = crate::data::data(app, &ctx, 7, ALL, &app.cut_default())?;
     let mut recs: Vec<&Map<String, Value>> = r
         .get("recs")
         .and_then(Value::as_array)
@@ -1215,4 +1220,47 @@ pub fn serve() -> Result<(), String> {
 
 pub fn is_demo() -> bool {
     paths::tenv("DEMO", "0") == "1"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_child_gets_a_fake_home_on_every_os() {
+        let leaks = [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "OPENCODE_DB",
+            "WSL_DISTRO_NAME",
+            "WSL_INTEROP",
+            "TOKENOMETRO_AUTO_APPLY",
+        ];
+        for k in leaks {
+            std::env::set_var(k, "/real");
+        }
+        // a path that is never made: dropping the Folder finds nothing to delete
+        let folder = Folder(PathBuf::from("no-such-demo-folder"));
+        let args = Args {
+            port: 7879,
+            lang: "en".to_string(),
+            currency: "USD".to_string(),
+            open: false,
+        };
+        let mut cmd = Command::new("tokenometro");
+        isolate(&mut cmd, &folder, &args);
+        for k in leaks {
+            std::env::remove_var(k);
+        }
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for k in leaks {
+            assert_eq!(envs.get(std::ffi::OsStr::new(k)), Some(&None), "{k}");
+        }
+        for k in ["HOME", "USERPROFILE"] {
+            let home = envs[std::ffi::OsStr::new(k)].unwrap();
+            assert_eq!(home, folder.home().as_os_str(), "{k}");
+        }
+    }
 }

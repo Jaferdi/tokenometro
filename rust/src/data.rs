@@ -3,9 +3,11 @@ use crate::obj;
 
 use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
-use crate::ingest::{agent_meta, maybe_ingest};
+use crate::ingest::{known_agent_meta, maybe_ingest};
 use crate::paths::{self, tenv, Paths};
-use crate::prices::{cost_expr, cost_terms, load_prices, py_float, unpriced_indices};
+use crate::prices::{
+    cost_expr_for, cost_terms_for, load_prices, price_of, py_float, qualify, unpriced_indices,
+};
 use crate::pyfmt::*;
 use crate::recs::{self, Rec};
 use crate::timeutil::{self, parse_date};
@@ -22,9 +24,9 @@ pub const LIVE_MIN: i64 = 20;
 
 pub fn fmt_tok(ctx: &Ctx, app: &App, n: f64) -> String {
     let n = if n == 0.0 { 0.0 } else { n };
-    if n >= 1e9 {
+    if n >= 999.95e6 {
         format!("{}B", ctx.fnum(app, n / 1e9, 1))
-    } else if n >= 1e6 {
+    } else if n >= 999.5e3 {
         format!("{}M", ctx.fnum(app, n / 1e6, 1))
     } else if n >= 1e3 {
         format!("{:.0}K", n / 1e3)
@@ -36,6 +38,39 @@ pub fn fmt_tok(ctx: &Ctx, app: &App, n: f64) -> String {
 // ---------------------------------------------------------------- pace
 
 /// This month so far, where it ends at the pace of the last 7 full days, and last month for comparison.
+fn first_day(con: &Connection) -> Result<Option<NaiveDate>, String> {
+    let rows = db::q(con, "SELECT MIN(day) d FROM msgs WHERE day<>''", &[])?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.get("d"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_date))
+}
+
+/// A number of tokens written as a number or as text ("200000", "200k", "1m"); anything else is unset.
+fn token_count(v: &Value) -> Option<i64> {
+    let n = match v {
+        Value::String(t) => {
+            let t = t.trim().to_ascii_lowercase();
+            let (digits, unit) = match t.strip_suffix('k') {
+                Some(d) => (d, 1e3),
+                None => t.strip_suffix('m').map_or((t.as_str(), 1.0), |d| (d, 1e6)),
+            };
+            digits.trim().parse::<f64>().ok()? * unit
+        }
+        v => v.as_f64()?,
+    };
+    (n.is_finite() && n >= 1.0).then_some(n as i64)
+}
+
+/// The autocompact limit the user configured, if any.
+fn compact_limit(app: &App) -> Option<i64> {
+    read_config(app)
+        .get("autoCompactWindow")
+        .and_then(num_i)
+        .filter(|n| *n > 0)
+}
+
 pub fn pace(
     con: &Connection,
     _ctx: &Ctx,
@@ -82,11 +117,14 @@ pub fn pace(
     for i in 0..(today - first).num_days() {
         mtd_before += cost(first + Duration::days(i));
     }
+    // days before the first record are unknown, not free
+    let since = first_day(con)?;
     let mut rate_sum = 0.0f64;
     for i in 1..=7 {
         rate_sum += cost(today - Duration::days(i));
     }
-    let rate = rate_sum / 7.0;
+    let known = since.map_or(7, |d| (today - d).num_days().clamp(1, 7));
+    let rate = rate_sum / known as f64;
     let proj = mtd_before + cost(today).max(rate) + rate * (days_in - today.day() as i64) as f64;
     let mut la: Vec<SqlArg> = vec![
         s(&prev_first.format("%Y-%m-%d").to_string()),
@@ -101,11 +139,15 @@ pub fn pace(
         ),
         &la,
     )?;
-    let last_val = last_row
-        .first()
-        .and_then(|r| r.get("c"))
-        .cloned()
-        .unwrap_or(val_i(0));
+    let last_val = if since.is_some_and(|d| d > prev_first) {
+        Value::Null
+    } else {
+        last_row
+            .first()
+            .and_then(|r| r.get("c"))
+            .cloned()
+            .unwrap_or(val_i(0))
+    };
     let mut out = Obj::new();
     out.insert("month".to_string(), val_f(mtd_before + cost(today)));
     out.insert("proj".to_string(), val_f(proj));
@@ -153,7 +195,7 @@ pub fn pace(
                 con,
                 &format!(
                     "SELECT m.session, t.title, SUM({}) cost FROM msgs m LEFT JOIN titles t ON t.session = m.session WHERE m.day = ?{} GROUP BY m.session ORDER BY cost DESC LIMIT 1",
-                    c_expr.replace("model", "m.model"),
+                    qualify(c_expr, "m.model"),
                     cw_cond.replace("client", "m.client").replace("src", "m.src")
                 ),
                 &ta,
@@ -180,18 +222,44 @@ fn task_re() -> &'static FancyRegex {
     static RE: OnceLock<FancyRegex> = OnceLock::new();
     RE.get_or_init(|| {
         FancyRegex::new(
-            r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]+-[0-9]+)(?![0-9])|(?<![0-9])([0-9]{3,})(?![0-9])",
+            // ENG-123 anywhere, eng-123 at the start of a segment, or a number on its own
+            r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]+-[0-9]+)(?![0-9])|(?:^|/)([a-z][a-z0-9]+-[0-9]+)(?![A-Za-z0-9])|(?<![^/_#-])([0-9]{3,})(?![^/_#-])",
         )
         .unwrap()
     })
 }
 
+// words that open a branch name and are not a tracker's prefix
+const NOT_A_PREFIX: [&str; 9] = [
+    "bug", "feat", "feature", "fix", "hotfix", "issue", "release", "task", "version",
+];
+
 pub fn task_of(branch: &str) -> Option<String> {
-    let rx = task_re();
-    let caps = rx.captures(branch).ok().flatten()?;
-    caps.get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().to_string())
+    for caps in task_re().captures_iter(branch).flatten() {
+        if let Some(m) = caps.get(1) {
+            return Some(m.as_str().to_string());
+        }
+        if let Some(m) = caps.get(2) {
+            let (prefix, number) = m.as_str().rsplit_once('-')?;
+            return Some(if NOT_A_PREFIX.contains(&prefix) {
+                number.to_string()
+            } else {
+                m.as_str().to_uppercase()
+            });
+        }
+        let m = caps.get(3)?;
+        // 2026-09 is a date, not ticket 2026
+        let month = branch[m.end()..]
+            .strip_prefix('-')
+            .and_then(|r| r.get(..2))
+            .and_then(|r| r.parse::<u8>().ok());
+        let year =
+            m.as_str().len() == 4 && (m.as_str().starts_with("19") || m.as_str().starts_with("20"));
+        if !(year && month.is_some_and(|n| (1..=12).contains(&n))) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    None
 }
 
 fn git_branch_re() -> &'static Regex {
@@ -202,11 +270,11 @@ fn git_branch_re() -> &'static Regex {
         let pat = format!(
             concat!(
                 r#"(?:^|[;&|(\n]\s*)git\s+(?:-C\s+(?P<dir>\S+)\s+)?(?:"#,
-                r#"(?:switch|checkout)(?:\s+-[qfm]+|\s+--(?:quiet|force|merge|no-track|track)\b)*\s+-[qf]*[cCbB]\s+(?P<new>{br})"#,
-                r#"|switch(?:\s+-[qfm]+|\s+--[\p{{L}}\p{{N}}_-]+)*\s+(?:-t\s+)?(?:origin/)?(?P<sw>{br})"#,
-                r#"|checkout(?:\s+-[qf]+)*\s+(?:-t\s+|--track\s+)?(?:origin/)?(?P<co>(?:feature|feat|fix|bugfix|hotfix|release|task|chore|refactor|docs|test)/{br})"#,
+                r#"(?:switch|checkout)(?:\s+-[qfm]+|\s+--(?:quiet|force|merge|no-track|track)\b)*\s+-[qf]*[cCbB]\s+["']?(?P<new>{br})"#,
+                r#"|switch(?:\s+-[qfm]+|\s+--[\p{{L}}\p{{N}}_-]+)*\s+(?:-t\s+)?["']?(?:origin/)?(?P<sw>{br})"#,
+                r#"|checkout(?:\s+-[qf]+)*\s+(?:-t\s+|--track\s+)?["']?(?:origin/)?(?P<co>(?:feature|feat|fix|bugfix|hotfix|release|task|chore|refactor|docs|test)/{br})"#,
                 r#"|worktree\s+add\s+(?:-\S+\s+)*?-[bB]\s+(?P<wt>{br})"#,
-                r#"|branch\s+-[mM]\s+\S+\s+(?P<mv>{br})"#,
+                r#"|branch\s+-[mM]\s+(?:[^\s;&|)]+[ \t]+)?["']?(?P<mv>{br})"#,
                 r#"|push(?:\s+-\S+)*\s+[\p{{L}}\p{{N}}_][\p{{L}}\p{{N}}_.-]*\s+(?:HEAD:)?(?P<push>{br}))"#
             ),
             br = br
@@ -231,8 +299,26 @@ const BRANCH_WEIGHT: [(&str, i64); 6] = [
 const DEFAULT_BRANCHES: [&str; 6] = ["main", "master", "develop", "development", "trunk", "HEAD"];
 
 fn re_fullmatch(pat: &str, s: &str) -> bool {
-    let re = Regex::new(&format!(r"\A(?:{})\z", pat)).unwrap();
-    re.is_match(s)
+    // compiled once each: this runs for every git command of every session
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> =
+        OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    seen.entry(pat.to_string())
+        .or_insert_with(|| Regex::new(&format!(r"\A(?:{})\z", pat)).unwrap())
+        .is_match(s)
+}
+
+/// Git accepts almost any name for a branch it is told to create; `$` and friends are a shell variable.
+fn not_a_new_branch(b: &str) -> bool {
+    b.starts_with('-')
+        || b.contains([
+            '$', '`', '<', '>', '{', '}', '~', '^', ':', '?', '*', '[', '\\',
+        ])
+        || b.contains("..")
+        || DEFAULT_BRANCHES.contains(&b)
 }
 
 fn not_a_branch(b: &str) -> bool {
@@ -249,8 +335,7 @@ fn not_a_branch(b: &str) -> bool {
     if re_fullmatch(r"[0-9a-f]{7,40}", b) {
         return true;
     }
-    let tail = Regex::new(r"\.[A-Za-z]{1,5}$").unwrap();
-    if tail.is_match(b) {
+    if re_fullmatch(r".*\.[A-Za-z]{1,5}", b) {
         return true;
     }
     re_fullmatch(r"v?\d+(?:\.\d+)+(?:[-.][\p{L}\p{N}_.]+)?", b)
@@ -291,8 +376,23 @@ pub fn branches_from_commands(cmds: &[String]) -> (Option<String>, HashSet<Strin
             if kind.is_empty() {
                 continue;
             }
+            // deleting a remote branch, or pushing a tag, is not working on it
+            let words = caps.get(0).map_or("", |m| m.as_str());
+            if kind == "push"
+                && (b == "tag"
+                    || words
+                        .split_whitespace()
+                        .any(|w| w == "--delete" || w == "-d"))
+            {
+                continue;
+            }
             let b = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
-            if not_a_branch(&b) {
+            let creates = ["new", "wt", "mv"].contains(&kind);
+            if if creates {
+                not_a_new_branch(&b)
+            } else {
+                not_a_branch(&b)
+            } {
                 continue;
             }
             let weight = BRANCH_WEIGHT
@@ -347,6 +447,21 @@ pub fn branches_from_commands(cmds: &[String]) -> (Option<String>, HashSet<Strin
     (Some(b), rs)
 }
 
+/// The folder holding `.git` above `path`, when it is still on disk; otherwise `path` itself.
+fn repo_root(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let root = p
+        .is_dir()
+        .then(|| p.ancestors().find(|a| a.join(".git").exists()))
+        .flatten()
+        .map(|a| a.to_string_lossy().into_owned());
+    root.as_deref()
+        .unwrap_or(path)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
 struct BranchRaw {
     branch: String,
     project: String,
@@ -389,10 +504,10 @@ pub fn branches(
     let loose = db::q(
         con,
         &format!(
-            "SELECT session, MIN(project) project, MIN(client) client, SUM({}) cost, MIN(day) first, MAX(day) last FROM msgs WHERE (branch IS NULL OR branch IN ('', 'HEAD')) AND {} AND session NOT IN (SELECT session FROM msgs WHERE branch IS NOT NULL AND branch NOT IN ('', 'HEAD')) GROUP BY session",
-            c_expr, w
+            "SELECT session, MIN(project) project, MIN(client) client, SUM({}) cost, MIN(day) first, MAX(day) last FROM msgs WHERE (branch IS NULL OR branch IN ('', 'HEAD')) AND {} AND session NOT IN (SELECT session FROM msgs WHERE session IS NOT NULL AND branch IS NOT NULL AND branch NOT IN ('', 'HEAD') AND {}) GROUP BY session",
+            c_expr, w, w
         ),
-        a,
+        &[a, a].concat(),
     )?;
     let mut raw: Vec<BranchRaw> = raw_rows
         .iter()
@@ -417,7 +532,7 @@ pub fn branches(
             let ph = vec!["?"; chunk.len()].join(",");
             let mut args: Vec<SqlArg> = chunk.iter().map(db::from_json).collect();
             let sql = format!(
-                "SELECT session, input_head FROM tools WHERE name='Bash' AND input_head LIKE '%git %' AND session IN ({}) ORDER BY rowid",
+                "SELECT session, input_head FROM tools WHERE name IN ('Bash','PowerShell') AND input_head LIKE '%git %' AND session IN ({}) ORDER BY rowid",
                 ph
             );
             let rows = db::q(con, &sql, &args)?;
@@ -466,11 +581,31 @@ pub fn branches(
     }
     let mut groups: Vec<Group> = Vec::new();
     let mut keys: Vec<(String, String)> = Vec::new(); // ("t"/"b", value)
+    let folders: Vec<(&str, String)> = raw
+        .iter()
+        .filter(|r| r.repos.is_none())
+        .map(|r| (r.branch.as_str(), repo_root(&r.project)))
+        .collect();
     for r in &raw {
         let task = task_of(&r.branch);
-        let repo = paths::basename(r.project.trim_end_matches(['/', '\\']));
+        let root = repo_root(&r.project);
+        // a folder that is gone cannot be asked for its root: inside another one of the branch, it is part of it
+        let inside = folders.iter().any(|(b, f)| {
+            *b == r.branch
+                && root
+                    .strip_prefix(f.as_str())
+                    .is_some_and(|x| x.starts_with('/'))
+        });
+        let repo = paths::basename(&root);
         let tag = if task.is_some() { "t" } else { "b" };
-        let key_val = task.clone().unwrap_or_else(|| r.branch.clone());
+        let mut key_val = task.clone().unwrap_or_else(|| r.branch.clone());
+        // every GitHub or GitLab repository numbers its own issues
+        if task
+            .as_ref()
+            .is_some_and(|t| t.bytes().all(|c| c.is_ascii_digit()))
+        {
+            key_val = format!("{key_val}\n{}", py_str_value(&r.client));
+        }
         let pos = keys.iter().position(|(t, v)| *t == tag && *v == key_val);
         let idx = match pos {
             Some(i) => i,
@@ -492,6 +627,7 @@ pub fn branches(
         let g = &mut groups[idx];
         if let Some(rs) = &r.repos {
             g.repos.extend(rs.iter().cloned());
+        } else if inside {
         } else if !repo.is_empty() {
             g.repos.insert(repo);
         } else {
@@ -545,6 +681,45 @@ pub fn branches(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     rows.truncate(200);
+    if !rows.is_empty() {
+        let from_commands: HashSet<&str> = raw
+            .iter()
+            .filter(|r| r.repos.is_some())
+            .flat_map(|r| r.sids.iter().map(String::as_str))
+            .collect();
+        let without = db::q(
+            con,
+            &format!(
+                "SELECT session, SUM({}) cost, MAX(day) last FROM msgs WHERE (branch IS NULL OR branch IN ('', 'HEAD')) AND {} GROUP BY session",
+                c_expr, w
+            ),
+            a,
+        )?;
+        let (mut cost, mut sessions, mut last) = (0.0, 0i64, String::new());
+        for r in &without {
+            if !from_commands.contains(str_of(r, "session").as_str()) {
+                cost += f_of(r, "cost");
+                sessions += 1;
+                last = last.max(str_of(r, "last"));
+            }
+        }
+        if cost >= 0.005 {
+            let row = obj! {
+                "branch" => val_s(""),
+                "none" => Value::Bool(true),
+                "task" => Value::Null,
+                "repos" => Value::Array(Vec::new()),
+                "clients" => Value::Array(Vec::new()),
+                "cost" => val_f(cost),
+                "first" => Value::Null,
+                "last" => val_s(&last),
+                "sessions" => val_i(sessions),
+            };
+            if let Value::Object(m) = row {
+                rows.push(m);
+            }
+        }
+    }
     let _ = ctx;
     let _ = app;
     Ok(rows)
@@ -554,7 +729,7 @@ pub fn branches(
 
 fn import_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^\s*@(\S+)\s*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?m)(?:^|\s)@([\w~./\\:-]*[\w/\\-])").unwrap())
 }
 
 /// Size of a CLAUDE.md plus the files it pulls in with @path lines (Claude Code inlines them).
@@ -566,8 +741,14 @@ pub fn claude_md_chars(paths: &Paths, path: &str, depth: i32) -> i64 {
     let text = decode_text_lossy(&bytes);
     let mut n = clen(&text) as i64;
     if depth < 3 {
+        // Claude Code does not follow an @path quoted as code or commented out
+        static QUOTED: OnceLock<Regex> = OnceLock::new();
+        let quoted = QUOTED.get_or_init(|| {
+            Regex::new(r"(?s)<!--.*?-->|```.*?(?:```|\z)|~~~.*?(?:~~~|\z)|`[^`\n]*`").unwrap()
+        });
+        let prose = quoted.replace_all(&text, " ");
         let matches: Vec<String> = import_re()
-            .captures_iter(&text)
+            .captures_iter(&prose)
             .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
             .collect();
         for p in matches {
@@ -593,14 +774,16 @@ pub fn fixed_cost(
     t: &Obj,
     total: f64,
 ) -> Result<Obj, String> {
+    let cpt = db::chars_per_token(con)?;
     let t_cr = t.get("cr").and_then(|v| v.as_str()).unwrap_or("");
     let t_cw = t.get("cw").and_then(|v| v.as_str()).unwrap_or("");
+    // a session that started before the period still has its base in its first reply, not in the
+    // smallest one of the period: what is computed per session looks at all of its messages
+    let real = "sidechain=0 AND (inp+cw5+cw1h+cr)>0";
+    let in_period = format!("{real} AND session IN (SELECT session FROM msgs WHERE {w})");
     let mins_rows = db::q(
         con,
-        &format!(
-            "SELECT MIN(inp+cw5+cw1h+cr) FROM msgs WHERE sidechain=0 AND (inp+cw5+cw1h+cr)>0 AND {} GROUP BY session",
-            w
-        ),
+        &format!("SELECT MIN(inp+cw5+cw1h+cr) FROM msgs WHERE {in_period} GROUP BY session"),
         a,
     )?;
     let mut mins: Vec<i64> = mins_rows
@@ -614,43 +797,77 @@ pub fn fixed_cost(
         mins[mins.len() / 2]
     };
     let base = format!(
-        "SELECT session, MIN(MIN(inp+cw5+cw1h+cr), {}) base, MIN(model) model, SUM(cw1h) > SUM(cw5) h1 FROM msgs WHERE sidechain=0 AND (inp+cw5+cw1h+cr)>0 AND {} GROUP BY session",
-        med, w
+        "SELECT session, MIN(MIN(inp+cw5+cw1h+cr), {med}) base, (SELECT f.model FROM msgs f WHERE f.session = msgs.session AND f.sidechain=0 ORDER BY f.ts LIMIT 1) model FROM msgs WHERE {in_period} GROUP BY session"
     );
-    let reread = t_cr
-        .replace("cr*", "b.base*")
-        .replace("model", "msgs.model");
+    let first = format!(
+        "SELECT * FROM (SELECT id, session, day, client, src, model, cw5, cw1h, cr, \
+         ROW_NUMBER() OVER (PARTITION BY session ORDER BY ts, rowid) n FROM msgs WHERE {in_period}) WHERE n=1"
+    );
+    // every reply after the first one reads the base from the cache
+    let reread = qualify(&t_cr.replace("cr*", "b.base*"), "msgs.model");
     let mut aa: Vec<SqlArg> = a.to_vec();
+    aa.extend(a.iter().cloned());
     aa.extend(a.iter().cloned());
     let r = db::q(
         con,
         &format!(
-            "SELECT COUNT(DISTINCT b.session) sessions, COALESCE(SUM({}),0) reread, COUNT(*) turns FROM msgs JOIN ({}) b ON b.session=msgs.session WHERE msgs.sidechain=0 AND {}",
-            reread, base, w.replace("day", "msgs.day").replace("client", "msgs.client")
+            "SELECT COALESCE(SUM({reread}),0) reread, COUNT(*) turns FROM msgs \
+             JOIN ({base}) b ON b.session=msgs.session JOIN ({first}) f ON f.session=msgs.session \
+             WHERE msgs.sidechain=0 AND msgs.id<>f.id AND {}",
+            w.replace("day", "msgs.day")
+                .replace("client", "msgs.client")
+                .replace("src", "msgs.src")
         ),
         &aa,
     )?
     .into_iter()
     .next()
     .unwrap_or_default();
-    // written to the cache once per session; every later turn only reads it
-    let write = t_cw
-        .replace("(cw5*", "(base*(1-h1)*")
-        .replace("cw1h*", "base*h1*");
+    // the first reply says how much of the base it wrote to the cache and how much was there already
+    let written = "MIN(b.base, f.cw5+f.cw1h)";
+    let parts_of_first = format!(
+        "SELECT f.day, f.client, f.src, f.model, {written}*1.0*f.cw5/MAX(f.cw5+f.cw1h,1) w5, \
+         {written}*1.0*f.cw1h/MAX(f.cw5+f.cw1h,1) w1, MIN(b.base-{written}, f.cr) rd \
+         FROM ({first}) f JOIN ({base}) b ON b.session=f.session"
+    );
+    let write = format!(
+        "{} + {}",
+        t_cw.replace("(cw5*", "(w5*").replace("cw1h*", "w1*"),
+        t_cr.replace("cr*", "rd*")
+    );
     let one = db::q(
         con,
+        &format!("SELECT COALESCE(SUM({write}),0) c, COUNT(*) n FROM ({parts_of_first}) WHERE {w}"),
+        &aa,
+    )?
+    .into_iter()
+    .next()
+    .unwrap_or_default();
+    let mut two: Vec<SqlArg> = a.to_vec();
+    two.extend(a.iter().cloned());
+    let bases = db::q(
+        con,
         &format!(
-            "SELECT COALESCE(SUM({}),0) c, COALESCE(AVG(base),0) base FROM ({})",
-            write, base
+            "SELECT COUNT(*) n, COALESCE(AVG(base),0) base, \
+             AVG(CASE WHEN session IN (SELECT session FROM shapes) THEN base END) measured FROM ({base})"
         ),
         a,
     )?
     .into_iter()
     .next()
     .unwrap_or_default();
-    let wr = f_of(&one, "c");
-    let base_avg = f_of(&one, "base");
-    let cost = f_of(&r, "reread") + wr;
+    // never more than what was really paid for the cache in the period
+    let paid = db::q(
+        con,
+        &format!("SELECT COALESCE(SUM({t_cr} + {t_cw}),0) c FROM msgs WHERE sidechain=0 AND {w}"),
+        a,
+    )?;
+    let paid = paid.first().map(|p| f_of(p, "c")).unwrap_or(0.0);
+    let base_avg = f_of(&bases, "base");
+    // the breakdown subtracts sizes of the sessions that were measured, so it starts from theirs
+    let measured_base = f_of(&bases, "measured");
+    let cost = (f_of(&r, "reread") + f_of(&one, "c")).min(paid);
+    let turns = i_of(&r, "turns") + i_of(&one, "n");
     let shapes = db::q(
         con,
         &format!(
@@ -677,7 +894,7 @@ pub fn fixed_cost(
     };
     for s in &shapes {
         if n != 0.0 {
-            let sys = f_of(s, "system_chars") / 4.0 / n;
+            let sys = f_of(s, "system_chars") / cpt / n;
             let prev_sys = get_part(&parts, "system");
             set_part(&mut parts, "system".to_string(), prev_sys + sys);
             let parts_val = s
@@ -693,7 +910,7 @@ pub fn fixed_cost(
             };
             if let Value::Object(m) = parsed {
                 for (k, v) in m {
-                    let add = num_f(&v).unwrap_or(0.0) / 4.0 / n;
+                    let add = num_f(&v).unwrap_or(0.0) / cpt / n;
                     let prev_add = get_part(&parts, &k);
                     set_part(&mut parts, k.clone(), prev_add + add);
                 }
@@ -706,15 +923,15 @@ pub fn fixed_cost(
             &paths::join(&app.paths.claude_home, "CLAUDE.md"),
             0,
         ) as f64
-            / 4.0;
+            / cpt;
         let known: f64 = parts.iter().map(|(_, v)| *v).sum();
-        if g != 0.0 && base_avg - known > g {
+        if g != 0.0 && measured_base - known > g {
             set_part(&mut parts, "claude_md".to_string(), g);
         }
     }
     let known: f64 = parts.iter().map(|(_, v)| *v).sum();
-    if n != 0.0 && base_avg > known {
-        set_part(&mut parts, "rest".to_string(), base_avg - known);
+    if n != 0.0 && measured_base > known {
+        set_part(&mut parts, "rest".to_string(), measured_base - known);
     }
     let mut servers: Vec<(String, f64, i64)> = Vec::new(); // name, chars, sessions
     for s in &shapes {
@@ -748,7 +965,7 @@ pub fn fixed_cost(
         servers_obj.insert(
             name.clone(),
             obj! {
-                "tokens" => val_i(round_int(chars / 4.0 / *sessions as f64)),
+                "tokens" => val_i(round_int(chars / cpt / *sessions as f64)),
                 "sessions" => val_i(*sessions),
             },
         );
@@ -775,9 +992,9 @@ pub fn fixed_cost(
     let _ = ctx;
     Ok(
         match obj! {
-            "sessions" => val_i(i_of(&r, "sessions")),
+            "sessions" => val_i(i_of(&bases, "n")),
             "base" => val_i(round_int(base_avg)),
-            "turns" => val_i(i_of(&r, "turns")),
+            "turns" => val_i(turns),
             "cost" => val_f(cost),
             "share" => val_f(share),
             "measured" => val_i(shapes.len() as i64),
@@ -816,10 +1033,21 @@ fn plugin_versions(app: &App, name: &str, mkt: &str) -> Vec<String> {
     glob_mtime_sorted(&dir)
         .into_iter()
         .map(|(p, _)| p)
+        // a version that was replaced stays on disk for a while, marked
+        .filter(|p| paths::is_dir(p) && !paths::exists(&paths::join(p, ".orphaned_at")))
         .collect()
 }
 
 /// Only the keys that affect cost; the whole settings.json is never returned.
+/// What sits between the opening `---` and the next one: nothing else in an agent file sets its model.
+fn front_matter(text: String) -> String {
+    let Some(body) = text.strip_prefix("---") else {
+        return String::new();
+    };
+    let end = body.find("\n---").unwrap_or(body.len());
+    format!("---{}", &body[..end])
+}
+
 pub fn read_config(app: &App) -> Obj {
     let mut cfg = Obj::new();
     cfg.insert("autoCompactWindow".to_string(), Value::Null);
@@ -833,16 +1061,16 @@ pub fn read_config(app: &App) -> Obj {
     cfg.insert("statusline".to_string(), Value::Bool(false));
     cfg.insert("caveman".to_string(), Value::Bool(false));
     cfg.insert("cbm".to_string(), Value::Bool(false));
-    let st: Obj = match read_json(std::path::Path::new(&paths::join(
-        &app.paths.claude_home,
-        "settings.json",
-    ))) {
-        Ok(Value::Object(m)) => m,
-        _ => Obj::new(),
-    };
+    let st = crate::settings::read_settings(&app.paths.settings).unwrap_or_else(|_| {
+        cfg.insert("unreadable".to_string(), Value::Bool(true));
+        Obj::new()
+    });
     cfg.insert(
         "autoCompactWindow".to_string(),
-        st.get("autoCompactWindow").cloned().unwrap_or(Value::Null),
+        st.get("autoCompactWindow")
+            .and_then(token_count)
+            .map(val_i)
+            .unwrap_or(Value::Null),
     );
     cfg.insert(
         "promptCacheTtl".to_string(),
@@ -875,32 +1103,53 @@ pub fn read_config(app: &App) -> Obj {
             }
         }
     }
-    let mut read_guard = false;
-    for h in &hook_sets {
-        if let Some(Value::Array(arr)) = h.get("PreToolUse") {
-            for m in arr {
-                if let Value::Object(m) = m {
-                    let matcher = m
-                        .get("matcher")
-                        .filter(|v| py_truthy(v))
-                        .map(py_str_value)
-                        .unwrap_or_default();
-                    if matcher.contains("Read") {
-                        read_guard = true;
-                    }
-                }
-            }
-        }
-    }
+    // any other hook on the same event does something else: ours is told apart by its script name
+    let ours = |entry: &Value, names: &[&str]| -> bool {
+        entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.get("command").map(py_str_value))
+            .any(|c| {
+                let c = c.to_lowercase().replace('_', "-");
+                names.iter().any(|n| c.contains(n))
+            })
+    };
+    let entries = |event: &str| -> Vec<Value> {
+        hook_sets
+            .iter()
+            .filter_map(|h| h.get(event).and_then(Value::as_array))
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    let read_guard = entries("PreToolUse").iter().any(|m| {
+        let matcher = m.get("matcher").map(py_str_value).unwrap_or_default();
+        matcher.contains("Read") && ours(m, &["tokenometro", "read-guard"])
+    });
     cfg.insert("read_guard".to_string(), Value::Bool(read_guard));
-    let gap_hook = hook_sets
+    let gap_hook = entries("UserPromptSubmit")
         .iter()
-        .any(|h| h.get("UserPromptSubmit").map(py_truthy).unwrap_or(false));
+        .any(|m| ours(m, &["tokenometro", "cache-gap"]));
     cfg.insert("gap_hook".to_string(), Value::Bool(gap_hook));
     cfg.insert(
         "statusline".to_string(),
-        Value::Bool(st.get("statusLine").map(py_truthy).unwrap_or(false)),
+        Value::Bool(
+            st.get("statusLine")
+                .filter(|v| py_truthy(v))
+                .is_some_and(|v| {
+                    let command = v.get("command").and_then(Value::as_str).unwrap_or("");
+                    !command.contains("tokenometro") || command.contains("--tee")
+                }),
+        ),
     );
+    // with every hook switched off, none of them is running, and neither is the statusLine
+    if st.get("disableAllHooks").map(py_truthy).unwrap_or(false) {
+        for k in ["read_guard", "gap_hook", "statusline"] {
+            cfg.insert(k.to_string(), Value::Bool(false));
+        }
+    }
     let ctx_re = Regex::new(r"(?i)context[-_]?meter|status[-_]?line|ctx[-_]?bar").unwrap();
     let ctx_plugins: Vec<Value> = enabled
         .iter()
@@ -922,10 +1171,15 @@ pub fn read_config(app: &App) -> Obj {
     );
     cfg.insert(
         "cbm".to_string(),
-        Value::Bool(paths::exists(&paths::join(
-            &app.paths.home,
-            ".local/bin/codebase-memory-mcp",
-        ))),
+        Value::Bool(
+            [
+                ".local/bin/codebase-memory-mcp",
+                ".local/bin/codebase-memory-mcp.exe",
+                "AppData/Local/Programs/codebase-memory-mcp/codebase-memory-mcp.exe",
+            ]
+            .iter()
+            .any(|p| paths::exists(&paths::join(&app.paths.home, p))),
+        ),
     );
     cfg.insert(
         "bashOutputMaxChars".to_string(),
@@ -935,10 +1189,37 @@ pub fn read_config(app: &App) -> Obj {
         Some(Value::Object(env)) => env
             .get("CLAUDE_CODE_SUBAGENT_MODEL")
             .cloned()
+            // "inherit" is the same as not setting it
+            .filter(|v| v.as_str() != Some("inherit"))
             .unwrap_or(Value::Null),
         _ => Value::Null,
     };
     cfg.insert("subagent_model".to_string(), subagent_model);
+    let forced = st
+        .get("env")
+        .and_then(|e| e.get("CLAUDE_CODE_SUBAGENT_MODEL_FORCE"))
+        .is_some_and(|v| py_truthy(v) && !matches!(py_str_value(v).as_str(), "0" | "false"));
+    cfg.insert("subagent_force".to_string(), Value::Bool(forced));
+    // the environment variable and the per-model setting win over autoCompactWindow
+    let by_env = st
+        .get("env")
+        .and_then(|e| e.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+        .filter(|v| py_truthy(v))
+        .and_then(|v| py_str_value(v).trim().parse::<i64>().ok())
+        .map(val_i);
+    let by_model = st
+        .get("modelSettings")
+        .and_then(|v| v.as_object())
+        .and_then(|m| {
+            m.values()
+                .filter_map(|x| x.get("autoCompactWindow"))
+                .find(|v| py_truthy(v))
+        })
+        .cloned();
+    if let Some(limit) = by_env.or(by_model) {
+        cfg.insert("autoCompactWindow".to_string(), limit);
+        cfg.insert("acw_override".to_string(), Value::Bool(true));
+    }
     let effort = {
         let ms = st
             .get("modelSettings")
@@ -976,7 +1257,7 @@ pub fn read_config(app: &App) -> Obj {
                     if !f.ends_with(".md") {
                         continue;
                     }
-                    let head = match read_head(std::path::Path::new(&f), 1500) {
+                    let head = match read_head(std::path::Path::new(&f), -1).map(front_matter) {
                         Ok(h) => h,
                         Err(_) => continue,
                     };
@@ -1000,11 +1281,50 @@ pub fn read_config(app: &App) -> Obj {
         }
     }
     cfg.insert("opus_plugin_agents".to_string(), Value::Array(opus_agents));
+    // every agent that names its own model, and which of them name Opus
+    let mut own = Vec::new();
+    let mut own_opus = Vec::new();
+    let mut folders = vec![(String::new(), paths::join(&app.paths.claude_home, "agents"))];
+    for (key, on) in &enabled {
+        if let (true, Some((name, mkt))) = (py_truthy(on), key.split_once('@')) {
+            if let Some(last) = plugin_versions(app, name, mkt).last() {
+                folders.push((format!("{name}:"), paths::join(last, "agents")));
+            }
+        }
+    }
+    for (prefix, dir) in folders {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let file = e.path();
+            if file.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(head) = read_head(&file, -1).map(front_matter) else {
+                continue;
+            };
+            let Some(model) = head_re.captures(&head).map(|c| c[1].to_string()) else {
+                continue;
+            };
+            if model == "inherit" {
+                continue;
+            }
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+            let agent = format!("{prefix}{stem}");
+            if model.contains("opus") {
+                own_opus.push(val_s(&agent));
+            }
+            own.push(val_s(&agent));
+        }
+    }
+    cfg.insert("own_model_agents".to_string(), Value::Array(own));
+    cfg.insert("own_opus_agents".to_string(), Value::Array(own_opus));
     let read_rule = match read_head(
         std::path::Path::new(&paths::join(&app.paths.claude_home, "CLAUDE.md")),
         -1,
     ) {
-        Ok(text) => text.contains("offset"),
+        // the two words of a read-by-ranges rule, near each other
+        Ok(text) => Regex::new(r"(?is)\boffset\b.{0,120}\blimit\b|\blimit\b.{0,120}\boffset\b")
+            .unwrap()
+            .is_match(&text),
         Err(_) => false,
     };
     cfg.insert("read_rule".to_string(), Value::Bool(read_rule));
@@ -1016,8 +1336,8 @@ pub fn read_config(app: &App) -> Obj {
 pub fn session_detail(app: &App, sid: &str) -> Result<Obj, String> {
     let con = db::connect(app)?;
     let prices = load_prices(&app.paths);
-    let c_expr = cost_expr(&prices);
-    let terms = cost_terms(&prices);
+    let c_expr = cost_expr_for(&prices, &db::models(&con)?);
+    let terms = cost_terms_for(&prices, &db::models(&con)?);
     let t = Value::Object({
         let mut m = Obj::new();
         for (k, v) in terms {
@@ -1051,6 +1371,12 @@ pub fn session_detail(app: &App, sid: &str) -> Result<Obj, String> {
         "tools".to_string(),
         Value::Array(tools.into_iter().map(Value::Object).collect()),
     );
+    let totals = db::q(
+        &con,
+        "SELECT (SELECT COUNT(DISTINCT name) FROM tools WHERE session=?1) tools_total, (SELECT COUNT(DISTINCT agent) FROM msgs WHERE session=?1 AND sidechain=1) agents_total",
+        &[s(sid)],
+    )?;
+    r.extend(totals.into_iter().flatten());
     let big_calls = db::q(
         &con,
         "SELECT name, input_head, result_chars, sidechain FROM tools WHERE session=? ORDER BY result_chars DESC LIMIT 8",
@@ -1070,7 +1396,7 @@ pub fn session_detail(app: &App, sid: &str) -> Result<Obj, String> {
     )?;
     let mut ag: Vec<Value> = Vec::new();
     for mut x in ag_rows {
-        let meta = agent_meta(&app.paths, Some(&val_s(sid)), x.get("agent"));
+        let meta = known_agent_meta(&con, &app.paths, Some(&val_s(sid)), x.get("agent"));
         let typ = meta.get("agentType").cloned().unwrap_or(Value::Null);
         let desc = meta.get("description").cloned().unwrap_or(Value::Null);
         x.insert("type".to_string(), typ);
@@ -1086,6 +1412,15 @@ pub fn session_detail(app: &App, sid: &str) -> Result<Obj, String> {
         ),
         &[s(sid)],
     )?;
+    let compacted: Vec<String> = db::q(
+        &con,
+        "SELECT ts FROM compacts WHERE session=? AND sidechain=0 AND ts IS NOT NULL",
+        &[s(sid)],
+    )?
+    .iter()
+    .map(|r| str_of(r, "ts"))
+    .collect();
+    let mut last_main = String::new();
     let mut segs: Vec<Obj> = Vec::new();
     let mut cur: Option<usize> = None;
     let mut prev: Option<f64> = None;
@@ -1095,7 +1430,18 @@ pub fn session_detail(app: &App, sid: &str) -> Result<Obj, String> {
         let side = vals.get(1).and_then(num_i).unwrap_or(0) != 0;
         let cx = vals.get(2).and_then(num_f).unwrap_or(0.0);
         let co = vals.get(3).and_then(num_f);
+        let at = ts.as_str().unwrap_or("");
+        let summarised = !side
+            && prev.is_some()
+            && compacted
+                .iter()
+                .any(|c| c.as_str() > last_main.as_str() && c.as_str() <= at);
+        if !side {
+            last_main = at.to_string();
+        }
+        // the drop in context is the only clue in transcripts read before the time was stored
         let new_seg = cur.is_none()
+            || summarised
             || (!side && prev.is_some() && cx < prev.unwrap() * 0.5 && prev.unwrap() > 100000.0);
         if new_seg {
             segs.push(
@@ -1146,11 +1492,8 @@ fn price_of_word(prices: &Obj, word: &str) -> Option<Obj> {
         .filter(|k| !k.starts_with('_') && k.contains(word))
         .collect();
     keys.sort();
-    let k = keys.last()?;
-    match prices.get(*k) {
-        Some(Value::Object(m)) => Some(m.clone()),
-        _ => None,
-    }
+    // with the fields the user left out filled in, as everywhere else
+    keys.last().map(|k| price_of(prices).get(k).clone())
 }
 
 fn doc_ext_re() -> &'static Regex {
@@ -1176,11 +1519,22 @@ pub fn model_fit(
     let rows = db::q(
         con,
         &format!(
-            "SELECT session, SUM(CASE WHEN sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, SUM(CASE WHEN model LIKE '%opus%' THEN {} ELSE 0 END) opus_cost, SUM(CASE WHEN model LIKE '%opus%' THEN inp ELSE 0 END) inp, SUM(CASE WHEN model LIKE '%opus%' THEN out ELSE 0 END) out, SUM(CASE WHEN model LIKE '%opus%' THEN cr ELSE 0 END) cr, SUM(CASE WHEN model LIKE '%opus%' THEN cw5 ELSE 0 END) cw5, SUM(CASE WHEN model LIKE '%opus%' THEN cw1h ELSE 0 END) cw1h FROM msgs WHERE {} GROUP BY session",
+            "SELECT session, SUM({}) cost, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN {} ELSE 0 END) opus_cost, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN inp ELSE 0 END) inp, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN out ELSE 0 END) out, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN cr ELSE 0 END) cr, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN cw5 ELSE 0 END) cw5, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN cw1h ELSE 0 END) cw1h FROM msgs WHERE {} GROUP BY session",
             c_expr, c_expr, w
         ),
         a,
     )?;
+    let of_period = format!("session IN (SELECT session FROM msgs WHERE {w})");
+    let whole: std::collections::HashMap<String, (f64, f64)> = db::q(
+        con,
+        &format!(
+            "SELECT session, SUM(CASE WHEN sidechain=0 THEN 1 ELSE 0 END) turns, SUM(CASE WHEN model LIKE '%opus%' AND sidechain=0 THEN {c_expr} ELSE 0 END) opus_cost FROM msgs WHERE {of_period} GROUP BY session"
+        ),
+        a,
+    )?
+    .iter()
+    .map(|r| (str_of(r, "session"), (f_of(r, "turns"), f_of(r, "opus_cost"))))
+    .collect();
     let edit_tools = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
     let ph = vec!["?"; edit_tools.len()].join(",");
     let mut ta: Vec<SqlArg> = a.to_vec();
@@ -1189,10 +1543,11 @@ pub fn model_fit(
     }
     let tl_rows = db::q(
         con,
-        &format!("SELECT session, name, input_head, is_error FROM tools WHERE {} AND (name IN ({}) OR name='Bash')", w, ph),
+        &format!("SELECT session, name, COALESCE(file, input_head) input_head, is_error FROM tools WHERE {} AND (name IN ({}) OR name IN ('Bash','PowerShell'))", of_period, ph),
         &ta,
     )?;
     let mut tl: Vec<(String, Obj)> = Vec::new();
+    let mut files: HashSet<(String, String)> = HashSet::new();
     for r in &tl_rows {
         let sid = str_of(r, "session");
         let idx = match tl.iter().position(|(s, _)| *s == sid) {
@@ -1210,11 +1565,13 @@ pub fn model_fit(
         };
         let t = &mut tl[idx].1;
         let name = str_of(r, "name");
-        if name == "Bash" {
+        if name == "Bash" || name == "PowerShell" {
             t.insert(
                 "errs".to_string(),
                 val_i(i_of(t, "errs") + r.get("is_error").and_then(num_i).unwrap_or(0)),
             );
+        } else if !files.insert((sid.clone(), str_of(r, "input_head"))) {
+            // files are counted, not the calls that touched them
         } else if doc_ext_re().is_match(&str_of(r, "input_head")) {
             t.insert("docs".to_string(), val_i(i_of(t, "docs") + 1));
         } else {
@@ -1244,9 +1601,10 @@ pub fn model_fit(
         let er = t.as_ref().map(|t| i_of(t, "errs")).unwrap_or(0);
         let docs = t.as_ref().map(|t| i_of(t, "docs")).unwrap_or(0);
         let s_save = opus_cost - reprice(&son, r);
+        let (turns, all_opus) = whole.get(&sid).copied().unwrap_or_default();
         let (m, save, why): (&str, f64, String) = if ed == 0
-            && f_of(r, "turns") <= 10.0
-            && opus_cost < 2.0
+            && turns <= 10.0
+            && all_opus < 2.0
             && hai.is_some()
         {
             (
@@ -1352,7 +1710,7 @@ pub fn model_fit(
             "impact_note" => val_s(ctx.tr(app, "upper bound: same tokens at the smaller model's price; a smaller model may need more turns", "techo: mismos tokens con el precio del modelo menor; un modelo menor puede necesitar más turnos")),
             "confidence" => val_s(ctx.tr(app, "medium (the rule looks at what the session did, not how hard it was)", "media (la regla mira lo que hizo la sesión, no lo difícil que era)")),
             "evidence" => val_s(&ev),
-            "action" => val_s(ctx.tr(app, "At the start: /model sonnet to review, research, document or take notes; /model opusplan for bounded changes; Opus only for debugging and big changes. You can switch mid-session.", "Al empezar: /model sonnet para revisar, investigar, documentar o notas; /model opusplan para cambios acotados; Opus solo para depuración y cambios grandes. Se puede cambiar a mitad de sesión.")),
+            "action" => val_s(ctx.tr(app, "At the start: /model sonnet to review, research, document or take notes; /model opusplan for bounded changes; Opus only for debugging and big changes. Choose at the start or right after /clear: switching later rewrites the cache.", "Al empezar: /model sonnet para revisar, investigar, documentar o notas; /model opusplan para cambios acotados; Opus solo para depuración y cambios grandes. Elige al empezar o justo tras /clear: cambiar más tarde reescribe la caché.")),
             "verify" => val_s(ctx.tr(app, "This card's saving drops week by week and Sonnet's cost grows in «By model».", "El ahorro de esta tarjeta baja semana a semana y crece el coste de Sonnet en «Por modelo».")),
             "tradeoff" => val_s(ctx.tr(app, "Sonnet gets hard code right less often: if you have to redo it, the saving is lost.", "Sonnet acierta menos en código difícil: si toca repetir, el ahorro se pierde.")),
             "metric" => val_f(round_n(saving, 1)),
@@ -1477,8 +1835,13 @@ pub fn plan_info(
     fs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut d: Option<Obj> = None;
     let mut at: Option<DateTime<FixedOffset>> = None;
-    if let Some((last, _)) = fs.last() {
+    // the newest reading that says something; a half-written or foreign file must not hide it
+    let mut last_path = String::new();
+    for (last, _) in fs.iter().rev() {
         if let Ok(Value::Object(m)) = read_json(std::path::Path::new(last)) {
+            if !matches!(m.get("limits"), Some(Value::Array(l)) if !l.is_empty()) {
+                continue;
+            }
             if let Some(ms) = m.get("at").and_then(num_f) {
                 let secs = ms / 1000.0;
                 let whole = secs.floor();
@@ -1489,6 +1852,8 @@ pub fn plan_info(
                 {
                     at = Some(utc_to_off(dt));
                     d = Some(m);
+                    last_path = last.clone();
+                    break;
                 }
             }
         }
@@ -1507,7 +1872,6 @@ pub fn plan_info(
     }
     let d = d.unwrap();
     let at = at.unwrap();
-    let last_path = fs.last().map(|(p, _)| p.clone()).unwrap_or_default();
     let source = if last_path == app.paths.plan_file {
         "statusLine"
     } else {
@@ -1536,15 +1900,18 @@ pub fn plan_info(
             Some(x) => x,
             None => continue,
         };
-        let Some(reset) = timeutil::parse_iso_keep_offset(raw_reset) else {
+        let Some(reset) =
+            timeutil::parse_iso_keep_offset(raw_reset).map(|t| utc_to_off(t.with_timezone(&Utc)))
+        else {
             continue;
         };
         let sp = span_for(&kind);
         let start = reset - sp;
         let pv = lim_obj.get("percentUsed").cloned().unwrap_or(val_i(0));
         let pv = if py_truthy(&pv) { pv } else { val_i(0) };
-        let pct =
-            py_float(&pv).ok_or_else(|| "could not convert percentUsed to float".to_string())?;
+        let Some(pct) = py_float(&pv) else {
+            continue;
+        };
         let at_iso = iso_off(&at);
         let at_cost_row = db::q(
             con,
@@ -1561,8 +1928,14 @@ pub fn plan_info(
             .unwrap_or(val_i(0));
         let _ = db::exec(
             con,
-            "INSERT OR IGNORE INTO plan_hist(at, kind, pct, cost) VALUES(?,?,?,?)",
-            &[s(&at_iso), s(&kind), f(pct), db::from_json(&at_cost)],
+            "INSERT OR IGNORE INTO plan_hist(at, kind, pct, cost, start) VALUES(?,?,?,?,?)",
+            &[
+                s(&at_iso),
+                s(&kind),
+                f(pct),
+                db::from_json(&at_cost),
+                s(&iso_off(&start)),
+            ],
         );
         if reset.with_timezone(&Utc) <= now {
             // the reading belongs to a window that already reset
@@ -1584,7 +1957,9 @@ pub fn plan_info(
         let cap_args = vec![s(&kind), s(&iso_off(&utc_to_off(now - Duration::days(30))))];
         let cap_rows = db::q(
             con,
-            "SELECT cost, pct FROM plan_hist WHERE kind=? AND pct >= 10 AND at >= ? ORDER BY at DESC LIMIT 15",
+            &format!(
+                "SELECT CASE WHEN h.start IS NULL THEN h.cost ELSE (SELECT COALESCE(SUM({c_expr}),0) FROM msgs WHERE src='claude' AND ts >= h.start AND ts <= h.at || 'Z') END cost, h.pct pct FROM plan_hist h WHERE h.kind=? AND h.pct >= 10 AND h.at >= ? ORDER BY h.at DESC LIMIT 15"
+            ),
             &cap_args,
         )?;
         let mut caps: Vec<f64> = cap_rows
@@ -1593,7 +1968,7 @@ pub fn plan_info(
                 let c = r.get("cost").and_then(num_f);
                 let p = r.get("pct").and_then(num_f);
                 match (c, p) {
-                    (Some(c), Some(p)) if p != 0.0 => Some(c * 100.0 / p),
+                    (Some(c), Some(p)) if p != 0.0 && c > 0.0 => Some(c * 100.0 / p),
                     _ => None,
                 }
             })
@@ -1604,6 +1979,9 @@ pub fn plan_info(
         } else {
             Some(caps[caps.len() / 2])
         };
+        // far more spent than the ceiling allows for the official %: the plan changed, say nothing
+        let spent = num_f(&at_cost).unwrap_or(0.0);
+        let cap = cap.filter(|c| 100.0 * spent / c <= 2.0 * pct + 10.0);
         let reset_min = ((reset.with_timezone(&Utc) - now)
             .num_microseconds()
             .unwrap_or(0) as f64
@@ -1615,7 +1993,11 @@ pub fn plan_info(
         w.insert("pct".to_string(), val_f(pct));
         w.insert(
             "reset".to_string(),
-            val_s(&timeutil::to_local(reset).format("%d-%m %H:%M").to_string()),
+            val_s(
+                &timeutil::to_local(reset)
+                    .format("%Y-%m-%dT%H:%M")
+                    .to_string(),
+            ),
         );
         w.insert("reset_min".to_string(), val_i(reset_min));
         w.insert(
@@ -1629,16 +2011,18 @@ pub fn plan_info(
         w.insert("cap".to_string(), cap.map(val_f).unwrap_or(Value::Null));
         w.insert("cap_n".to_string(), val_i(caps.len() as i64));
         w.insert("left".to_string(), Value::Null);
+        w.insert("full".to_string(), Value::Bool(pct >= 100.0));
         w.insert("eta".to_string(), Value::Null);
         w.insert("pct_now".to_string(), Value::Null);
         if let Some(cap) = cap {
             let c_now = f_of(&now_, "c");
-            let left = (cap - c_now).max(0.0);
+            // the official reading is the truth; local spend only adds what came after it
+            let since_reading = (c_now - num_f(&at_cost).unwrap_or(c_now)).max(0.0);
+            let pct_now = (pct + 100.0 * since_reading / cap).min(100.0);
+            let left = cap * (100.0 - pct_now).max(0.0) / 100.0;
             w.insert("left".to_string(), val_f(left));
-            w.insert(
-                "pct_now".to_string(),
-                val_f((100.0 * c_now / cap).min(100.0)),
-            );
+            w.insert("full".to_string(), Value::Bool(pct >= 100.0 || left <= 0.0));
+            w.insert("pct_now".to_string(), val_f(pct_now));
             let hours = ((now - start.with_timezone(&Utc))
                 .num_microseconds()
                 .unwrap_or(0) as f64
@@ -1646,7 +2030,9 @@ pub fn plan_info(
                 / 3600.0)
                 .max(0.25);
             let rate = c_now / hours;
-            if rate > 0.0 && left > 0.0 {
+            let elapsed_enough = (now - start.with_timezone(&Utc)).num_seconds() as f64
+                >= sp.num_seconds() as f64 * 0.1;
+            if elapsed_enough && rate > 0.0 && left > 0.0 {
                 let eta_us = (left / rate * 3600.0 * 1e6).round() as i64;
                 let eta = now + Duration::microseconds(eta_us);
                 if eta < reset.with_timezone(&Utc) {
@@ -1654,7 +2040,7 @@ pub fn plan_info(
                         "eta".to_string(),
                         val_s(
                             &timeutil::to_local(utc_to_off(eta))
-                                .format("%d-%m %H:%M")
+                                .format("%Y-%m-%dT%H:%M")
                                 .to_string(),
                         ),
                     );
@@ -1684,7 +2070,7 @@ pub fn plan_info(
                     let scf = num_f(&sc).unwrap_or(0.0);
                     plan.insert(
                         kind.clone(),
-                        obj!{"cost" => sc.clone(), "pct" => cap.map(|c| val_f(100.0 * scf / c)).unwrap_or(Value::Null)},
+                        obj!{"cost" => sc.clone(), "pct" => cap.map(|c| val_f(100.0 * scf / c)).unwrap_or(Value::Null), "window" => Value::Bool(true)},
                     );
                 }
             }
@@ -1767,11 +2153,22 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
         };
         let pct = p(c_cw);
         let lvl = if pct >= 20.0 { "warn" } else { "info" };
+        let long = f_of(&k, "cw1h");
+        let (idle_en, idle_es) = if long <= 0.0 {
+            ("5 minutes", "5 minutos")
+        } else if long >= f_of(&k, "cw") {
+            ("1 h", "1 h")
+        } else {
+            (
+                "5 minutes or 1 h, by cache length,",
+                "5 minutos o 1 h, según la caché,",
+            )
+        };
         let text = ctx.trf(app,
-            format!("Cache write: {} with only {}% of the tokens (1 h: {}%, costs 2× input). It is paid on compaction ({} times), on opening a session ({}), on switching model and after more than 1 h idle.",
-                ctx.money(app, c_cw, 0), ctx.fnum(app, 100.0 * tw / ctx_or, 1), pf(100.0 * f_of(&k, "cw1h") / tw, 0), py_str_value(k.get("compacts").unwrap_or(&Value::Null)), py_str_value(k.get("sessions").unwrap_or(&Value::Null))),
-            format!("Escritura de caché: {} con solo el {}% de los tokens (1 h: {}%, cuesta 2× la entrada). Se paga al compactar ({} veces), al abrir sesión ({}), al cambiar de modelo y tras más de 1 h parado.",
-                ctx.money(app, c_cw, 0), ctx.fnum(app, 100.0 * tw / ctx_or, 1), pf(100.0 * f_of(&k, "cw1h") / tw, 0), py_str_value(k.get("compacts").unwrap_or(&Value::Null)), py_str_value(k.get("sessions").unwrap_or(&Value::Null))));
+            format!("Cache write: {} with {}{}% of the tokens (1 h: {}%, costs 2× input). It is paid on compaction ({} times), on opening a session ({}), on switching model and after more than {idle_en} idle.",
+                ctx.money(app, c_cw, 0), if 200.0 * tw / ctx_or < pct { "only " } else { "" }, ctx.fnum(app, 100.0 * tw / ctx_or, 1), pf(100.0 * f_of(&k, "cw1h") / tw, 0), py_str_value(k.get("compacts").unwrap_or(&Value::Null)), py_str_value(k.get("sessions").unwrap_or(&Value::Null))),
+            format!("Escritura de caché: {} con {}el {}% de los tokens (1 h: {}%, cuesta 2× la entrada). Se paga al compactar ({} veces), al abrir sesión ({}), al cambiar de modelo y tras más de {idle_es} parado.",
+                ctx.money(app, c_cw, 0), if 200.0 * tw / ctx_or < pct { "solo " } else { "" }, ctx.fnum(app, 100.0 * tw / ctx_or, 1), pf(100.0 * f_of(&k, "cw1h") / tw, 0), py_str_value(k.get("compacts").unwrap_or(&Value::Null)), py_str_value(k.get("sessions").unwrap_or(&Value::Null))));
         out.push((
             Some(pct),
             obj! {"pct" => val_f(pct), "lvl" => val_s(lvl), "text" => val_s(&text)},
@@ -1804,10 +2201,35 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
             .map(py_str_value)
             .unwrap_or_default();
         let oa_n = i_of(&oa, "n");
+        let set = read_config(app)
+            .get("subagent_model")
+            .filter(|v| py_truthy(v))
+            .map(py_str_value);
+        let despite_en = set
+            .as_ref()
+            .map(|m| format!(", despite CLAUDE_CODE_SUBAGENT_MODEL={m}"))
+            .unwrap_or_default();
+        let despite_es = set
+            .map(|m| format!(", pese a CLAUDE_CODE_SUBAGENT_MODEL={m}"))
+            .unwrap_or_default();
         let extra = if oa_n != 0 {
-            ctx.trf(app,
-                format!(" Note: {} subagent(s) on Opus since {} ({}), despite CLAUDE_CODE_SUBAGENT_MODEL=sonnet.", py_str_value(oa.get("n").unwrap_or(&Value::Null)), cut, ctx.money(app, f_of(&oa, "cost"), 1)),
-                format!(" Ojo: {} subagente(s) con Opus desde el {} ({}), pese a CLAUDE_CODE_SUBAGENT_MODEL=sonnet.", py_str_value(oa.get("n").unwrap_or(&Value::Null)), cut, ctx.money(app, f_of(&oa, "cost"), 1)))
+            ctx.trf(
+                app,
+                format!(
+                    " Note: {} subagent(s) on Opus since {} ({}){}.",
+                    py_str_value(oa.get("n").unwrap_or(&Value::Null)),
+                    cut,
+                    ctx.money(app, f_of(&oa, "cost"), 1),
+                    despite_en
+                ),
+                format!(
+                    " Ojo: {} subagente(s) con Opus desde el {} ({}){}.",
+                    py_str_value(oa.get("n").unwrap_or(&Value::Null)),
+                    cut,
+                    ctx.money(app, f_of(&oa, "cost"), 1),
+                    despite_es
+                ),
+            )
         } else {
             ctx.trf(
                 app,
@@ -1894,10 +2316,10 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
             let af_days = py_str_value(af.get("days").unwrap_or(&Value::Null));
             let text = ctx.trf(app,
                 format!("Since {}: {} per message versus {} in the previous {} days ({}%).{}",
-                    cut, ctx.money(app, f_of(&af, "cost_per_prompt"), 2), ctx.money(app, f_of(&b, "cost_per_prompt"), 2), b_days, pf_plus(d, 0),
+                    cut, ctx.money(app, f_of(&af, "cost_per_prompt"), 2), ctx.money(app, f_of(&b, "cost_per_prompt"), 2), b_days, pf_signed(d, 0),
                     if short { format!(" Short sample ({} day(s) per side): inconclusive, depends on the type of task.", af_days) } else { String::new() }),
                 format!("Desde el {}: {} por mensaje frente a {} los {} días anteriores ({}%).{}",
-                    cut, ctx.money(app, f_of(&af, "cost_per_prompt"), 2), ctx.money(app, f_of(&b, "cost_per_prompt"), 2), b_days, pf_plus(d, 0),
+                    cut, ctx.money(app, f_of(&af, "cost_per_prompt"), 2), ctx.money(app, f_of(&b, "cost_per_prompt"), 2), b_days, pf_signed(d, 0),
                     if short { format!(" Muestra corta ({} día(s) por lado): no concluyente, depende del tipo de tarea.", af_days) } else { String::new() }));
             out.push((
                 None,
@@ -1916,9 +2338,9 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
         let chars = f_of(&t, "chars");
         let text = ctx.trf(app,
             format!("{} is the tool that brings in the most text: {}% (~{} tokens). Not a direct cost (it is re-read from cache): it fills the context sooner.",
-                py_str_value(t.get("name").unwrap_or(&Value::Null)), pf(100.0 * chars / tool_chars, 0), fmt_tok(ctx, app, chars / 4.0)),
+                py_str_value(t.get("name").unwrap_or(&Value::Null)), pf(100.0 * chars / tool_chars, 0), fmt_tok(ctx, app, chars / f_of(r, "chars_per_token"))),
             format!("{} es la herramienta que más texto mete: {}% (~{} tokens). No es coste directo (se relee de caché): llena antes el contexto.",
-                py_str_value(t.get("name").unwrap_or(&Value::Null)), pf(100.0 * chars / tool_chars, 0), fmt_tok(ctx, app, chars / 4.0)));
+                py_str_value(t.get("name").unwrap_or(&Value::Null)), pf(100.0 * chars / tool_chars, 0), fmt_tok(ctx, app, chars / f_of(r, "chars_per_token"))));
         out.push((
             None,
             obj! {"pct" => Value::Null, "lvl" => val_s("info"), "text" => val_s(&text)},
@@ -1937,7 +2359,7 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
 // From this release on Tokenometro is a single executable: updating is downloading it.
 pub const RUST_FROM: &str = "0.9.0";
 pub const RUST_HOW: &str =
-    "download the executable of your system from the release and run: tokenometro install";
+    "download the release for your system, unpack it and run ./tokenometro install there (.\\tokenometro.exe install on Windows); if you use the old Claude Code plugin, uninstall it, or it brings the old version back";
 
 pub fn update_info(app: &App) -> Result<Value, String> {
     if tenv("UPDATE_CHECK", "1") == "0" {
@@ -2021,7 +2443,7 @@ fn kpi(
     let compacts = db::q(
         con,
         &format!(
-            "SELECT COUNT(*) n FROM compacts WHERE day >= ? AND session IN (SELECT DISTINCT session FROM msgs WHERE {})",
+            "SELECT COUNT(*) n FROM compacts WHERE sidechain=0 AND day >= ? AND session IN (SELECT DISTINCT session FROM msgs WHERE {})",
             ww
         ),
         &comp_args,
@@ -2188,7 +2610,7 @@ pub fn year_by(
 ) -> Result<Obj, String> {
     maybe_ingest(app, 20.0)?;
     let con = db::connect(app)?;
-    let c_expr = cost_expr(&load_prices(&app.paths));
+    let c_expr = cost_expr_for(&load_prices(&app.paths), &db::models(&con)?);
     let from = timeutil::add_days(today, -364)
         .format("%Y-%m-%d")
         .to_string();
@@ -2335,6 +2757,63 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
 }
 
 /// The dashboard payload of one agent (one of `SOURCES`); any other `src` means all of them.
+/// The last answers to /api/data: filters -> (state of the files when computed, when, body).
+#[derive(Default)]
+pub struct Cache(std::collections::HashMap<String, (String, std::time::Instant, String)>);
+
+/// Everything an answer is made of that can change while the server runs.
+fn state_of(app: &App) -> String {
+    let p = &app.paths;
+    let wal = format!("{}-wal", p.db);
+    let files = [
+        &p.db,
+        &wal,
+        &p.prices,
+        &p.prices_local,
+        &p.litellm_file,
+        &p.clients_file,
+        &p.settings,
+        &p.plan_file,
+        &p.update_file,
+    ];
+    let mut out = crate::timeutil::today_local().to_string();
+    for f in files {
+        let meta = std::fs::metadata(f).ok();
+        let at = meta.as_ref().and_then(|m| m.modified().ok());
+        out.push_str(&format!("|{:?}:{:?}", at, meta.map(|m| m.len())));
+    }
+    out
+}
+
+/// The body for `key`, computed again only when something it is made of has changed.
+pub fn cached(
+    app: &App,
+    key: &str,
+    compute: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    maybe_ingest(app, 20.0)?;
+    let now = state_of(app);
+    let lock = || app.data_cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((state, at, body)) = lock().0.get(key) {
+        // the clock moves too (plan windows, CLAUDE.md files…): nothing is kept for long
+        if *state == now && at.elapsed().as_secs() < 300 {
+            return Ok(body.clone());
+        }
+    }
+    let body = compute()?;
+    let mut cache = lock();
+    if cache.0.len() >= 24 {
+        cache.0.clear();
+    }
+    // computing writes to the database itself (plan readings, card history)
+    let after = state_of(app);
+    cache.0.insert(
+        key.to_string(),
+        (after, std::time::Instant::now(), body.clone()),
+    );
+    Ok(body)
+}
+
 pub fn data_by(
     app: &App,
     ctx: &Ctx,
@@ -2346,8 +2825,8 @@ pub fn data_by(
     maybe_ingest(app, 20.0)?;
     let con = db::connect(app)?;
     let prices = load_prices(&app.paths);
-    let c_expr = cost_expr(&prices);
-    let terms = cost_terms(&prices);
+    let c_expr = cost_expr_for(&prices, &db::models(&con)?);
+    let terms = cost_terms_for(&prices, &db::models(&con)?);
     let mut t = Obj::new();
     for (k, v) in terms {
         t.insert(k, val_s(&v));
@@ -2401,8 +2880,20 @@ pub fn data_by(
     a.extend(ca.iter().cloned());
     // each agent gets its own improvement cards: Claude's read Claude Code's settings, the others read their own
     let wc = format!("{} AND src = 'claude'", w);
+    // after travelling west the records of "tomorrow" are not today's
+    let only_today = format!("{cw_cond} AND day <= '{today}'");
     let kpi_today = kpi(
-        &con, &today, cw_cond, &ca, tot_expr, &c_expr, &ov, &t_cr, &t_cw, &t_out, &t_think,
+        &con,
+        &today,
+        &only_today,
+        &ca,
+        tot_expr,
+        &c_expr,
+        &ov,
+        &t_cr,
+        &t_cw,
+        &t_out,
+        &t_think,
         ctx_expr,
     )?;
     let pace_res = pace(&con, ctx, app, &c_expr, cw_cond, &ca, None)?;
@@ -2476,7 +2967,7 @@ pub fn data_by(
     let mut sessions = db::q(
         &con,
         &format!(
-            "SELECT m.session, t.title, m.project, MIN(m.src) src, MIN(m.ts) first, MAX(m.ts) last, SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx, SUM(CASE WHEN m.sidechain=1 THEN {} ELSE 0 END) sub_cost, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cr, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cw, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_inp, SUM(CASE WHEN m.sidechain=0 THEN {} - {} ELSE 0 END) c_out, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_think, SUM({}) over, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session) prompts, (SELECT COUNT(*) FROM compacts c WHERE c.session=m.session) compacts FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY cost DESC LIMIT 60",
+            "SELECT m.session, t.title, (SELECT f.project FROM msgs f WHERE f.session=m.session GROUP BY f.project ORDER BY COUNT(*) DESC LIMIT 1) project, MIN(m.src) src, MIN(m.ts) first, MAX(m.ts) last, SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx, SUM(CASE WHEN m.sidechain=1 THEN {} ELSE 0 END) sub_cost, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cr, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cw, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_inp, SUM(CASE WHEN m.sidechain=0 THEN {} - {} ELSE 0 END) c_out, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_think, SUM({}) over, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND p.day >= '{since}') prompts, (SELECT COUNT(*) FROM compacts c WHERE c.session=m.session AND c.sidechain=0 AND c.day >= '{since}') compacts FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY cost DESC LIMIT 60",
             c_expr, c_expr, t_cr, t_cw, t_inp, t_out, t_think, t_think, ov, w.replace("day", "m.day").replace("client", "m.client").replace("src", "m.src")
         ),
         &a,
@@ -2497,8 +2988,8 @@ pub fn data_by(
     // compare
     let cutd = match parse_date(cut) {
         Some(d) => d.min(today_date),
-        None => parse_date(&app.cut_default)
-            .ok_or_else(|| format!("Invalid isoformat string: '{}'", app.cut_default))?,
+        None => parse_date(&app.cut_default())
+            .ok_or_else(|| format!("Invalid isoformat string: '{}'", app.cut_default()))?,
     };
     let n_days = (today_date - cutd).num_days() + 1;
     let before_frm = (cutd - Duration::days(n_days))
@@ -2506,7 +2997,7 @@ pub fn data_by(
         .to_string();
     let before_to = (cutd - Duration::days(1)).format("%Y-%m-%d").to_string();
     let cutd_iso = cutd.format("%Y-%m-%d").to_string();
-    let before = period(
+    let mut before = period(
         &con,
         &before_frm,
         &before_to,
@@ -2519,6 +3010,27 @@ pub fn data_by(
     let after = period(
         &con, &cutd_iso, &today, &c_expr, &ov, ctx_expr, cw_cond, &ca,
     )?;
+    let mut after = after;
+    if cutd < today_date {
+        let yesterday = (today_date - Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let full = period(
+            &con, &cutd_iso, &yesterday, &c_expr, &ov, ctx_expr, cw_cond, &ca,
+        )?;
+        if let Some(v) = full.get("cost_day") {
+            after.insert("cost_day".to_string(), v.clone());
+        }
+    }
+    // a "before" the records do not cover whole is averaged over the days they do cover
+    let since = first_day(&con)?;
+    if let Some(d) = since.filter(|d| d.format("%Y-%m-%d").to_string() > before_frm) {
+        let days = (cutd - d).num_days().clamp(0, n_days);
+        let cost = f_of(&before, "cost");
+        before.insert("days".to_string(), val_i(days));
+        before.insert("cost_day".to_string(), val_f(cost / days.max(1) as f64));
+        before.insert("partial".to_string(), Value::Bool(true));
+    }
     res.insert(
         "compare".to_string(),
         obj!{"cut" => val_s(&cutd_iso), "before" => Value::Object(before), "after" => Value::Object(after)},
@@ -2563,7 +3075,7 @@ pub fn data_by(
             let session = r.get("session").cloned().unwrap_or(Value::Null);
             let agent = r.get("agent").cloned().unwrap_or(Value::Null);
             let meta = if str_of(r, "src") == "claude" {
-                agent_meta(&app.paths, Some(&session), Some(&agent))
+                known_agent_meta(&con, &app.paths, Some(&session), Some(&agent))
             } else {
                 obj! {"agentType" => val_s(agent_name(&str_of(r, "src")))}
             };
@@ -2600,12 +3112,25 @@ pub fn data_by(
         "agents".to_string(),
         Value::Array(ag.into_iter().map(Value::Object).collect()),
     );
+    for (key, of) in [
+        ("sessions_total", "COUNT(DISTINCT session)"),
+        (
+            "agents_total",
+            "COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END)",
+        ),
+    ] {
+        let n = db::q(&con, &format!("SELECT {of} n FROM msgs WHERE {w}"), &a)?;
+        res.insert(
+            key.to_string(),
+            val_i(n.first().map_or(0, |r| i_of(r, "n"))),
+        );
+    }
     let mut oa_args: Vec<SqlArg> = vec![s(&cutd_iso)];
     oa_args.extend(a.iter().cloned());
     let opus_agents = db::q(
         &con,
         &format!(
-            "SELECT COUNT(DISTINCT agent) n, COALESCE(SUM({}),0) cost FROM msgs WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {}",
+            "SELECT COUNT(DISTINCT COALESCE(agent, session)) n, COALESCE(SUM({}),0) cost FROM msgs WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {}",
             c_expr, wc
         ),
         &oa_args,
@@ -2623,10 +3148,7 @@ pub fn data_by(
     la.extend(ca.iter().cloned());
     let live_sids = db::q(
         &con,
-        &format!(
-            "SELECT DISTINCT session FROM msgs WHERE ts >= ? AND sidechain=0{}",
-            cw_cond
-        ),
+        &format!("SELECT DISTINCT session FROM msgs WHERE ts >= ?{}", cw_cond),
         &la,
     )?;
     let mut live: Vec<Value> = Vec::new();
@@ -2661,7 +3183,7 @@ pub fn data_by(
         .and_then(|r| r.get("title").cloned());
         let compacts = db::q(
             &con,
-            "SELECT COUNT(*) FROM compacts WHERE session=?",
+            "SELECT COUNT(*) FROM compacts WHERE sidechain=0 AND session=?",
             &[db::from_json(&sid)],
         )?
         .into_iter()
@@ -2691,7 +3213,7 @@ pub fn data_by(
         let last_ctx = last.get("ctx").and_then(num_f).unwrap_or(0.0);
         obj.insert(
             "warn_ctx".to_string(),
-            Value::Bool(last_ctx > CTX_LIMIT as f64),
+            Value::Bool(last_ctx > compact_limit(app).unwrap_or(CTX_LIMIT) as f64),
         );
         let cost_v = tot_
             .get("cost")
@@ -2723,10 +3245,10 @@ pub fn data_by(
     );
     res.insert(
         "limits".to_string(),
-        obj!{"ctx" => val_i(CTX_LIMIT), "cost_warn" => val_f(app.cost_warn), "live_min" => val_i(LIVE_MIN)},
+        obj!{"ctx" => val_i(CTX_LIMIT), "compact" => compact_limit(app).map(val_i).unwrap_or(Value::Null), "cost_warn" => val_f(app.cost_warn), "live_min" => val_i(LIVE_MIN)},
     );
     let ing = {
-        let st = app.ingest_state.lock().unwrap();
+        let st = app.ingest_state.lock().unwrap_or_else(|e| e.into_inner());
         let n = st.errors.len() as i64;
         let file = st
             .errors
@@ -2741,6 +3263,11 @@ pub fn data_by(
         obj! {"n" => val_i(n), "file" => val_s(&file), "error" => val_s(&error)}
     };
     res.insert("ingest_errors".to_string(), ing);
+    let unreadable: Vec<Value> = crate::pyfmt::file_errors()
+        .iter()
+        .map(|(file, error)| obj! {"file" => val_s(file), "error" => val_s(error)})
+        .collect();
+    res.insert("file_errors".to_string(), Value::Array(unreadable));
 
     let branches_res = branches(&con, ctx, app, &w, &a, &c_expr)?;
     res.insert(
@@ -2763,9 +3290,7 @@ pub fn data_by(
         recs = recs::recommendations(
             &con, ctx, app, &wc, &a, &cutd_iso, &kpi_range, &c_expr, &t, ctx_expr,
         )?;
-        if let Some(m) = recs::mcp_rec(&con, ctx, app, &wc, &a, &fixed)? {
-            recs.push(m);
-        }
+        recs.extend(recs::mcp_rec(&con, ctx, app, &wc, &a, &fixed)?);
         let chain = recs::main_chain(&con, &wc, &a, &t)?;
         let cfg = read_config(app);
         if let Some(r) = recs::cache_miss_rec(ctx, app, &chain) {
@@ -2939,7 +3464,32 @@ pub fn data_by(
         Value::Bool(recs::auto_apply_on(Some(&con), app)?),
     );
     recs::attach_history(&con, &mut recs)?;
-    recs::attach_applied(&con, &mut recs)?;
+    // the history holds 7 days of every client: against another filter the trend would be noise
+    if days != 7 || client != ALL || src != ALL {
+        for x in recs.iter_mut() {
+            x.insert("trend".to_string(), Value::Null);
+        }
+    }
+    recs::attach_applied(&con, app, &mut recs)?;
+    // the settings read and edited are those of one installation, the figures are of all of them
+    let folders: Vec<String> = app
+        .paths
+        .every_projects_dir()
+        .into_iter()
+        .filter(|d| paths::is_dir(d))
+        .collect();
+    if folders.len() > 1 {
+        for x in recs.iter_mut() {
+            x.insert("can_apply".to_string(), Value::Bool(false));
+        }
+        res.insert(
+            "claude_folders".to_string(),
+            obj! {
+                "read" => Value::Array(folders.iter().map(|d| val_s(d)).collect()),
+                "settings" => val_s(&app.paths.settings),
+            },
+        );
+    }
     recs::attach_benchmark(&con, &mut recs)?;
     recs::attach_benchmark_texts(ctx, app, &mut recs);
     res.insert("savings".to_string(), recs::savings(&con, &recs)?);
@@ -2952,6 +3502,10 @@ pub fn data_by(
         rf
     };
     res.insert("recs_file".to_string(), val_s(&recs_file));
+    res.insert(
+        "chars_per_token".to_string(),
+        val_f(db::chars_per_token(&con)?),
+    );
     drop(con);
     res.insert(
         "recs".to_string(),

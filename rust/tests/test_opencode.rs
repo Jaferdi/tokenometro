@@ -211,7 +211,7 @@ fn ids(app: &App) -> Value {
 }
 
 fn by_src(app: &App, days: i64, src: &str) -> Obj {
-    data_by(app, &Ctx::new(), days, ALL, &app.cut_default, src).unwrap()
+    data_by(app, &Ctx::new(), days, ALL, &app.cut_default(), src).unwrap()
 }
 
 fn card_ids(r: &Obj) -> Vec<String> {

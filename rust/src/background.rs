@@ -1,7 +1,7 @@
 //! Background loop: periodic ingest, hourly recommendation snapshot, weekly digest, update check, price refresh.
 
 use crate::config::App;
-use crate::db::{self, s, SqlArg};
+use crate::db;
 use crate::paths::tenv;
 use crate::prices;
 use crate::pyfmt::*;
@@ -15,6 +15,12 @@ pub const INGEST_EVERY: f64 = 60.0;
 fn ureq_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        // a company that inspects TLS has its own root certificate installed in the system
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build();
     config.into()
 }
@@ -65,14 +71,19 @@ pub fn check_update_with(app: &App, force: bool, fetch: &mut FetchFn) {
     let ua = format!("tokenometro/{}", app.version);
     let url = format!("https://api.github.com/repos/{}/releases/latest", app.repo);
     let res = fetch(&url, &ua, Some("application/vnd.github+json"), 5, 65536);
+    if let Err(e) = &res {
+        log_error("update check", e);
+    }
     if let Ok(bytes) = res {
         if let Ok(Value::Object(d)) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(Value::String(tag)) = d.get("tag_name") {
                 if !crate::config::version_tuple(tag).is_empty() {
                     c.insert("latest".to_string(), val_s(tag.trim_start_matches('v')));
-                    let url = match d.get("html_url") {
-                        Some(v) if py_truthy(v) => v.clone(),
-                        _ => val_s(&format!("https://github.com/{}/releases", app.repo)),
+                    // the page turns this into a link: only ours
+                    let repo = format!("https://github.com/{}/", app.repo);
+                    let url = match d.get("html_url").and_then(Value::as_str) {
+                        Some(v) if v.starts_with(&repo) => val_s(v),
+                        _ => val_s(&format!("{repo}releases")),
                     };
                     c.insert("url".to_string(), url);
                 }
@@ -100,9 +111,15 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
     }
     let mut c = small_json(std::path::Path::new(&app.paths.litellm_file));
     let checked = c.get("checked").and_then(num_f).unwrap_or(0.0);
-    let used_rows = db::connect(app)
+    let used_rows = match db::connect(app)
         .and_then(|con| db::q(&con, "SELECT DISTINCT model FROM msgs", &[]))
-        .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            log_error("price refresh", &e);
+            return;
+        }
+    };
     let used: Vec<Obj> = used_rows
         .iter()
         .map(|r| {
@@ -123,14 +140,14 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
     // a model seen for the first time (the first Codex session…) does not wait for tomorrow's check
     let asked = c.get("asked").and_then(Value::as_array);
     let all_asked = need.iter().all(|m| asked.is_some_and(|a| a.contains(m)));
-    if !force && db::_now_epoch() - checked < 86400.0 && all_asked {
+    // nothing to look up costs nothing: leave `checked` alone so a new model is looked up at once
+    if need.is_empty() || (!force && db::_now_epoch() - checked < 86400.0 && all_asked) {
         return;
     }
     c.insert("checked".to_string(), val_f(db::_now_epoch()));
     c.insert("asked".to_string(), Value::Array(need.clone()));
-    if need.is_empty() {
-        c.insert("models".to_string(), Value::Object(Obj::new()));
-    } else {
+    let mut ok = false;
+    {
         let ua = format!("tokenometro/{}", app.version);
         let fetched = fetch(
             "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
@@ -139,8 +156,12 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
             15,
             64 << 20,
         );
+        if let Err(e) = &fetched {
+            log_error("price refresh", e);
+        }
         if let Ok(bytes) = fetched {
             if let Ok(raw) = serde_json::from_slice::<Value>(&bytes) {
+                ok = true;
                 let table = prices::from_litellm(&raw);
                 let mut picked = Obj::new();
                 for m in &need {
@@ -167,6 +188,10 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
             }
         }
     }
+    if !ok {
+        // try again in an hour, not tomorrow
+        c.insert("checked".to_string(), val_f(db::_now_epoch() - 82800.0));
+    }
     let tmp = format!("{}.tmp", app.paths.litellm_file);
     let text = dumps_ascii(&Value::Object(c));
     if std::fs::write(&tmp, text.as_bytes()).is_ok() {
@@ -174,8 +199,16 @@ pub fn refresh_prices_with(app: &App, force: bool, fetch: &mut FetchFn) {
     }
 }
 
-fn _unused(_: fn(&str) -> SqlArg, _: fn(&str) -> SqlArg, _: &[SqlArg]) {
-    let _ = s("");
+// eprintln! panics when stderr is closed or full, which would end this thread for good
+fn log_error(what: &str, e: impl std::fmt::Display) {
+    use std::io::Write;
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let line = format!("{what}: {e}");
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != line {
+        let _ = writeln!(std::io::stderr(), "{line}");
+        *last = line;
+    }
 }
 
 /// The background thread: ingest every minute; every hour snapshot, digest, update check and prices.
@@ -185,20 +218,38 @@ pub fn loop_(app: Arc<App>) {
         if app.stop.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // shows other computers sharing the folder that this server is alive
+        if let Ok(f) = std::fs::File::options()
+            .append(true)
+            .open(&app.paths.control)
+        {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
         match crate::ingest::maybe_ingest(&app, INGEST_EVERY) {
             Ok(_) => {}
-            Err(e) => eprintln!("ingest error: {}", e),
+            Err(e) => log_error("ingest error", e),
         }
         if db::_now_epoch() - last_snap > 3600.0 {
-            match crate::reports::snapshot_recs(&app) {
-                Ok(_) => last_snap = db::_now_epoch(),
-                Err(e) => eprintln!("snapshot error: {}", e),
-            }
-            if let Err(e) = crate::reports::write_digest(&app, None) {
-                eprintln!("digest error: {}", e);
+            // a failure waits for the next hour too: it is the whole computation again
+            last_snap = db::_now_epoch();
+            if let Err(e) = crate::reports::snapshot_recs(&app) {
+                log_error("snapshot error", e);
             }
             check_update(&app, false);
             refresh_prices(&app, false);
+            // a digest is written once: early in the week, wait for the transcripts that failed
+            let unread = !app
+                .ingest_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .errors
+                .is_empty();
+            let today = crate::timeutil::today_local();
+            if !unread || crate::timeutil::weekday_mon0(today) > 1 {
+                if let Err(e) = crate::reports::write_digest(&app, None) {
+                    log_error("digest error", e);
+                }
+            }
         }
         std::thread::sleep(Duration::from_secs(60));
     }

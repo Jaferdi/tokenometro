@@ -23,7 +23,35 @@ pub fn exe_name() -> String {
 
 /// Where an installed Tokenometro lives: the plugin cache changes on every update, this doesn't.
 pub fn data_dir() -> String {
-    paths::data_dir()
+    paths::env_or("TOKENOMETRO_HOME", &paths::data_dir())
+}
+
+/// The port Tokenometro last listened on, from the .control it left in d.
+pub fn control_port(d: &str) -> Option<String> {
+    let c = read_json(std::path::Path::new(&join(d, ".control"))).ok()?;
+    c.get("port").map(py_str_value).filter(|p| valid_port(p))
+}
+
+pub fn valid_port(port: &str) -> bool {
+    port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// port_from for the commands typed by hand (install, uninstall, restart, open): without --port or
+/// TOKENOMETRO_PORT they mean the port that is in use, or the one the installed hook asks for.
+pub fn remembered_port(args: &[String]) -> String {
+    if args.iter().any(|a| a == "--port") || !tenv("PORT", "").is_empty() {
+        return port_from(args);
+    }
+    let data = data_dir();
+    let listening_on = control_port(&data).filter(|p| listening(p));
+    let hooked = || {
+        let settings = paths::settings_file(&paths::home_dir());
+        crate::install::hook_port(&settings)
+    };
+    listening_on
+        .or_else(hooked)
+        .or_else(|| control_port(&data))
+        .unwrap_or_else(|| "7878".to_string())
 }
 
 pub fn port_from(args: &[String]) -> String {
@@ -44,27 +72,116 @@ pub fn listening(port: &str) -> bool {
 }
 
 fn http_get(port: &str, path: &str) -> Option<Vec<u8>> {
+    http_get_with(port, path, None)
+}
+
+pub fn host_name() -> String {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn gethostname(name: *mut core::ffi::c_char, len: usize) -> i32;
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer outlives the call and its real length is passed
+        if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+        String::new()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
+/// The other computer whose server is using this data folder now: its .control was written or touched
+/// in the last minutes (a server that died with its computer stops counting).
+pub fn used_elsewhere(d: &str) -> Option<String> {
+    let path = join(d, ".control");
+    let age = std::fs::metadata(&path)
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .unwrap_or_default();
+    let c = read_json(std::path::Path::new(&path)).ok()?;
+    let host = c.get("host")?.as_str()?;
+    (!host.is_empty() && host != host_name() && age < Duration::from_secs(300))
+        .then(|| host.to_string())
+}
+
+pub fn answers(port: &str) -> bool {
+    http_get(port, "/health").is_some()
+}
+
+fn control_token(control: &str) -> Option<String> {
+    let c = read_json(std::path::Path::new(control)).ok()?;
+    Some(c.as_object()?.get("token")?.as_str()?.to_string())
+}
+
+/// Ask for a login code. None: nothing answered. 403: the server does not know our token.
+fn login_code(port: &str, control: &str) -> Option<(u16, String)> {
+    let token = control_token(control).unwrap_or_default();
+    let resp = http_get_with(port, "/api/login-code", Some(&token))?;
+    let text = String::from_utf8_lossy(&resp);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.trim().to_string()))
+}
+
+/// The address to hand to the browser: it carries a one-time code that leaves the key as a cookie.
+pub fn dashboard_url(port: &str, control: &str) -> Result<String, String> {
+    let base = format!("http://127.0.0.1:{port}");
+    match login_code(port, control) {
+        Some((200, code)) => Ok(format!("{base}/login?code={code}")),
+        Some((403, _)) => Err(format!(
+            "The Tokenometro on {base} belongs to another account or data folder. Use another port: tokenometro install --port {}",
+            port.parse::<u16>().unwrap_or(7878).saturating_add(1)
+        )),
+        // an older version still running has no key to give
+        _ => Ok(base),
+    }
+}
+
+fn http_get_with(port: &str, path: &str, token: Option<&str>) -> Option<Vec<u8>> {
     let p = port.trim().parse::<u16>().ok()?;
     let addr = SocketAddr::from(([127, 0, 0, 1], p));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+    let auth = token
+        .map(|t| format!("X-Tokenometro-Token: {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-        path, p
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Connection: close\r\n\r\n",
+        path, p, auth
     );
     s.write_all(req.as_bytes()).ok()?;
+    // whatever holds the port may never stop talking
     let mut resp = Vec::new();
-    s.read_to_end(&mut resp).ok()?;
+    let since = std::time::Instant::now();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = s.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        resp.extend_from_slice(&chunk[..n]);
+        if resp.len() > 8 << 20 || since.elapsed() > Duration::from_secs(10) {
+            return None;
+        }
+    }
     Some(resp)
 }
 
-/// The Python version answers with BaseHTTPRequestHandler's `Server: ... Python/x.y` header and /api/data JSON.
+/// The Python version answers with BaseHTTPRequestHandler's `Server: ... Python/x.y` header, "ok" at
+/// /health and its page at /. None of them computes anything.
 pub fn is_python_tokenometro(port: &str) -> bool {
-    let Some(resp) = http_get(port, "/api/data?days=1") else {
+    let Some(health) = http_get(port, "/health") else {
         return false;
     };
-    let text = String::from_utf8_lossy(&resp);
+    let text = String::from_utf8_lossy(&health);
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
         return false;
     };
@@ -72,9 +189,13 @@ pub fn is_python_tokenometro(port: &str) -> bool {
         let l = l.to_ascii_lowercase();
         l.starts_with("server:") && l.contains("python/")
     });
-    // "kpi_range" is an internal detail of the Python /api/data answer,
-    // the same in every Python release that can still be running.
-    python && body.trim_start().starts_with('{') && body.contains("\"kpi_range\"")
+    python
+        && body.trim() == "ok"
+        && http_get(port, "/").is_some_and(|page| {
+            String::from_utf8_lossy(&page)
+                .to_ascii_lowercase()
+                .contains("tokenometro")
+        })
 }
 
 fn quit_request(port: &str, token: &str) -> bool {
@@ -204,7 +325,16 @@ pub const PRICES: &str = include_str!("../../prices.json");
 pub fn update_prices(dest: &str) -> Result<bool, String> {
     let d = join(dest, "prices.json");
     let local = join(dest, "prices.local.json");
-    if !std::path::Path::new(&local).exists() {
+    let local_exists = std::path::Path::new(&local).exists();
+    if !local_exists && std::fs::read(&d).is_ok_and(|now| now != PRICES.as_bytes()) {
+        let stamp = timeutil::now_local().format("%Y%m%d%H%M%S");
+        let copy = format!("{d}.bak-{stamp}");
+        std::fs::copy(&d, &copy).map_err(|e| e.to_string())?;
+        warn(&format!(
+            "prices.json is replaced; the previous one is in {copy}. Move your own prices to {local}."
+        ));
+    }
+    if !local_exists {
         let obj = obj! {"_note" => val_s(LOCAL_NOTE)};
         let text = format!("{}\n", dumps_indent(&obj, 1, false));
         let tmp = format!("{}.tmp{}", local, std::process::id());
@@ -324,11 +454,15 @@ pub fn launch(d: &str, port: &str) -> Result<(), String> {
         }
     }
     let exe = join(d, &exe_name());
-    let out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log)
-        .map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let _ = std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600));
+    }
+    let out = options.open(&log).map_err(|e| e.to_string())?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&exe);
     cmd.arg("serve")
@@ -374,8 +508,9 @@ pub fn launch(d: &str, port: &str) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn wait_listening(port: &str) {
-    for _ in 0..30 {
+pub fn wait_listening(port: &str) {
+    let since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
         if listening(port) {
             break;
         }
@@ -412,8 +547,27 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
         if args.iter().any(|a| a == "--restart") {
             stopped = stop(&d, &port) == "stopped" || stopped;
         }
+        if listening(&port) {
+            let health = http_get(&port, "/health").unwrap_or_default();
+            if !health.ends_with(b"ok") {
+                return Err(format!(
+                    "port {port} is used by another program; set TOKENOMETRO_PORT or install with --port"
+                ));
+            }
+            // M-20: someone else's server would show their data, not ours
+            if matches!(login_code(&port, &join(&d, ".control")), Some((403, _))) {
+                return Err(format!(
+                    "port {port} is used by the Tokenometro of another account or folder; set TOKENOMETRO_PORT or install with --port"
+                ));
+            }
+        }
         if listening(&port) || !(locked || stopped) {
             return Ok(());
+        }
+        if let Some(host) = used_elsewhere(&d) {
+            return Err(format!(
+                "{d} is in use by Tokenometro on {host}: SQLite cannot be shared between computers. Set TOKENOMETRO_HOME to a local folder"
+            ));
         }
         launch(&d, &port)?;
         wait_listening(&port);
@@ -427,6 +581,7 @@ fn main_inner(args: &[String], here_override: Option<String>) -> Result<(), Stri
 
 /// Run `start` like the SessionStart hook: never fail, never print; on error leave a trace in start-error.log.
 pub fn run_cli(args: &[String], here_override: Option<String>) -> i32 {
+    crate::paths::Paths::new().remember_projects_dirs();
     let here = here_override.clone().unwrap_or_else(here_dir);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         main_inner(args, here_override)
@@ -436,7 +591,12 @@ pub fn run_cli(args: &[String], here_override: Option<String>) -> i32 {
         Ok(Err(e)) => Some(e),
         Err(_) => Some("panic in start".to_string()),
     };
+    let by_hand = args.iter().any(|a| a == "--restart");
+    let failed = err.is_some();
     if let Some(e) = err {
+        if by_hand {
+            eprintln!("{e}");
+        }
         let p = join(&here, "start-error.log");
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -447,11 +607,5 @@ pub fn run_cli(args: &[String], here_override: Option<String>) -> i32 {
             let _ = writeln!(f, "{} {}", now, e);
         }
     }
-    let _ = timeutil::now_local();
-    0
-}
-
-#[allow(dead_code)]
-fn _unused(_: fn() -> String) {
-    let _ = crate::paths::sep();
+    i32::from(by_hand && failed)
 }

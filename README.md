@@ -83,7 +83,7 @@ The top bar picks period, client, currency (€ or $), language (English or Span
 
 Needs nothing else: it is a single executable (no Python, no Node). Linux (x86_64, aarch64), macOS (Intel, Apple Silicon) and Windows (x86_64).
 
-1. Download the archive for your system from the [latest release](https://github.com/Jaferdi/tokenometro/releases/latest) and check it against `SHA256SUMS`.
+1. Download the archive for your system from the [latest release](https://github.com/Jaferdi/tokenometro/releases/latest) and check it against `SHA256SUMS`. With the [GitHub CLI](https://cli.github.com/) you can also check that this repository's release workflow built it: `gh attestation verify <file> --repo Jaferdi/tokenometro` (releases after 0.9.0).
 2. Unpack it and run, from the unpacked folder:
 
 ```bash
@@ -102,11 +102,15 @@ The installer:
 
 The `tokenometro` command also does `open`, `restart`, `report`, `digest` and `uninstall` (`tokenometro help`).
 
+The installer does not put `tokenometro` in your `PATH`: call it by its full path, `~/.local/share/tokenometro/tokenometro` (on Windows, `& "$env:LOCALAPPDATA\tokenometro\tokenometro.exe"` in PowerShell).
+
+The dashboard only answers browsers that hold its key, because other accounts of the computer can reach `127.0.0.1` too. Open it once with `tokenometro open`; the bookmark works from then on in that browser.
+
 **On Windows you can double-click `tokenometro.exe`**: it does the same as `install` (without `--statusline`), opens the dashboard in your browser and closes its own console. It only stays open if something fails.
 
 **Coming from the Python version** (git clone, pipx or plugin): download the executable and run `tokenometro install`. It replaces the old hooks without duplicating them, stops the running Python server if it finds it on the port and reuses your `usage.db`. Then remove the old copy (`pipx uninstall tokenometro` or `/plugin uninstall tokenometro@tokenometro`).
 
-**Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or open it with right click → Open. You can always check the download against `SHA256SUMS`.
+**Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or, after the first blocked attempt, allow it in System Settings → Privacy & Security → Open Anyway. You can always check the download against `SHA256SUMS`.
 
 **Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
 
@@ -114,7 +118,7 @@ To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data
 
 ## Privacy
 
-- It only reads `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` if it exists, or the folders in `CLAUDE_CONFIG_DIR` (comma-separated). Inside WSL it also reads the Windows one (`C:\Users\<you>\.claude`) when a single Windows user has it. Plus, if present, the last reading of the sub-meter plugin.
+- It only reads `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` if it exists, or the folders in `CLAUDE_CONFIG_DIR` (comma-separated). For its recommendations it also reads `settings.json`, `CLAUDE.md` and what it imports, and the hooks and agents of your plugins. Inside WSL it also reads the Windows one (`C:\Users\<you>\.claude`) when a single Windows user has it. Plus, if present, the last reading of the sub-meter plugin.
 - If you also use Codex, it reads its sessions from `~/.codex/sessions` and `~/.codex/archived_sessions` (or `CODEX_HOME`; inside WSL also the Windows `.codex` under the same rule), the thread titles from `session_index.jsonl` and three top-level keys of `config.toml` (`model`, `model_reasoning_effort`, `model_auto_compact_token_limit`), never its tables.
 - If you also use OpenCode, it reads its sessions from `opencode.db` and `opencode-*.db` in `~/.local/share/opencode` (or `XDG_DATA_HOME`, or the file in `OPENCODE_DB`; inside WSL also the Windows one under the same rule). It opens them read-only and only queries the session, message and part tables, never the ones with credentials nor `auth.json`. OpenCode versions that kept each session in JSON files are not read.
 - The agent filter shows Claude Code, Codex, OpenCode or all of them, each with its own improvement cards; `report --agent codex` or `--agent opencode` does the same in the CSV.
@@ -127,7 +131,7 @@ To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data
 
 ## What "$ eq." means
 
-What those tokens would cost at API rates (`prices.json`). On a subscription you don't pay that, but it lets you compare sessions and see what weighs most. On the API it is roughly your bill: fast mode (twice the price), Batch, and Haiku 5.5 above 100K prompt tokens are not modelled. On Bedrock, Vertex or Foundry each provider sets its own prices: adjust `prices.json`. Calculations are done in dollars, the official rate, and converted to euros for display using the rate in `prices.json`.
+What those tokens would cost at API rates (`prices.json`). On a subscription you don't pay that, but it lets you compare sessions and see what weighs most. On the API it is roughly your bill: web searches, the US data-residency surcharge, the extra iterations of server-side tools (advisor, fallbacks), fast mode (twice the price), Batch, and Haiku 5.5 above 100K prompt tokens are not modelled. On Bedrock, Vertex or Foundry each provider sets its own prices: put yours in `prices.local.json`. Calculations are done in dollars, the official rate, and converted to euros for display using the rate in `prices.json`.
 
 ## Recommended improvements: how they are built and how they evolve
 
@@ -139,14 +143,14 @@ Each card comes from a rule that crosses your data for the period with your actu
 - **Before / after**: some rules compare against the cut-off date. Until there are 7 days since the cut-off the card shows "Under observation", because with fewer days the kind of task weighs more than the change.
 - **Pauses**: the long-pauses card compares what share of your spend goes to pauses, not dollars per week (dollars mislead when total spend changes a lot). With the hook in place it counts as working a week later if pauses weigh less than half of what they weighed before, or under 1 % of your spend.
 - **With what**: existing tools or settings that are worth it to fix it.
-- **Apply**: when the fix is a single setting (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`), the card has an *Apply* button. It saves a dated backup of `~/.claude/settings.json`, changes only that key and, from the next day on, shows the card's metric before and after. *Undo* puts back the previous value, unless you changed it by hand since.
+- **Apply**: when the fix is a single setting (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`), the card has an *Apply* button. It saves a dated backup of `~/.claude/settings.json`, changes only that key and, from the next day on, shows the card's metric before and after. *Undo* puts back the previous value, unless you changed it by hand since.
 - **Benchmark**: automatic for every applied card (it left *pending*, by hand or with *Apply*). It compares the card's impact (the money it says is being wasted) in the 14 days before the change against the days since, using the daily snapshots; the change day is the day it was applied or the first day it stopped being pending. Lower is better: after 7 days it reads *working* (down 25 % or more), *no clear change* or *not improving*; before that, *measuring*. The line appears on the card, in the improvements file and in the weekly digest. Nothing to check by hand.
 - **Estimated savings**: the *Period summary* adds up what the changes applied from the dashboard have saved. For each one the benchmark says is working, it is a seventh of the weekly drop times the days since the change, whatever period or client is picked. Changes still being measured add nothing, and the ones that made things worse are listed but not subtracted.
 - **Autopilot (optional, off by default)**: turn it on with the switch in the *Recommended improvements* card, or `TOKENOMETRO_AUTO_APPLY=1` as the default until the switch is touched. It applies by itself the one-click fixes (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`) once they pass the *Under study* filter, one at a time: nothing new while something was applied in the last 7 days. The benchmark decides: what improves is kept; what does not (*no clear change* or *not improving*) is undone and not tried again. Undoing one by hand is respected. Turn it off at any time; what it already applied stays until you undo it.
 - **Only what holds up**: a finding is recommended once it shows up on 3 of the last 7 days and saves enough for *your* spend (1% of it a week, between 0.25 and 2 USD). Until then it waits under *Under study*, saying what it is missing. *Not for me* hides a card until its cost doubles; *Restore* brings it back.
 - **Prompt**: the text to ask Claude to do it is saved to `~/.claude/reports/improvements-YYYY-MM-DD.md` (`mejoras-…` in Spanish) and copied with "Copy prompt".
 
-Current rules: oversized context and compactions, resuming sessions after long pauses (rewrites the cache), subagents running on Opus, reading huge files, showing context in the status line (only if you don't already have a statusLine or a plugin showing it), model output (only above 25% of cost), cost-effective model, MCP servers loaded but barely used, the cache rebuilt without a pause (by cause: model switch, context trimmed near the limit, or no visible cause) huge tool outputs carried turn after turn, whether the 5-minute or the 1-hour cache pays off for how you pause (simulated on your own requests, can be applied with one click), a tool failing three or more times in a row, a global CLAUDE.md that is too heavy for something read on every turn, and the same big file read again in one session.
+Current rules: oversized context and compactions, resuming sessions after long pauses (rewrites the cache), subagents running on Opus, reading huge files, showing context in the status line (only if you don't already have a statusLine or a plugin showing it), model output (only above 25% of cost), cost-effective model, MCP servers loaded but barely used, the cache rebuilt without a pause (by cause: model switch, context trimmed near the limit, or no visible cause), huge tool outputs carried turn after turn, whether the 5-minute or the 1-hour cache pays off for how you pause (simulated on your own requests, can be applied with one click), a tool failing three or more times in a row, a global CLAUDE.md that is too heavy for something read on every turn, and the same big file read again in one session.
 
 Plus a **dynamic scan**, not a fixed rule: slices of your own data (project, branch, client) whose cost per main turn stands out against the rest become cards, saying which cost component (cache writes, cache reads, output, uncached input) explains the gap and carrying the usual benchmark (last 7 days against the 21 before). Which slices show up depends on your data and changes as it changes; the card id is stable per slice, so the study filter, the history and *Not for me* work as with any other card.
 
@@ -176,9 +180,13 @@ Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-ho
    "$HOME/.local/share/tokenometro/tokenometro" statusline --tee | <your current command>
    ```
 
+   On Windows the program is at `%LOCALAPPDATA%\tokenometro\tokenometro.exe` and `plan.json` sits next to it. The installer prints the exact command when it finds another statusLine.
+
 On its own, `tokenometro statusline` prints `5h 46%  week 20%`, and adds `· runs out 16:40` when, at the pace since the window opened, you would hit 100% before it resets (`TOKENOMETRO_LANG=es` prints it in Spanish).
 
 It uses whichever reading is newer. With neither, the dashboard only shows what was spent in the last 5 hours and 7 days.
+
+With two subscriptions on one computer the readings are not told apart: the % shown is the last one refreshed.
 
 **Estimated ceiling**: each reading is stored together with the spend in that window. The ceiling is the median of *spent × 100 / %* (readings of at least 10%). It's approximate: the % includes what you use on claude.ai or on another machine, and Anthropic doesn't publish how each model is weighted.
 
@@ -188,7 +196,7 @@ Everything lives in `~/.local/share/tokenometro/`. Restart after editing (see be
 
 ### `clients.json`
 
-Groups sessions by client based on the folder you worked in (the first matching path wins). It is optional and only you create it: copy `clients.example.json` to `clients.json` and edit it. Without it every session counts as «others».
+Groups sessions by client based on the folder you worked in (the first matching path wins). It is optional and only you create it: copy `clients.example.json` to `clients.json` and edit it. Without it every session counts as «others». The client is assigned per session and month: a session that works in the folders of two clients counts in full for one of them.
 
 - `clients`: name → list of path fragments.
 - `cut` (optional): YYYY-MM-DD date of the change you want to measure in "Before / after". Defaults to 7 days ago.
@@ -224,12 +232,16 @@ Update the rate by hand, in `prices.local.json`: Tokenometro does not fetch exch
 | `TOKENOMETRO_LANG` | Default `en` or `es` | `en` |
 | `TOKENOMETRO_UPDATE_CHECK` | `0` to never check GitHub for a new version | `1` |
 | `TOKENOMETRO_PRICE_REFRESH` | `0` to never take a missing model's price from LiteLLM | `1` |
+| `TOKENOMETRO_AUTO_APPLY` | `1` to start with the autopilot on, until its switch is touched | `0` |
 | `TOKENOMETRO_NO_START` | `1` so the installer doesn't start it | |
+
+`install` keeps `TOKENOMETRO_UPDATE_CHECK`, `_PRICE_REFRESH`, `_COST_WARN`, `_LANG` and `_CUT` in `options.json` in the data folder, so they outlast the session that set them. Keep that folder on a local disk: the database cannot be shared between computers. On Linux and macOS set `HTTPS_PROXY` if you need a proxy.
 
 ## Command line
 
 ```bash
-tokenometro serve      # server (what the hook runs)
+tokenometro serve      # server in the foreground
+tokenometro start      # server in the background (what the hook runs)
 tokenometro ingest     # read new logs and print a summary
 tokenometro report 2026-11 --by client --cur EUR   # monthly CSV to stdout
 tokenometro digest 2026-11-17   # weekly summary of the week holding that day
@@ -248,7 +260,7 @@ tokenometro restart
 - **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `tokenometro start`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
 - **"Your plan" is missing.** It needs a reading of plan usage: enable `tokenometro statusline` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
 - **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.local.json` and restart.
-- **"N file(s) could not be ingested" / `ingest error:` in `tracker.log`.** The database rejected a transcript; the panel shows a red notice with the first file and the error. Nothing is lost: those files are retried on every refresh and their data is missing from the dashboard until it works. The usual cause is a `usage.db` written by another version of Tokenometro: update to the newest version, or delete `usage.db` to rebuild it from your logs.
+- **"N file(s) could not be ingested" / `ingest error:` in `tracker.log`.** The database rejected a transcript; the panel shows a red notice with the first file and the error. Nothing is lost: those files are retried on every refresh and their data is missing from the dashboard until it works. The usual cause is a `usage.db` written by another version of Tokenometro: update to the newest version, or rename `usage.db` to rebuild it from your logs. Only the sessions whose logs are still on disk come back (Claude Code deletes old ones); the history of the cards, what you applied or dismissed and the plan readings are lost, so keep the renamed file.
 - **The numbers don't match my bill.** On a subscription you pay the plan, not these amounts; on the API, see [what "$ eq." means](#what--eq-means).
 - **I edited `clients.json` or `prices.local.json` and nothing changed.** Restart: `tokenometro restart`.
 
@@ -258,7 +270,7 @@ tokenometro restart
 |---|---|
 | `tokenometro` | The executable: reader, database, rules, dashboard, hook and statusLine |
 | `prices.json` | Prices per model (`prices.local.json` overrides them) |
-| `usage.db` | Data (rebuilt from the logs if you delete it) |
+| `usage.db` | Data. Deleting it loses whatever is no longer in the logs, plus the card and plan history |
 | `plan.json` | Last plan reading from `tokenometro statusline` |
 | `tracker.log` | Server log |
 

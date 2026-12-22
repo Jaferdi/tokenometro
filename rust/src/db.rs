@@ -91,6 +91,31 @@ pub fn exec_batch(con: &Connection, sql: &str) -> Result<(), String> {
     con.execute_batch(sql).map_err(err_str)
 }
 
+pub fn models(con: &Connection) -> Result<Vec<String>, String> {
+    Ok(q(
+        con,
+        "SELECT DISTINCT model FROM msgs WHERE model IS NOT NULL",
+        &[],
+    )?
+    .iter()
+    .filter_map(|r| r.get("model").and_then(Value::as_str).map(str::to_string))
+    .collect())
+}
+
+/// Characters per token of the Claude model in use now, to estimate sizes recorded in characters.
+pub fn chars_per_token(con: &Connection) -> Result<f64, String> {
+    let rows = q(
+        con,
+        "SELECT model FROM msgs WHERE src='claude' AND sidechain=0 ORDER BY day DESC, ts DESC LIMIT 1",
+        &[],
+    )?;
+    let model = rows
+        .first()
+        .and_then(|r| r.get("model"))
+        .and_then(Value::as_str);
+    Ok(model.map_or(2.5, crate::prices::chars_per_token))
+}
+
 pub fn q(con: &Connection, sql: &str, args: &[SqlArg]) -> Result<Vec<Obj>, String> {
     let mut stmt = con.prepare(sql).map_err(err_str)?;
     let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
@@ -173,6 +198,16 @@ pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
     let _: String = con
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(err_str)?;
+    // two processes migrating at once would both add the same column: one waits for the other
+    con.execute_batch("BEGIN IMMEDIATE").map_err(err_str)?;
+    let done = migrate(con).and_then(|_| con.execute_batch("COMMIT").map_err(err_str));
+    if done.is_err() {
+        let _ = con.execute_batch("ROLLBACK");
+    }
+    done
+}
+
+fn migrate(con: &Connection) -> Result<(), String> {
     con.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER, size INTEGER);
@@ -186,7 +221,8 @@ pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS compacts(uuid TEXT PRIMARY KEY, day TEXT, session TEXT);
         CREATE TABLE IF NOT EXISTS plan_hist(at TEXT, kind TEXT, pct REAL, cost REAL, PRIMARY KEY(at, kind));
         CREATE TABLE IF NOT EXISTS recs_hist(day TEXT, id TEXT, status TEXT, impact REAL, metric REAL, PRIMARY KEY(day, id));
-        CREATE INDEX IF NOT EXISTS i_msgs_day ON msgs(day);
+        DROP INDEX IF EXISTS i_msgs_day;
+        CREATE INDEX IF NOT EXISTS i_msgs_day_side ON msgs(day, sidechain);
         CREATE INDEX IF NOT EXISTS i_msgs_session ON msgs(session);
         CREATE INDEX IF NOT EXISTS i_tools_day ON tools(day);
         CREATE INDEX IF NOT EXISTS i_tools_session ON tools(session);
@@ -233,11 +269,45 @@ pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
             .map_err(err_str)?;
         }
     }
+    if !table_columns(con, "compacts")?
+        .iter()
+        .any(|c| c == "sidechain")
+    {
+        con.execute(
+            "ALTER TABLE compacts ADD COLUMN sidechain INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(err_str)?;
+    }
+    if !table_columns(con, "compacts")?.iter().any(|c| c == "ts") {
+        con.execute("ALTER TABLE compacts ADD COLUMN ts TEXT", [])
+            .map_err(err_str)?;
+    }
+    if !table_columns(con, "recs_hist")?
+        .iter()
+        .any(|c| c == "title")
+    {
+        con.execute("ALTER TABLE recs_hist ADD COLUMN title TEXT", [])
+            .map_err(err_str)?;
+    }
+    // full path of the file a tool touched: input_head is cut, and two long paths looked like one
+    if !table_columns(con, "tools")?.iter().any(|c| c == "file") {
+        con.execute_batch("ALTER TABLE tools ADD COLUMN file TEXT; UPDATE files SET offset=0")
+            .map_err(err_str)?;
+    }
+    if !table_columns(con, "files")?.iter().any(|c| c == "tail") {
+        con.execute("ALTER TABLE files ADD COLUMN tail BLOB", [])
+            .map_err(err_str)?;
+    }
     con.execute_batch(
         r#"
-        CREATE INDEX IF NOT EXISTS i_msgs_src ON msgs(src);
+        CREATE TABLE IF NOT EXISTS commands(uuid TEXT PRIMARY KEY, day TEXT, session TEXT, client TEXT, chars INTEGER);
+        CREATE TABLE IF NOT EXISTS agents(agent TEXT, session TEXT, meta TEXT, PRIMARY KEY(agent, session));
+        DROP INDEX IF EXISTS i_msgs_src;
+        CREATE INDEX IF NOT EXISTS i_msgs_model ON msgs(model);
         CREATE TABLE IF NOT EXISTS codex_files(path TEXT PRIMARY KEY, state TEXT);
         CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY, at TEXT, day TEXT, prev TEXT, backup TEXT);
+        CREATE TABLE IF NOT EXISTS closed_savings(id TEXT, day TEXT, total REAL);
         CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts TEXT);
         CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, day TEXT, impact REAL);
         CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, value TEXT);
@@ -245,10 +315,81 @@ pub fn _ensure_schema(con: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(err_str)?;
+    if !table_columns(con, "applied")?
+        .iter()
+        .any(|c| c == "settings")
+    {
+        con.execute("ALTER TABLE applied ADD COLUMN settings TEXT", [])
+            .map_err(err_str)?;
+    }
+    if !table_columns(con, "plan_hist")?
+        .iter()
+        .any(|c| c == "start")
+    {
+        con.execute("ALTER TABLE plan_hist ADD COLUMN start TEXT", [])
+            .map_err(err_str)?;
+    }
+    remask(con)?;
     Ok(())
 }
 
+/// Bumped when the masking learns new secrets: what is already stored is masked again, once.
+const MASK_VERSION: i64 = 1;
+
+fn remask(con: &Connection) -> Result<(), String> {
+    let done: i64 = con
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(err_str)?;
+    if done >= MASK_VERSION {
+        return Ok(());
+    }
+    let mut changed: Vec<(i64, String)> = Vec::new();
+    {
+        let mut read = con
+            .prepare("SELECT rowid, input_head FROM tools WHERE input_head IS NOT NULL")
+            .map_err(err_str)?;
+        let rows = read
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(err_str)?;
+        for (id, head) in rows.flatten() {
+            let masked = crate::ingest::mask(&head);
+            if masked != head {
+                changed.push((id, masked));
+            }
+        }
+    }
+    for (id, head) in changed {
+        con.execute(
+            "UPDATE tools SET input_head=?1 WHERE rowid=?2",
+            rusqlite::params![head, id],
+        )
+        .map_err(err_str)?;
+    }
+    con.execute_batch(&format!("PRAGMA user_version={MASK_VERSION}"))
+        .map_err(err_str)
+}
+
+/// The database holds pieces of commands, paths and titles: only its user may read it.
+#[cfg(unix)]
+fn make_private(db: &str) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let _ = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(db);
+    for f in [db.to_string(), format!("{db}-wal"), format!("{db}-shm")] {
+        let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600));
+    }
+    let data = crate::paths::data_dir();
+    if std::path::Path::new(db).parent() == Some(std::path::Path::new(&data)) {
+        let _ = std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 pub fn connect(app: &App) -> Result<Connection, String> {
+    #[cfg(unix)]
+    make_private(&app.paths.db);
     let con = Connection::open(&app.paths.db).map_err(err_str)?;
     con.busy_timeout(Duration::from_secs(30)).map_err(err_str)?;
     if crate::demo::is_demo() {
@@ -260,10 +401,10 @@ pub fn connect(app: &App) -> Result<Connection, String> {
     let ver: i64 = con
         .query_row("PRAGMA schema_version", [], |r| r.get(0))
         .map_err(err_str)?;
-    let cached = app.schema.lock().unwrap().clone();
+    let cached = app.schema.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let same = matches!(&cached, Some((db, v)) if db == &app.paths.db && *v == ver);
     if !same {
-        let mut guard = app.schema.lock().unwrap();
+        let mut guard = app.schema.lock().unwrap_or_else(|e| e.into_inner());
         let ver: i64 = con
             .query_row("PRAGMA schema_version", [], |r| r.get(0))
             .map_err(err_str)?;

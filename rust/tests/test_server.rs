@@ -2,7 +2,6 @@ mod support;
 
 use chrono::Duration;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use support::*;
 use tokenometro::config::{App, Ctx, ALL, OTHERS};
 use tokenometro::data::{data, longest_streak, session_detail, year, year_card};
@@ -49,82 +48,13 @@ fn demo_setup() -> (Env, App) {
 }
 
 #[test]
-fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
-    let _g = lock();
-    std::env::set_var("CLAUDE_CONFIG_DIR", "/real/claude");
-    std::env::set_var("CODEX_HOME", "/real/codex");
-    std::env::set_var("XDG_DATA_HOME", "/real/data");
-    std::env::set_var("XDG_CONFIG_HOME", "/real/config");
-    std::env::set_var("OPENCODE_DB", "/real/opencode.db");
-    std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
-    std::env::set_var("WSL_INTEROP", "/run/WSL/1");
-    std::env::set_var("TOKENOMETRO_AUTO_APPLY", "1");
-    std::env::set_var("TOKENOMETRO_PORT", "1234");
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    for k in [
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CONFIG_HOME",
-        "OPENCODE_DB",
-        "WSL_DISTRO_NAME",
-        "WSL_INTEROP",
-        "TOKENOMETRO_AUTO_APPLY",
-    ] {
-        env.remove(k);
-    }
-    env.insert("HOME".into(), "/fake/home".into());
-    env.insert("USERPROFILE".into(), "/fake/home".into());
-    env.insert("TOKENOMETRO_PORT".into(), "7999".into());
-    env.insert("TOKENOMETRO_LANG".into(), "es".into());
-    env.insert("TOKENOMETRO_CURRENCY".into(), "EUR".into());
-    assert_eq!(
-        (env["HOME"].as_str(), env["USERPROFILE"].as_str()),
-        ("/fake/home", "/fake/home")
-    );
-    assert_eq!(
-        (
-            env["TOKENOMETRO_PORT"].as_str(),
-            env["TOKENOMETRO_LANG"].as_str(),
-            env["TOKENOMETRO_CURRENCY"].as_str()
-        ),
-        ("7999", "es", "EUR")
-    );
-    for k in [
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CONFIG_HOME",
-        "OPENCODE_DB",
-        "WSL_DISTRO_NAME",
-        "WSL_INTEROP",
-        "TOKENOMETRO_AUTO_APPLY",
-    ] {
-        assert!(!env.contains_key(k));
-    }
-    for k in [
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CONFIG_HOME",
-        "OPENCODE_DB",
-        "WSL_DISTRO_NAME",
-        "WSL_INTEROP",
-        "TOKENOMETRO_AUTO_APPLY",
-        "TOKENOMETRO_PORT",
-    ] {
-        std::env::remove_var(k);
-    }
-}
-
-#[test]
 fn test_data_has_every_section() {
     let _g = lock();
     let (env, app) = demo_setup();
     let mut ctx = Ctx::new();
     for lang in ["en", "es"] {
         ctx.set_lang(lang, &app);
-        let r = data(&app, &ctx, 30, ALL, &app.cut_default).unwrap();
+        let r = data(&app, &ctx, 30, ALL, &app.cut_default()).unwrap();
         for k in [
             "kpi_today",
             "kpi_range",
@@ -152,7 +82,7 @@ fn test_data_has_every_section() {
 fn test_empty_client_does_not_break() {
     let _g = lock();
     let (_env, app) = demo_setup();
-    let r = data(&app, &Ctx::new(), 7, "nobody", &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, "nobody", &app.cut_default()).unwrap();
     assert!(r["sessions"].as_array().unwrap().is_empty());
 }
 
@@ -160,7 +90,7 @@ fn test_empty_client_does_not_break() {
 fn test_demo_has_branches_and_fixed_cost() {
     let _g = lock();
     let (_env, app) = demo_setup();
-    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default()).unwrap();
     assert!(r["branches"]
         .as_array()
         .unwrap()
@@ -194,7 +124,7 @@ fn test_weekly_digest_is_written_once() {
 fn test_session_detail() {
     let _g = lock();
     let (_env, app) = demo_setup();
-    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default()).unwrap();
     let sid = str_of(
         r["sessions"].as_array().unwrap()[0].as_object().unwrap(),
         "session",
@@ -276,7 +206,7 @@ fn test_year_agrees_with_the_dashboard_and_filters_by_client() {
     let mut whole = 0.0;
     for client in ["acme", "blue-harbor", OTHERS] {
         let y = year(&app, &ctx, client, today_local()).unwrap();
-        let kpi = data(&app, &ctx, 7, client, &app.cut_default).unwrap()["kpi_range"].clone();
+        let kpi = data(&app, &ctx, 7, client, &app.cut_default()).unwrap()["kpi_range"].clone();
         assert!(total(&y, "cost", &since) > 0.0, "{}", client);
         for k in ["cost", "tokens"] {
             let (a, b) = (total(&y, k, &since), kpi[k].as_f64().unwrap());
@@ -567,8 +497,8 @@ impl FakeServer {
                     } else {
                         ("403 Forbidden", "text/html", "no")
                     }
-                } else if path.starts_with("/api/data") {
-                    ("200 OK", "application/json", "{\"kpi_range\":{}}")
+                } else if path == "/" {
+                    ("200 OK", "text/html", "<title>Tokenometro</title>")
                 } else if path.starts_with("/health") {
                     ("200 OK", "text/plain", "ok")
                 } else {
@@ -691,9 +621,17 @@ fn hooks_of(env: &Env) -> Vec<String> {
                 .filter_map(|e| e.get("hooks").and_then(|h| h.as_array()))
                 .flatten()
                 .filter_map(|h| {
-                    h.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|x| x.to_string())
+                    // the exec form (command + args) read as one line
+                    let mut line = h.get("command")?.as_str()?.to_string();
+                    for a in h
+                        .get("args")
+                        .and_then(|a| a.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        line = format!("{} {}", line, a.as_str()?);
+                    }
+                    Some(line)
                 })
                 .collect()
         })
@@ -868,8 +806,11 @@ fn test_install_leaves_a_foreign_server_on_the_port_alone() {
     let src = installer_src(&env);
     let server = FakeServer::start(7998, "nginx/1.27", None);
     let (rc, out, err) = install_run(&src, &env, &[]);
-    assert_eq!(rc, 0, "{}", err);
-    assert!(out.contains("used by another program"), "{}", out);
+    // M-35: not a success, and nothing is left half installed
+    assert_eq!(rc, 1, "{}", out);
+    assert!(err.contains("used by another program"), "{}", err);
+    assert!(!out.contains("Done"), "{}", out);
+    assert!(!std::path::Path::new(&env.settings()).exists() || hooks_of(&env).is_empty());
     assert!(start::listening(&server.port.to_string()));
     assert!(!server.stopped.load(std::sync::atomic::Ordering::SeqCst));
 }
@@ -886,7 +827,7 @@ fn test_invalid_settings_is_left_alone() {
 }
 
 #[test]
-fn test_only_the_three_newest_settings_backups_are_kept() {
+fn test_the_oldest_and_the_two_newest_settings_backups_are_kept() {
     let _g = lock();
     let env = installer_env();
     let src = installer_src(&env);
@@ -909,7 +850,9 @@ fn test_only_the_three_newest_settings_backups_are_kept() {
         .collect();
     baks.sort();
     assert_eq!(baks.len(), 3);
-    assert!(!baks.contains(&"20200101000000".to_string()));
+    // B-160: the oldest is the one from before Tokenometro
+    assert!(baks.contains(&"20200101000000".to_string()));
+    assert!(!baks.contains(&"20210101000000".to_string()));
     let year = tokenometro::timeutil::now_local().format("%Y").to_string();
     assert_eq!(&baks.last().unwrap()[..4], year.as_str());
 }
