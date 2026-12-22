@@ -723,6 +723,62 @@ fn loaded_session() -> Vec<String> {
 }
 
 #[test]
+fn the_codex_filter_has_its_own_fixed_cost() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("s.jsonl", &[rec(CLAUDE_A, &now_ts(0), "m1")]);
+    rollout(&env, "main", &loaded_session());
+    // a fork repeats its parent's records: they are not another start of the parent
+    let mut fork = loaded_session();
+    fork.insert(
+        0,
+        line(
+            0,
+            "session_meta",
+            json!({"id": SUB, "session_id": MAIN, "parent_thread_id": MAIN,
+                "base_instructions": {"text": "small"}}),
+        ),
+    );
+    fork.retain(|l| !l.contains("resp_"));
+    rollout(&env, "a-fork", &fork);
+    ingest(&app).unwrap();
+    let r = by_src(&app, 7, "codex");
+    let fx = r["fixed"].as_object().unwrap();
+    assert_eq!(fx["agent"], "codex");
+    assert_eq!(
+        json!([fx["sessions"], fx["base"], fx["listed"]]),
+        json!([1, 20_000, 1])
+    );
+    let parts: std::collections::HashMap<&str, i64> = fx["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["k"].as_str().unwrap(), p["tokens"].as_i64().unwrap()))
+        .collect();
+    for (k, tokens) in [
+        ("system", 6_000),
+        ("builtin", 3_000),
+        ("mcp:repl", 1_000),
+        ("project_md", 500),
+    ] {
+        assert_eq!(parts.get(k), Some(&tokens), "{k}: {parts:?}");
+    }
+    assert!((1_100..1_200).contains(&parts["skills"]), "{parts:?}");
+    let sum: i64 = parts.values().sum();
+    assert!((sum - 20_000).abs() <= 5, "{sum} {parts:?}");
+    // the first request sends as plain input what is not in the cache yet; the second one reads it all
+    let prices = load_prices(&app.paths);
+    let price = prices["gpt-5.3-codex"].as_object().unwrap();
+    let price = |k: &str| price[k].as_f64().unwrap() / 1e6;
+    let cost = 16_000.0 * price("input") + 24_000.0 * price("cache_read");
+    let shown = fx["cost"].as_f64().unwrap();
+    assert!((shown - cost).abs() < 1e-9, "{shown} {cost}");
+    // with both agents in the period the card stays with Claude Code
+    assert_eq!(by_src(&app, 7, ALL)["fixed"]["agent"], "claude");
+}
+
+#[test]
 fn codex_skills_in_the_list_and_their_uses() {
     let _g = lock();
     let env = Env::new();

@@ -924,7 +924,8 @@ fn test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order() {
         "s1.jsonl",
         &[
             shape,
-            turn_n("s1", "m1", "/work/front", None, 40_000, 0, &[]),
+            // small enough for both to be over the 2% that gets a line of its own
+            turn_n("s1", "m1", "/work/front", None, 1_000, 0, &[]),
         ],
     );
     let app = App::new();
@@ -1154,6 +1155,159 @@ fn test_old_database_keeps_the_uses_whose_transcript_is_gone() {
         json!([["claude", "agents", "qa"], ["claude", "skills", "pdf"]])
     );
     assert_eq!(rows(&app, "SELECT offset FROM files"), json!([[0]]));
+}
+
+fn fixed_parts(app: &App) -> (Obj, std::collections::HashMap<String, i64>) {
+    let r = data(app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
+    let fx = r["fixed"].as_object().unwrap().clone();
+    let parts = fx["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_object())
+        .map(|p| (str_of(p, "k"), i_of(p, "tokens")))
+        .collect();
+    (fx, parts)
+}
+
+/// A session that logs what it loads: 6,800 tokens of lists, instructions and hooks.
+fn listed_session(sid: &str, ctx: i64) -> Vec<String> {
+    let file = |typ: &str, size: usize| json!({"type": typ, "content": "i".repeat(size)});
+    let mut lines: Vec<String> = [
+        skill_listing(&[("pdf", 2_000), ("ship", 2_999)]),
+        agent_listing(&[("Explore", 500), ("qa", 2_000)], &["Explore"]),
+        json!({"type": "instructions", "files":
+            [file("User", 5_000), file("Project", 2_500), file("AutoMem", 1_250)]}),
+        json!({"type": "hook_additional_context", "hookEvent": "SessionStart",
+               "content": ["h".repeat(750)]}),
+        json!({"type": "mcp_instructions_delta", "addedNames": ["docs"],
+               "addedBlocks": ["m".repeat(987)]}),
+        json!({"type": "deferred_tools_delta", "addedLines": ["mcp__docs__x", "WebFetch"]}),
+    ]
+    .map(|a| attachment(sid, 5, a))
+    .to_vec();
+    lines.push(shape(sid, Some("docs"), 3, 8_000));
+    lines.push(turn_n(
+        sid,
+        &format!("m-{sid}"),
+        "/work/front",
+        None,
+        ctx,
+        4,
+        &[],
+    ));
+    lines
+}
+
+#[test]
+fn test_fixed_cost_tells_apart_what_a_session_loads() {
+    let _g = lock();
+    let env = Env::new();
+    // the log says what that session carried; the file on disk may have changed since
+    std::fs::write(
+        std::path::Path::new(&env.home).join(".claude/CLAUDE.md"),
+        "x".repeat(50_000),
+    )
+    .unwrap();
+    env.write("s1.jsonl", &listed_session("s1", 40_000));
+    let app = App::new();
+    ingest(&app).unwrap();
+    let (fx, parts) = fixed_parts(&app);
+    for (k, tokens) in [
+        ("system", 3_200),
+        ("skills", 2_000),
+        ("agents", 1_000),
+        ("claude_md", 2_000),
+        ("project_md", 1_000),
+        ("memory", 500),
+        ("hooks", 300),
+    ] {
+        assert_eq!(parts.get(k), Some(&tokens), "{k}: {parts:?}");
+    }
+    // a server weighs its definitions, its instructions and the names of what it leaves on demand
+    let docs = i_of(fx["servers"]["docs"].as_object().unwrap(), "tokens");
+    assert!((parts["mcp:docs"] - docs - 400).abs() <= 1, "{parts:?}");
+    assert!(!parts.contains_key("rest"), "{parts:?}");
+    let sum: i64 = parts.values().sum();
+    assert!((sum - 40_000).abs() <= 5, "{sum} {parts:?}");
+    assert!(parts["first"] > 0);
+    assert_eq!(fx["listed"], 1);
+}
+
+#[test]
+fn test_fixed_cost_parts_never_add_up_to_more_than_the_base() {
+    let _g = lock();
+    let env = Env::new();
+    env.write("s1.jsonl", &listed_session("s1", 10_000));
+    let app = App::new();
+    ingest(&app).unwrap();
+    let (fx, parts) = fixed_parts(&app);
+    assert_eq!(fx["base"], 10_000);
+    let sum: i64 = parts.values().sum();
+    assert!((sum - 10_000).abs() <= 5, "{sum} {parts:?}");
+    assert!(!parts.contains_key("first"), "{parts:?}");
+}
+
+#[test]
+fn test_fixed_cost_parts_come_from_the_sessions_that_log_them_all() {
+    let _g = lock();
+    let env = Env::new();
+    env.write("new.jsonl", &listed_session("new", 40_000));
+    env.write(
+        "old.jsonl",
+        &[
+            shape("old", Some("docs"), 0, 8_000),
+            turn_n("old", "m-old", "/work/front", None, 40_000, 3, &[]),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let (fx, parts) = fixed_parts(&app);
+    assert_eq!(
+        (&fx["measured"], &fx["listed"]),
+        (&json!(2), &json!(1)),
+        "{fx:?}"
+    );
+    assert_eq!(parts["skills"], 2_000);
+    assert!(!parts.contains_key("rest"), "{parts:?}");
+}
+
+#[test]
+fn test_fixed_cost_puts_small_servers_together() {
+    let _g = lock();
+    let env = Env::new();
+    let session = |sid: &str, tools: &[&str]| {
+        env.write(
+            &format!("{sid}.jsonl"),
+            &[
+                attachment(
+                    sid,
+                    5,
+                    json!({"type": "deferred_tools_delta", "addedLines": tools}),
+                ),
+                shape(sid, Some("docs"), 0, 8_000),
+                turn_n(
+                    sid,
+                    &format!("m-{sid}"),
+                    "/work/front",
+                    None,
+                    40_000,
+                    4,
+                    &[],
+                ),
+            ],
+        );
+        let app = App::new();
+        ingest(&app).unwrap();
+        let mut servers: Vec<String> = fixed_parts(&app).1.into_keys().collect();
+        servers.retain(|k| k.starts_with("mcp"));
+        servers.sort();
+        servers
+    };
+    let long = format!("mcp__one__{}", "x".repeat(400));
+    assert_eq!(session("s1", &[&long]), ["mcp:docs", "mcp:one"]);
+    let other = format!("mcp__two__{}", "x".repeat(400));
+    assert_eq!(session("s1b", &[&long, &other]), ["mcp:docs", "mcp_rest"]);
 }
 
 #[test]
