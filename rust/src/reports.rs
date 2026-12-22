@@ -79,7 +79,7 @@ pub fn report(
     report_by(app, ctx, month, by, client, as_json, ALL)
 }
 
-/// Same report for one agent (`claude` or `codex`); any other `src` means both.
+/// Same report for one agent (one of `SOURCES`); any other `src` means all of them.
 pub fn report_by(
     app: &App,
     ctx: &Ctx,

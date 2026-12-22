@@ -149,7 +149,6 @@ impl Kind {
     }
 }
 
-/// xorshift64: the same seed gives the same year on every system.
 const CODEX_MODELS: [&str; 3] = ["gpt-5.6-terra", "gpt-5.6-terra", "gpt-5.6-luna"];
 const CODEX_REVIEWER: &str = "gpt-5.4-mini";
 const CODEX_TITLES: [&str; 6] = [
@@ -161,6 +160,21 @@ const CODEX_TITLES: [&str; 6] = [
     "Clean up order service",
 ];
 
+/// Models that others would call through OpenCode: one of each provider with a published price.
+const OPENCODE_MODELS: [(&str, &str); 3] = [
+    ("anthropic", "claude-sonnet-5-5"),
+    ("anthropic", "claude-haiku-5-5"),
+    ("openai", "gpt-5.6-terra"),
+];
+const OPENCODE_TITLES: [&str; 5] = [
+    "Add dark mode to settings",
+    "Trace the slow startup",
+    "Write the migration notes",
+    "Split the billing module",
+    "Fix the date picker",
+];
+
+/// xorshift64: the same seed gives the same year on every system.
 struct Rng(u64);
 
 impl Rng {
@@ -434,7 +448,7 @@ fn write_lines(path: &Path, lines: &Lines, until: DateTime<Utc>) -> std::io::Res
     f.flush()
 }
 
-/// Writes a year of made-up sessions under `home` the way Claude Code and Codex would, and returns how many.
+/// Writes a year of made-up sessions under `home` the way Claude Code, Codex and OpenCode would, and returns how many.
 /// Same seed and same `now`, same files.
 pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<usize> {
     // xorshift gets stuck at 0
@@ -535,8 +549,10 @@ pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<u
             },
         )?;
     }
-    // last, so that the Claude Code part does not depend on it
-    Ok(total + generate_codex(home, &mut rnd, now)?)
+    // last, so that the Claude Code part does not depend on them
+    total += generate_codex(home, &mut rnd, now)?;
+    total += generate_opencode(home, &mut rnd, now).map_err(std::io::Error::other)?;
+    Ok(total)
 }
 
 fn rollout_line(at: DateTime<Utc>, kind: &str, payload: Value) -> (DateTime<Utc>, Value) {
@@ -659,6 +675,115 @@ fn generate_codex(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> std::io::Re
     }
     fs::write(root.join("session_index.jsonl"), titles)?;
     Ok(total)
+}
+
+/// The messages of one OpenCode session, up to `until`. Returns when it ended.
+fn opencode_messages(
+    con: &rusqlite::Connection,
+    rnd: &mut Rng,
+    sid: &str,
+    (provider, model): (&str, &str),
+    (start, until): (DateTime<Utc>, DateTime<Utc>),
+    (turns, prompts): (i64, bool),
+) -> rusqlite::Result<DateTime<Utc>> {
+    let mut at = start;
+    let mut seq = 0;
+    let mut add = |at: DateTime<Utc>, kind: &str, data: Value| -> rusqlite::Result<()> {
+        seq += 1;
+        if at <= until {
+            let ms = at.timestamp_millis();
+            con.execute(
+                "INSERT INTO session_message VALUES(?1,?2,?3,?4,?5,?5,?6)",
+                rusqlite::params![
+                    format!("msg_{sid}_{seq}"),
+                    sid,
+                    kind,
+                    seq,
+                    ms,
+                    data.to_string()
+                ],
+            )?;
+        }
+        Ok(())
+    };
+    let (mut fresh, mut cached) = (rnd.int(8_000, 13_000), 0);
+    for _ in 0..turns {
+        at += Duration::seconds(rnd.int(20, 150));
+        if prompts {
+            add(at, "user", json!({"text": rnd.pick(&PROMPTS)}))?;
+        }
+        for step in 0..rnd.int(1, 4) {
+            at += Duration::seconds(rnd.int(4, 25));
+            let out = rnd.int(150, 1_400);
+            let reasoning = out * rnd.int(10, 50) / 100;
+            let chars = if rnd.chance(4) {
+                rnd.int(24_000, 40_000)
+            } else {
+                rnd.int(200, 5_000)
+            };
+            let ms = at.timestamp_millis();
+            add(
+                at,
+                "assistant",
+                json!({"model": {"id": model, "providerID": provider}, "time": {"created": ms, "completed": ms + 2_000},
+                    "tokens": {"input": fresh, "output": out - reasoning, "reasoning": reasoning, "cache": {"read": cached, "write": 0}},
+                    "content": [{"type": "tool", "id": format!("call_{sid}_{ms}_{step}"), "name": "bash", "state": {"status": "completed",
+                        "input": {"command": rnd.pick(&COMMANDS)}, "content": [{"type": "text", "text": "x".repeat(chars as usize)}]}}]}),
+            )?;
+            cached += fresh;
+            fresh = out + chars / 4;
+        }
+    }
+    Ok(at)
+}
+
+/// The same year for OpenCode, on even fewer days, in the only database it keeps. Returns how many sessions.
+fn generate_opencode(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> Result<usize, String> {
+    let dir = home.join(".local").join("share").join("opencode");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut con = rusqlite::Connection::open(dir.join("opencode.db")).map_err(|e| e.to_string())?;
+    let until = now - Duration::minutes(2);
+    let mut write = || -> rusqlite::Result<usize> {
+        let tx = con.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER);
+             CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER,
+              time_updated INTEGER, data TEXT);",
+        )?;
+        let session =
+            |id: &str, parent: Option<&str>, cwd: &str, title: &str, at: DateTime<Utc>| {
+                tx.execute(
+                    "INSERT INTO session_v2 VALUES(?,?,?,?,?)",
+                    rusqlite::params![id, parent, cwd, title, at.timestamp_millis()],
+                )
+            };
+        let mut total = 0;
+        for ago in (0..DAYS).rev() {
+            let light = ago > BUSY_DAYS;
+            if !rnd.chance(if light { 15 } else { 40 }) {
+                continue;
+            }
+            let start = (now - Duration::days(ago))
+                .with_hour(rnd.int(8, 18) as u32)
+                .unwrap_or(now)
+                .min(now - Duration::minutes(rnd.int(60, 240)));
+            let cwd = PROJECTS[rnd.int(0, 2) as usize].0;
+            let model = OPENCODE_MODELS[rnd.int(0, 2) as usize];
+            let turns = if light { rnd.int(2, 6) } else { rnd.int(4, 14) };
+            let sid = format!("ses_{}", rnd.sid().replace('-', ""));
+            session(&sid, None, cwd, rnd.pick(&OPENCODE_TITLES), start)?;
+            let end = opencode_messages(&tx, rnd, &sid, model, (start, until), (turns, true))?;
+            if rnd.chance(30) && end < until {
+                let sub = format!("ses_{}", rnd.sid().replace('-', ""));
+                session(&sub, Some(&sid), cwd, "Explore the code", end)?;
+                opencode_messages(&tx, rnd, &sub, model, (end, until), (2, false))?;
+            }
+            total += 1;
+        }
+        tx.commit()?;
+        Ok(total)
+    };
+    write().map_err(|e| e.to_string())
 }
 
 /// The demo's folder. Dropping it deletes it, whatever the way out.
@@ -792,13 +917,16 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// A fake home on every system. CLAUDE_CONFIG_DIR, CODEX_HOME and the WSL variables would lead to the real folders,
-/// and the user's own TOKENOMETRO_* must not reach the demo.
+/// A fake home on every system. CLAUDE_CONFIG_DIR, CODEX_HOME, OpenCode's and the WSL variables would lead to the real
+/// folders, and the user's own TOKENOMETRO_* must not reach the demo.
 fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_uppercase();
         if name == "CLAUDE_CONFIG_DIR"
             || name == "CODEX_HOME"
+            || name == "XDG_DATA_HOME"
+            || name == "XDG_CONFIG_HOME"
+            || name == "OPENCODE_DB"
             || name.starts_with("WSL_")
             || name.starts_with("TOKENOMETRO_")
         {

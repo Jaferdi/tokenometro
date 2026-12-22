@@ -212,7 +212,13 @@ const LITELLM: &str = r#"{
   "claude-opus-5-5": {"litellm_provider": "anthropic", "input_cost_per_token": 9e-05, "output_cost_per_token": 9e-04},
   "claude-x' OR 1=1 --": {"litellm_provider": "anthropic", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06},
   "claude-bad": {"litellm_provider": "anthropic", "input_cost_per_token": "free", "output_cost_per_token": 1e-06},
-  "gpt-9": {"litellm_provider": "openai", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06}
+  "gpt-9": {"litellm_provider": "openai", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06},
+  "opencode_go/gpt-9": {"litellm_provider": "opencode_go", "input_cost_per_token": 7e-06, "output_cost_per_token": 7e-06},
+  "deepseek-v9": {"litellm_provider": "deepseek", "input_cost_per_token": 5e-06, "output_cost_per_token": 5e-06},
+  "opencode_go/deepseek-v9": {"litellm_provider": "opencode_go", "input_cost_per_token": 3e-07, "output_cost_per_token": 1.2e-06,
+                              "cache_read_input_token_cost": 6e-09},
+  "opencode_go/bad' OR 1=1 --": {"litellm_provider": "opencode_go", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06},
+  "elsewhere/qwen-9": {"litellm_provider": "elsewhere", "input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06}
 }"#;
 const LITELLM_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -387,9 +393,30 @@ fn test_unsafe_names_and_values_are_dropped() {
         HashSet::from([
             "claude-future-9".to_string(),
             "claude-opus-5-5".to_string(),
-            "gpt-9".to_string()
+            "gpt-9".to_string(),
+            "deepseek-v9".to_string()
         ])
     );
+}
+
+#[test]
+fn test_opencode_go_prices_the_models_their_maker_does_not() {
+    let tbl = from_litellm(&serde_json::from_str::<Value>(LITELLM).unwrap());
+    assert_eq!(
+        tbl["deepseek-v9"],
+        serde_json::json!({"input": 0.3, "output": 1.2, "cache_read": 0.006, "cache_write_5m": 0.3, "cache_write_1h": 0.3})
+    );
+    // OpenAI's own price, not the one OpenCode Go lists
+    assert_eq!(tbl["gpt-9"]["input"], 1.0);
+
+    let _g = lock();
+    let env = Env::new();
+    std::env::set_var("TOKENOMETRO_PRICE_REFRESH", "1");
+    let app = App::new();
+    use_models(&env, &app, &["deepseek-v9"]);
+    let (calls, fail) = fetch_pair();
+    background::refresh_prices_with(&app, true, &mut lite_fetch(calls, fail));
+    assert_eq!(load_prices(&app.paths)["deepseek-v9"]["output"], 1.2);
 }
 
 #[test]

@@ -9,7 +9,7 @@ const USAGE: &str = "usage: tokenometro <command> [options]
 
   serve                               ingest periodically and serve the dashboard
   ingest                              read new logs and print a short summary
-  report [YYYY-MM] [--by client] [--client NAME] [--agent claude|codex] [--cur EUR] [--json]
+  report [YYYY-MM] [--by client] [--client NAME] [--agent claude|codex|opencode] [--cur EUR] [--json]
                                       monthly CSV (or JSON) to stdout
   digest [YYYY-MM-DD] [--json]        weekly Markdown (or JSON) summary to stdout
   statusline [--tee]                  Claude Code statusLine
@@ -170,8 +170,8 @@ fn main() {
                     "{}",
                     ctx.tr(
                         &app,
-                        "--agent must be one of: claude, codex",
-                        "--agent tiene que ser uno de: claude, codex"
+                        "--agent must be one of: claude, codex, opencode",
+                        "--agent tiene que ser uno de: claude, codex, opencode"
                     )
                 );
                 std::process::exit(1);

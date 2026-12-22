@@ -488,7 +488,7 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
             if path == "/api/session" {
                 let qs = parse_qs(query);
                 let sid = qs_get(&qs, "id", "");
-                if !re_fullmatch(r"[0-9a-f-]{36}", &sid) {
+                if !re_fullmatch(r"[0-9a-f-]{36}|ses_[0-9A-Za-z]+", &sid) {
                     return Err(error_outcome(400, None, None));
                 }
                 let detail = crate::data::session_detail(app, &sid).map_err(fail)?;

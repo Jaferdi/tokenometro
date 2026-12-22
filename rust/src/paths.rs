@@ -116,6 +116,8 @@ pub struct Paths {
     pub codex_home: String,
     pub codex_dirs: Vec<String>,
     pub codex_indexes: Vec<String>,
+    pub opencode_dirs: Vec<String>,
+    pub opencode_agents: String,
     pub db: String,
     pub prices: String,
     pub prices_local: String,
@@ -172,6 +174,30 @@ pub fn codex_homes(home: &str) -> Vec<String> {
     let mut dirs = vec![join(home, ".codex")];
     dirs.extend(windows_homes_from_wsl("/mnt", ".codex", "sessions"));
     dirs
+}
+
+/// OpenCode's data folder, the same on every system: XDG_DATA_HOME or ~/.local/share, plus the Windows one inside WSL.
+pub fn opencode_dirs(home: &str) -> Vec<String> {
+    let env = std::env::var("XDG_DATA_HOME").unwrap_or_default();
+    let data = if env.is_empty() {
+        let mut d = vec![join3(home, ".local", "share")];
+        d.extend(windows_homes_from_wsl("/mnt", ".local/share", "opencode"));
+        d
+    } else {
+        vec![expanduser(&env, home)]
+    };
+    data.iter().map(|d| join(d, "opencode")).collect()
+}
+
+/// OpenCode's global rules, in its config folder: XDG_CONFIG_HOME or ~/.config.
+pub fn opencode_agents(home: &str) -> String {
+    let env = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
+    let config = if env.is_empty() {
+        join(home, ".config")
+    } else {
+        expanduser(&env, home)
+    };
+    join3(&config, "opencode", "AGENTS.md")
 }
 
 pub fn claude_dirs(home: &str) -> Vec<String> {
@@ -240,6 +266,8 @@ impl Paths {
                 .map(|h| join(h, "session_index.jsonl"))
                 .collect(),
             codex_home: codex[0].clone(),
+            opencode_dirs: opencode_dirs(&home),
+            opencode_agents: opencode_agents(&home),
             claude_home,
             claude_dirs: cd,
             base,

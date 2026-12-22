@@ -134,6 +134,9 @@ impl Env {
                 k.starts_with("TOKENOMETRO_")
                     || k == "CLAUDE_CONFIG_DIR"
                     || k == "CODEX_HOME"
+                    || k == "XDG_DATA_HOME"
+                    || k == "XDG_CONFIG_HOME"
+                    || k == "OPENCODE_DB"
                     || k == "WSL_DISTRO_NAME"
                     || k == "WSL_INTEROP"
                     || k == "LOCALAPPDATA"
@@ -276,6 +279,9 @@ impl Drop for Env {
                 k.starts_with("TOKENOMETRO_")
                     || k == "CLAUDE_CONFIG_DIR"
                     || k == "CODEX_HOME"
+                    || k == "XDG_DATA_HOME"
+                    || k == "XDG_CONFIG_HOME"
+                    || k == "OPENCODE_DB"
                     || k == "WSL_DISTRO_NAME"
                     || k == "WSL_INTEROP"
                     || k == "LOCALAPPDATA"

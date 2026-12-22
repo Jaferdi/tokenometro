@@ -7,6 +7,7 @@ pub mod db;
 pub mod demo;
 pub mod ingest;
 pub mod install;
+pub mod opencode;
 pub mod paths;
 pub mod prices;
 pub mod pyfmt;

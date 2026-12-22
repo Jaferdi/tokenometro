@@ -1,7 +1,7 @@
 //! data(), pace, branches, fixed_cost, plan_info, insights, read_config, model_fit, session_detail.
 use crate::obj;
 
-use crate::config::{App, Ctx, ALL, OTHERS, SOURCES};
+use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
 use crate::ingest::{agent_meta, maybe_ingest};
 use crate::paths::{self, tenv, Paths};
@@ -2178,7 +2178,7 @@ pub fn year(app: &App, ctx: &Ctx, client: &str, today: NaiveDate) -> Result<Obj,
     year_by(app, ctx, client, today, ALL)
 }
 
-/// Same year for one agent (`claude` or `codex`); any other `src` means both.
+/// Same year for one agent (one of `SOURCES`); any other `src` means all of them.
 pub fn year_by(
     app: &App,
     ctx: &Ctx,
@@ -2334,7 +2334,7 @@ pub fn data(app: &App, ctx: &Ctx, days: i64, client: &str, cut: &str) -> Result<
     data_by(app, ctx, days, client, cut, ALL)
 }
 
-/// The dashboard payload of one agent (`claude` or `codex`); any other `src` means both.
+/// The dashboard payload of one agent (one of `SOURCES`); any other `src` means all of them.
 pub fn data_by(
     app: &App,
     ctx: &Ctx,
@@ -2399,7 +2399,7 @@ pub fn data_by(
     let w = format!("day >= ?{}", cw_cond);
     let mut a: Vec<SqlArg> = vec![s(&since)];
     a.extend(ca.iter().cloned());
-    // each agent gets its own improvement cards: Claude's read Claude Code's settings, Codex's read config.toml
+    // each agent gets its own improvement cards: Claude's read Claude Code's settings, the others read their own
     let wc = format!("{} AND src = 'claude'", w);
     let kpi_today = kpi(
         &con, &today, cw_cond, &ca, tot_expr, &c_expr, &ov, &t_cr, &t_cw, &t_out, &t_think,
@@ -2565,7 +2565,7 @@ pub fn data_by(
             let meta = if str_of(r, "src") == "claude" {
                 agent_meta(&app.paths, Some(&session), Some(&agent))
             } else {
-                obj! {"agentType" => val_s("Codex")}
+                obj! {"agentType" => val_s(agent_name(&str_of(r, "src")))}
             };
             let agent_key = py_str_value(&agent);
             let tch = tch_rows.iter().find(|x| str_of(x, "agent") == agent_key);
@@ -2750,7 +2750,7 @@ pub fn data_by(
     let fixed = fixed_cost(&con, ctx, app, &wc, &a, &t, f_of(&kpi_range, "cost"))?;
     res.insert("fixed".to_string(), Value::Object(fixed.clone()));
     let mut recs: Vec<Rec> = Vec::new();
-    // only a period with Codex and no Claude Code skips Claude's cards: without Codex nothing changes
+    // only a period with other agents and no Claude Code skips Claude's cards: without them nothing changes
     let agents: Vec<String> = db::q(
         &con,
         &format!("SELECT DISTINCT src FROM msgs WHERE {}", w),
@@ -2759,7 +2759,7 @@ pub fn data_by(
     .iter()
     .map(|r| str_of(r, "src"))
     .collect();
-    if agents != ["codex"] {
+    if agents.is_empty() || agents.iter().any(|x| x == "claude") {
         recs = recs::recommendations(
             &con, ctx, app, &wc, &a, &cutd_iso, &kpi_range, &c_expr, &t, ctx_expr,
         )?;
@@ -2791,6 +2791,8 @@ pub fn data_by(
     if src != "claude" {
         let wx = format!("{} AND src = 'codex'", w);
         recs.extend(recs::codex_recs(&con, ctx, app, &wx, &a, &t)?);
+        let wx = format!("{} AND src = 'opencode'", w);
+        recs.extend(recs::opencode_recs(&con, ctx, app, &wx, &a, &t)?);
     }
 
     let ids: Vec<Value> = sessions

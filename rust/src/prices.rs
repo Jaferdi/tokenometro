@@ -76,7 +76,7 @@ fn name_regex() -> &'static Regex {
 
 fn model_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\A(?:claude-|gpt-|codex-|o[0-9])[a-z0-9.-]{0,60}\z").unwrap())
+    RE.get_or_init(|| Regex::new(r"\A[a-z0-9][a-z0-9.-]{0,63}\z").unwrap())
 }
 
 pub fn valid_prices(models: &Value) -> Obj {
@@ -128,19 +128,25 @@ pub fn py_float(v: &Value) -> Option<f64> {
     }
 }
 
-/// LiteLLM's Anthropic and OpenAI entries in our units (USD per million tokens). Missing cache prices follow each
-/// provider's rule: Anthropic reads at 0.1x, writes 5 minutes at 1.25x and 1 hour at 2x of input; OpenAI reads at
-/// 0.1x and charges nothing extra for writing.
+/// LiteLLM's Anthropic, OpenAI and OpenCode Go entries in our units (USD per million tokens). Missing cache prices
+/// follow each provider's rule: Anthropic reads at 0.1x, writes 5 minutes at 1.25x and 1 hour at 2x of input; OpenAI
+/// reads at 0.1x and charges nothing extra for writing, and OpenCode Go is taken the same way. A model that its maker
+/// also lists keeps the maker's price.
 pub fn from_litellm(raw: &Value) -> Obj {
     let mut out = Obj::new();
     let Value::Object(raw) = raw else { return out };
     for (k, v) in raw {
         let Value::Object(v) = v else { continue };
-        let (w5, w1) = match v.get("litellm_provider").and_then(|x| x.as_str()) {
-            Some("anthropic") => (1.25, 2.0),
-            Some("openai") => (1.0, 1.0),
+        let (name, w5, w1) = match v.get("litellm_provider").and_then(|x| x.as_str()) {
+            Some("anthropic") => (k.as_str(), 1.25, 2.0),
+            Some("openai") => (k.as_str(), 1.0, 1.0),
+            Some("opencode_go") => (k.strip_prefix("opencode_go/").unwrap_or(k), 1.0, 1.0),
             _ => continue,
         };
+        let maker = raw.get(name).and_then(|x| x.get("litellm_provider"));
+        if name != k && maker.is_some_and(|m| m == "anthropic" || m == "openai") {
+            continue;
+        }
         let inp_v = match v.get("input_cost_per_token") {
             Some(x) => match py_float(x) {
                 Some(f) => f,
@@ -186,7 +192,7 @@ pub fn from_litellm(raw: &Value) -> Obj {
             let x = entry.get(f).and_then(|x| x.as_f64()).unwrap_or(0.0);
             rounded.insert(f.to_string(), val_f(round_n(x, 6)));
         }
-        out.insert(k.clone(), Value::Object(rounded));
+        out.insert(name.to_string(), Value::Object(rounded));
     }
     valid_prices(&Value::Object(out))
 }

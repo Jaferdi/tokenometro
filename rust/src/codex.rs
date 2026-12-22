@@ -23,7 +23,7 @@ fn wanted_re() -> &'static BytesRegex {
     })
 }
 
-fn text_of(v: Option<&Value>) -> String {
+pub(crate) fn text_of(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) => a.iter().map(|x| text_of(Some(x))).collect(),

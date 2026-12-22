@@ -1920,6 +1920,228 @@ pub fn codex_recs(
     Ok(recs)
 }
 
+/// The window depends on the model; past this every reply resends a lot with any of them.
+const OPENCODE_CTX: i64 = 128_000;
+
+/// Improvement cards for OpenCode, from its own rows (`w` already keeps only them) and the size of its global AGENTS.md.
+/// The actions are OpenCode's (/new, /compact, opencode.json, AGENTS.md), never Claude Code's.
+pub fn opencode_recs(
+    con: &rusqlite::Connection,
+    ctx: &Ctx,
+    app: &App,
+    w: &str,
+    a: &[SqlArg],
+    t: &Obj,
+) -> Result<Vec<Rec>, String> {
+    let (p_inp, p_cr, p_out, p_cw) = (
+        t_str(t, "inp"),
+        t_str(t, "cr"),
+        t_str(t, "out"),
+        t_str(t, "cw"),
+    );
+    let all = format!("{p_inp}+{p_cr}+{p_out}+{p_cw}");
+    let rows = db::q(
+        con,
+        &format!(
+            "SELECT COUNT(*) turns, COALESCE(SUM(inp+cw5),0) fresh, COALESCE(SUM(cr),0) cr, COALESCE(SUM({all}),0) cost, \
+             COALESCE(SUM({p_inp}+{p_cw}),0) c_fresh, COALESCE(SUM(CASE WHEN sidechain=1 THEN {all} END),0) c_sub, \
+             COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END) subs FROM msgs WHERE {w}"
+        ),
+        a,
+    )?;
+    let Some(k) = rows.first().filter(|k| i_of(k, "turns") > 0) else {
+        return Ok(Vec::new());
+    };
+    let cost = f_of(k, "cost");
+    let pct = |x: f64| if cost != 0.0 { 100.0 * x / cost } else { 0.0 };
+    let tok = |n: f64| fmt_tok(ctx, app, n);
+    let money = |v: f64| ctx.money(app, v, 2);
+    let mut recs: Vec<Rec> = Vec::new();
+    let mut add = |fields: Value| {
+        let Value::Object(fields) = fields else {
+            return;
+        };
+        let mut m = Obj::new();
+        m.insert(
+            "confidence".to_string(),
+            val_s(ctx.tr(app, "medium", "media")),
+        );
+        m.insert("tools".to_string(), Value::Array(Vec::new()));
+        m.extend(fields);
+        let title = format!("OpenCode: {}", str_of(&m, "title"));
+        m.insert("title".to_string(), val_s(&title));
+        recs.push(m);
+    };
+
+    // 1) Long sessions: every reply resends the whole conversation
+    let size = "(inp+cr+cw5)";
+    let big = db::q(
+        con,
+        &format!(
+            "SELECT session, MAX({size}) peak, SUM((CASE WHEN {size}>{OPENCODE_CTX} THEN ({p_inp}+{p_cr}+{p_cw})*(1-{OPENCODE_CTX}.0/{size}) ELSE 0 END)) over \
+             FROM msgs WHERE sidechain=0 AND {w} GROUP BY session HAVING peak > {OPENCODE_CTX} ORDER BY peak DESC"
+        ),
+        a,
+    )?;
+    let c_over: f64 = big.iter().map(|x| f_of(x, "over")).sum::<f64>() + 0.0;
+    let line = tok(OPENCODE_CTX as f64);
+    let (top_en, top_es) = big.first().map_or_else(Default::default, |x| {
+        let peak = tok(f_of(x, "peak"));
+        (
+            format!(" (the largest reached {peak})"),
+            format!(" (la mayor llegó a {peak})"),
+        )
+    });
+    add(obj! {
+        "id" => val_s("opencode-ctx"),
+        "title" => val_s(&ctx.trf(app,
+            format!("Long sessions resend the whole conversation (over {line})"),
+            format!("Las sesiones largas reenvían toda la conversación (más de {line})"))),
+        "status" => val_s(if big.is_empty() { "ok" } else { "todo" }),
+        "impact" => val_f(c_over),
+        "impact_note" => val_s(ctx.tr(app, "upper bound: cost of the context above the line", "techo: coste del contexto por encima de la línea")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("{} session(s) went past {line} tokens of context{top_en}. Each reply resends it all: the part above the line cost ~{} ({}% of OpenCode's cost).", big.len(), money(c_over), pf(pct(c_over), 0)),
+            format!("{} sesión(es) pasaron de {line} tokens de contexto{top_es}. Cada respuesta lo reenvía entero: la parte por encima costó ~{} (el {}% del coste de OpenCode).", big.len(), money(c_over), pf(pct(c_over), 0)))),
+        "action" => val_s(ctx.tr(app, "Start a new session (/new) when you switch task and /compact a long one before carrying on. OpenCode only compacts by itself when the model's window is almost full.",
+            "Abre una sesión nueva (/new) al cambiar de tarea y haz /compact en una larga antes de seguir. OpenCode solo compacta por su cuenta cuando la ventana del modelo está casi llena.")),
+        "verify" => val_s(&ctx.trf(app,
+            format!("New sessions stop going past {line}."),
+            format!("Las sesiones nuevas dejan de pasar de {line}."))),
+        "tradeoff" => val_s(ctx.tr(app, "Compacting loses detail of the conversation.", "Compactar pierde detalle de la conversación.")),
+        "metric" => val_i(big.len() as i64),
+        "metric_label" => val_s(&ctx.trf(app, format!("sessions over {line}"), format!("sesiones de más de {line}"))),
+        "prompt" => val_s(""),
+    });
+
+    // 2) Cache: a low share means the start of the requests keeps changing, or the provider does not cache
+    let (fresh, cr, c_fresh) = (f_of(k, "fresh"), f_of(k, "cr"), f_of(k, "c_fresh"));
+    let hit = if fresh + cr != 0.0 {
+        100.0 * cr / (fresh + cr)
+    } else {
+        0.0
+    };
+    let good = hit >= 80.0;
+    add(obj! {
+        "id" => val_s("opencode-cache"),
+        "title" => val_s(ctx.tr(app, "Input read from the cache", "Entrada leída de la caché")),
+        "status" => val_s(if good { "ok" } else { "todo" }),
+        "impact" => val_f(if good { 0.0 } else { c_fresh * 0.5 }),
+        "impact_note" => val_s(ctx.tr(app, "if half of the uncached input came from the cache", "si la mitad de la entrada sin caché viniera de ella")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("{}% of the input came from the cache, which is much cheaper. The rest ({} tokens) cost {}.", pf(hit, 0), tok(fresh), money(c_fresh)),
+            format!("El {}% de la entrada salió de la caché, que es mucho más barata. El resto ({} tokens) costó {}.", pf(hit, 0), tok(fresh), money(c_fresh)))),
+        "action" => val_s(if good {
+            ctx.tr(app, "Keep it: do not switch model inside a session and do not edit AGENTS.md mid-task; after a long pause, a new session is cheaper.",
+                "Mantenerlo: no cambies de modelo dentro de una sesión ni edites AGENTS.md a mitad de tarea; tras una pausa larga, una sesión nueva sale más barata.")
+        } else {
+            ctx.tr(app, "Avoid switching model inside a session, editing AGENTS.md mid-task and resuming sessions after long pauses. Some providers do not cache at all: check yours.",
+                "Evita cambiar de modelo dentro de una sesión, editar AGENTS.md a mitad de tarea y retomar sesiones tras pausas largas. Algunos proveedores no tienen caché: comprueba el tuyo.")
+        }),
+        "verify" => val_s(ctx.tr(app, "The share stays over 80%.", "El porcentaje se mantiene por encima del 80%.")),
+        "tradeoff" => val_s(ctx.tr(app, "None.", "Ninguna.")),
+        "metric" => val_f(round_n(hit, 1)),
+        "metric_label" => val_s(ctx.tr(app, "% of input from the cache", "% de la entrada desde la caché")),
+        "prompt" => val_s(""),
+    });
+
+    // 3) Subagents: without a model of their own they run on the one of the session that calls them
+    let subs = i_of(k, "subs");
+    if subs > 0 {
+        let c_sub = f_of(k, "c_sub");
+        let share = pct(c_sub);
+        let dear = share > 25.0;
+        add(obj! {
+            "id" => val_s("opencode-subagents"),
+            "title" => val_s(ctx.tr(app, "Subagents", "Subagentes")),
+            "status" => val_s(if dear { "todo" } else { "info" }),
+            "impact" => val_f(if dear { c_sub * 0.5 } else { 0.0 }),
+            "impact_note" => val_s(ctx.tr(app, "assuming a model at half the price", "suponiendo un modelo a mitad de precio")),
+            "evidence" => val_s(&ctx.trf(app,
+                format!("{subs} subagent(s) cost {} ({}% of OpenCode's cost). A subagent without a model of its own uses the one of the session that calls it.", money(c_sub), pf(share, 0)),
+                format!("{subs} subagente(s) costaron {} (el {}% del coste de OpenCode). Un subagente sin modelo propio usa el de la sesión que lo llama.", money(c_sub), pf(share, 0)))),
+            "action" => val_s(if dear {
+                ctx.tr(app, "Give the subagents that search or read a cheaper model in opencode.json.",
+                    "Da a los subagentes que buscan o leen un modelo más barato en opencode.json.")
+            } else {
+                ctx.tr(app, "They cost little: leave them as they are.", "Cuestan poco: déjalos como están.")
+            }),
+            "verify" => val_s(ctx.tr(app, "Subagents drop below 25% of OpenCode's cost.", "Los subagentes bajan del 25% del coste de OpenCode.")),
+            "tradeoff" => val_s(ctx.tr(app, "A cheaper model can miss things on hard tasks.", "Un modelo más barato puede fallar en tareas difíciles.")),
+            "metric" => val_f(round_n(share, 1)),
+            "metric_label" => val_s(ctx.tr(app, "% of OpenCode's cost on subagents", "% del coste de OpenCode en subagentes")),
+            "prompt" => val_s(if dear {
+                ctx.tr(app, "Look at the subagents I use in OpenCode and propose a cheaper model, from the providers I already have, for the ones that only search or read. Set it in opencode.json with the keys my OpenCode version uses, without touching anything else. Show me the diff before saving.",
+                    "Mira los subagentes que uso en OpenCode y propón un modelo más barato, de los proveedores que ya tengo, para los que solo buscan o leen. Ponlo en opencode.json con las claves que use mi versión de OpenCode, sin tocar nada más. Enséñame el diff antes de guardar.")
+            } else { "" }),
+        });
+    }
+
+    // 4) Big tool outputs stay in the session and are resent on every reply
+    let outs = db::q(
+        con,
+        &format!("SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch, COALESCE(MAX(result_chars),0) top FROM tools WHERE result_chars > 20000 AND {w}"),
+        a,
+    )?;
+    let outs = outs.into_iter().next().unwrap_or_default();
+    let n = i_of(&outs, "n");
+    let many = n >= 3;
+    let (sum, top) = (tok(f_of(&outs, "ch") / 4.0), tok(f_of(&outs, "top") / 4.0));
+    add(obj! {
+        "id" => val_s("opencode-tool-output"),
+        "title" => val_s(ctx.tr(app, "Long tool outputs stay in the session", "Las salidas largas de herramientas se quedan en la sesión")),
+        "status" => val_s(if many { "todo" } else { "ok" }),
+        "impact" => Value::Null,
+        "impact_note" => val_s(ctx.tr(app, "cannot be converted to money exactly: it fills the context and is resent on every reply",
+            "no se puede pasar a dinero con exactitud: llena el contexto y se reenvía en cada respuesta")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("{n} call(s) returned over ~5K tokens (~{sum} in total, the largest ~{top})."),
+            format!("{n} llamada(s) devolvieron más de ~5K tokens (~{sum} en total, la mayor ~{top})."))),
+        "action" => val_s(if many {
+            ctx.tr(app, "Ask in AGENTS.md to cut long outputs at the source: rg -m, head / Select-Object -First, --stat before a full diff.",
+                "Pide en AGENTS.md cortar las salidas largas en origen: rg -m, head / Select-Object -First, --stat antes del diff completo.")
+        } else {
+            ctx.tr(app, "Outputs are short: nothing to do.", "Las salidas son cortas: nada que hacer.")
+        }),
+        "verify" => val_s(ctx.tr(app, "Fewer than 3 outputs over ~5K tokens in the period.", "Menos de 3 salidas de más de ~5K tokens en el periodo.")),
+        "tradeoff" => val_s(ctx.tr(app, "Sometimes it will have to run a command twice to see more.", "A veces tendrá que repetir un comando para ver más.")),
+        "metric" => val_i(n),
+        "metric_label" => val_s(ctx.tr(app, "outputs over ~5K tokens", "salidas de más de ~5K tokens")),
+        "prompt" => val_s(if many {
+            ctx.tr(app, "Add a short rule to ~/.config/opencode/AGENTS.md (create it if missing, keep what is there): limit command output at the source (rg -m 50, head -n 100 or Select-Object -First 100, git diff --stat before the full diff) and read files by ranges. Show me the diff before saving.",
+                "Añade una regla corta a ~/.config/opencode/AGENTS.md (créalo si no existe y conserva lo que haya): limitar la salida de los comandos en origen (rg -m 50, head -n 100 o Select-Object -First 100, git diff --stat antes del diff completo) y leer ficheros por tramos. Enséñame el diff antes de guardar.")
+        } else { "" }),
+    });
+
+    // 5) A long global AGENTS.md is sent with every request
+    let chars = std::fs::metadata(&app.paths.opencode_agents)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len() as i64);
+    if chars > 8000 {
+        let (turns, size) = (i_of(k, "turns"), tok(chars as f64 / 4.0));
+        add(obj! {
+            "id" => val_s("opencode-agents-md"),
+            "title" => val_s(ctx.tr(app, "Your AGENTS.md goes with every request", "Tu AGENTS.md va en cada petición")),
+            "status" => val_s("todo"),
+            "impact" => Value::Null,
+            "impact_note" => val_s(ctx.tr(app, "cheap when it is read from the cache, but on every turn", "barato cuando se lee de la caché, pero en cada turno")),
+            "evidence" => val_s(&ctx.trf(app,
+                format!("~/.config/opencode/AGENTS.md has {chars} characters (~{size} tokens) and goes into all {turns} requests."),
+                format!("~/.config/opencode/AGENTS.md tiene {chars} caracteres (~{size} tokens) y va en las {turns} peticiones."))),
+            "action" => val_s(ctx.tr(app, "Keep only the rules that apply everywhere; move the rest to each project's AGENTS.md.",
+                "Deja solo las reglas que valen para todo; lo demás, al AGENTS.md de cada proyecto.")),
+            "verify" => val_s(ctx.tr(app, "It drops under 8,000 characters.", "Baja de 8.000 caracteres.")),
+            "tradeoff" => val_s(ctx.tr(app, "None if what moves goes to the right project.", "Ninguna si lo que se mueve va al proyecto correcto.")),
+            "metric" => val_i(chars),
+            "metric_label" => val_s(ctx.tr(app, "characters", "caracteres")),
+            "prompt" => val_s(ctx.tr(app, "Review ~/.config/opencode/AGENTS.md and propose a shorter version that keeps only the rules for every project. Show me the diff before saving.",
+                "Revisa ~/.config/opencode/AGENTS.md y propón una versión más corta que deje solo las reglas para todos los proyectos. Enséñame el diff antes de guardar.")),
+        });
+    }
+    Ok(recs)
+}
+
 /// A tool that fails three or more times in a row in the same conversation: each retry is a full request.
 pub fn error_loops_rec(
     con: &rusqlite::Connection,
