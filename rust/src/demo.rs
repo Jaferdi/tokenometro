@@ -150,6 +150,17 @@ impl Kind {
 }
 
 /// xorshift64: the same seed gives the same year on every system.
+const CODEX_MODELS: [&str; 3] = ["gpt-5.6-terra", "gpt-5.6-terra", "gpt-5.6-luna"];
+const CODEX_REVIEWER: &str = "gpt-5.4-mini";
+const CODEX_TITLES: [&str; 6] = [
+    "Fix flaky payment test",
+    "Speed up product search",
+    "Review the login flow",
+    "Move cart totals to cents",
+    "Upgrade the test runner",
+    "Clean up order service",
+];
+
 struct Rng(u64);
 
 impl Rng {
@@ -423,7 +434,7 @@ fn write_lines(path: &Path, lines: &Lines, until: DateTime<Utc>) -> std::io::Res
     f.flush()
 }
 
-/// Writes a year of made-up sessions under `home` the way Claude Code would, and returns how many.
+/// Writes a year of made-up sessions under `home` the way Claude Code and Codex would, and returns how many.
 /// Same seed and same `now`, same files.
 pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<usize> {
     // xorshift gets stuck at 0
@@ -524,6 +535,129 @@ pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<u
             },
         )?;
     }
+    // last, so that the Claude Code part does not depend on it
+    Ok(total + generate_codex(home, &mut rnd, now)?)
+}
+
+fn rollout_line(at: DateTime<Utc>, kind: &str, payload: Value) -> (DateTime<Utc>, Value) {
+    (
+        at,
+        json!({"timestamp": iso(at), "type": kind, "payload": payload}),
+    )
+}
+
+/// One Codex thread. With `parent`, the automatic review Codex opens on that thread.
+fn rollout(
+    rnd: &mut Rng,
+    sid: &str,
+    parent: Option<&str>,
+    (cwd, model): (&str, &str),
+    start: DateTime<Utc>,
+    turns: i64,
+) -> Lines {
+    let mut at = start;
+    let session = parent.unwrap_or(sid);
+    let mut meta = json!({"id": sid, "session_id": session, "cwd": cwd, "originator": "codex_cli_rs", "git": {"branch": "main"}});
+    if let Some(p) = parent {
+        meta["parent_thread_id"] = json!(p);
+        meta["thread_source"] = json!("guardian_review");
+    }
+    let mut lines = vec![rollout_line(at, "session_meta", meta)];
+    let (mut context, mut cached) = (rnd.int(9_000, 14_000), 0);
+    for n in 0..turns {
+        let turn = format!("{sid}-{n}");
+        at += Duration::seconds(rnd.int(20, 150));
+        lines.push(rollout_line(
+            at,
+            "turn_context",
+            json!({"turn_id": turn, "cwd": cwd, "model": model}),
+        ));
+        if parent.is_none() {
+            lines.push(rollout_line(
+                at,
+                "response_item",
+                json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": rnd.pick(&PROMPTS)}]}),
+            ));
+        }
+        for step in 0..rnd.int(1, 4) {
+            at += Duration::seconds(rnd.int(4, 25));
+            let out = rnd.int(150, 1_400);
+            lines.push(rollout_line(
+                at,
+                "token_usage_record",
+                json!({"thread_id": sid, "session_id": session, "turn_id": turn, "response_id": format!("resp_{turn}-{step}"),
+                    "usage": {"input_tokens": context, "cached_input_tokens": cached, "cache_write_input_tokens": 0,
+                        "output_tokens": out, "reasoning_output_tokens": out * rnd.int(20, 60) / 100, "total_tokens": context + out}}),
+            ));
+            let call = format!("call_{turn}-{step}");
+            let chars = if rnd.chance(4) {
+                rnd.int(24_000, 40_000)
+            } else {
+                rnd.int(200, 5_000)
+            };
+            lines.push(rollout_line(
+                at,
+                "response_item",
+                json!({"type": "custom_tool_call", "call_id": call, "name": "exec", "input": rnd.pick(&COMMANDS)}),
+            ));
+            lines.push(rollout_line(
+                at + Duration::seconds(2),
+                "response_item",
+                json!({"type": "custom_tool_call_output", "call_id": call, "output": "x".repeat(chars as usize)}),
+            ));
+            cached = context;
+            context += out + chars / 4;
+        }
+    }
+    lines
+}
+
+/// The same year for Codex, on fewer days, and returns how many sessions.
+fn generate_codex(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> std::io::Result<usize> {
+    let root = home.join(".codex");
+    let until = now - Duration::minutes(2);
+    let mut titles = String::new();
+    let mut total = 0;
+    let save = |sid: &str, start: DateTime<Utc>, lines: &Lines| -> std::io::Result<()> {
+        let dir = root
+            .join("sessions")
+            .join(start.format("%Y").to_string())
+            .join(start.format("%m").to_string())
+            .join(start.format("%d").to_string());
+        fs::create_dir_all(&dir)?;
+        let name = format!(
+            "rollout-{}-{}.jsonl",
+            start.format("%Y-%m-%dT%H-%M-%S"),
+            sid
+        );
+        write_lines(&dir.join(name), lines, until)
+    };
+    for ago in (0..DAYS).rev() {
+        let light = ago > BUSY_DAYS;
+        if !rnd.chance(if light { 25 } else { 60 }) {
+            continue;
+        }
+        let start = (now - Duration::days(ago))
+            .with_hour(rnd.int(8, 18) as u32)
+            .unwrap_or(now)
+            .min(now - Duration::minutes(rnd.int(60, 240)));
+        let cwd = PROJECTS[rnd.int(0, 2) as usize].0;
+        let model = rnd.pick(&CODEX_MODELS);
+        let turns = if light { rnd.int(2, 6) } else { rnd.int(4, 16) };
+        let sid = rnd.sid();
+        let lines = rollout(rnd, &sid, None, (cwd, model), start, turns);
+        let end = lines[lines.len() - 1].0;
+        save(&sid, start, &lines)?;
+        let title = json!({"id": sid, "thread_name": rnd.pick(&CODEX_TITLES)});
+        titles.push_str(&format!("{title}\n"));
+        if rnd.chance(30) && end < until {
+            let review = rnd.sid();
+            let lines = rollout(rnd, &review, Some(&sid), (cwd, CODEX_REVIEWER), end, 1);
+            save(&review, end, &lines)?;
+        }
+        total += 1;
+    }
+    fs::write(root.join("session_index.jsonl"), titles)?;
     Ok(total)
 }
 
@@ -597,6 +731,11 @@ fn fill(folder: &Folder, prices: &str, now: DateTime<Utc>) -> std::io::Result<us
         home.join(".claude").join("settings.json"),
         json!({"autoCompactWindow": COMPACT_AT}).to_string(),
     )?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::write(
+        home.join(".codex").join("config.toml"),
+        "model_reasoning_effort = \"high\"\n",
+    )?;
     let cut = add_days(today_local(), -10).format("%Y-%m-%d").to_string();
     fs::write(
         app.join("clients.json"),
@@ -653,12 +792,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// A fake home on every system. CLAUDE_CONFIG_DIR and the WSL variables would lead to the real folders,
+/// A fake home on every system. CLAUDE_CONFIG_DIR, CODEX_HOME and the WSL variables would lead to the real folders,
 /// and the user's own TOKENOMETRO_* must not reach the demo.
 fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_uppercase();
         if name == "CLAUDE_CONFIG_DIR"
+            || name == "CODEX_HOME"
             || name.starts_with("WSL_")
             || name.starts_with("TOKENOMETRO_")
         {
@@ -905,7 +1045,7 @@ fn seed_history(app: &App) -> Result<(), String> {
 /// most of the start.
 fn read_ahead(app: &App) {
     let mut files = Vec::new();
-    for d in &app.paths.projects_dirs {
+    for d in app.paths.projects_dirs.iter().chain(&app.paths.codex_dirs) {
         crate::ingest::walk_jsonl(d, &mut files);
     }
     let size = files.len().div_ceil(8).max(1);

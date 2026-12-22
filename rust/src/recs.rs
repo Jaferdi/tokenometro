@@ -1604,6 +1604,322 @@ pub fn ttl_rec(
     Ok(Some(rec))
 }
 
+/// Half of Codex's 258K window: past it every reply resends a lot and compaction is near.
+const CODEX_CTX: i64 = 128_000;
+
+#[derive(Default)]
+struct CodexConfig {
+    effort: String,
+    compact_limit: i64,
+    agents_chars: i64,
+}
+
+/// The few top-level keys of ~/.codex/config.toml the Codex cards need (plain values only; nothing else is read).
+fn codex_config(home: &str) -> CodexConfig {
+    let mut out = CodexConfig::default();
+    let dir = std::path::Path::new(home);
+    let text = std::fs::read(dir.join("config.toml")).unwrap_or_default();
+    for line in String::from_utf8_lossy(&text).lines() {
+        // tables (mcp_servers, plugins…) may carry secrets: stop before them
+        if line.trim_start().starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let value = value.strip_prefix('"').unwrap_or(value);
+        let value = value.split(['"', '#']).next().unwrap_or("").trim();
+        match key.trim() {
+            "model_reasoning_effort" => out.effort = value.to_lowercase(),
+            "model_auto_compact_token_limit" => {
+                out.compact_limit = value.replace('_', "").parse().unwrap_or(0)
+            }
+            _ => {}
+        }
+    }
+    out.agents_chars = std::fs::metadata(dir.join("AGENTS.md"))
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len() as i64);
+    out
+}
+
+/// Improvement cards for Codex, from its own rows (`w` already keeps only them) and its config.toml.
+/// The actions are Codex's (/new, /compact, config.toml, AGENTS.md), never Claude Code's.
+pub fn codex_recs(
+    con: &rusqlite::Connection,
+    ctx: &Ctx,
+    app: &App,
+    w: &str,
+    a: &[SqlArg],
+    t: &Obj,
+) -> Result<Vec<Rec>, String> {
+    let (p_inp, p_cr, p_out, p_cw) = (
+        t_str(t, "inp"),
+        t_str(t, "cr"),
+        t_str(t, "out"),
+        t_str(t, "cw"),
+    );
+    let all = format!("{p_inp}+{p_cr}+{p_out}+{p_cw}");
+    let p_think = p_out.replace("out*", "think*");
+    let rows = db::q(
+        con,
+        &format!(
+            "SELECT COUNT(*) turns, COALESCE(SUM(inp),0) inp, COALESCE(SUM(cr),0) cr, COALESCE(SUM(think),0) think, \
+             COALESCE(SUM(out),0) out, COALESCE(SUM({all}),0) cost, \
+             COALESCE(SUM({p_inp}),0) c_inp, COALESCE(SUM({p_think}),0) c_think, \
+             COALESCE(SUM(CASE WHEN sidechain=1 THEN {all} END),0) c_sub, \
+             COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END) subs FROM msgs WHERE {w}"
+        ),
+        a,
+    )?;
+    let Some(k) = rows.first().filter(|k| i_of(k, "turns") > 0) else {
+        return Ok(Vec::new());
+    };
+    let cfg = codex_config(&app.paths.codex_home);
+    let cost = f_of(k, "cost");
+    let pct = |x: f64| if cost != 0.0 { 100.0 * x / cost } else { 0.0 };
+    let tok = |n: f64| fmt_tok(ctx, app, n);
+    let money = |v: f64| ctx.money(app, v, 2);
+    let mut recs: Vec<Rec> = Vec::new();
+    let mut add = |fields: Value| {
+        let Value::Object(fields) = fields else {
+            return;
+        };
+        let mut m = Obj::new();
+        m.insert(
+            "confidence".to_string(),
+            val_s(ctx.tr(app, "medium", "media")),
+        );
+        m.insert("tools".to_string(), Value::Array(Vec::new()));
+        m.extend(fields);
+        let title = format!("Codex: {}", str_of(&m, "title"));
+        m.insert("title".to_string(), val_s(&title));
+        recs.push(m);
+    };
+
+    // 1) Long threads: every reply resends the whole conversation
+    let limit = cfg.compact_limit != 0;
+    let big = db::q(
+        con,
+        &format!(
+            "SELECT session, MAX((inp+cr)) peak, SUM((CASE WHEN (inp+cr)>{CODEX_CTX} THEN ({p_inp}+{p_cr})*(1-{CODEX_CTX}.0/(inp+cr)) ELSE 0 END)) over \
+             FROM msgs WHERE sidechain=0 AND {w} GROUP BY session HAVING peak > {CODEX_CTX} ORDER BY peak DESC"
+        ),
+        a,
+    )?;
+    let c_over: f64 = big.iter().map(|x| f_of(x, "over")).sum::<f64>() + 0.0;
+    let line = tok(CODEX_CTX as f64);
+    let (top_en, top_es) = big.first().map_or_else(Default::default, |x| {
+        let peak = tok(f_of(x, "peak"));
+        (
+            format!(" (the largest reached {peak})"),
+            format!(" (el mayor llegó a {peak})"),
+        )
+    });
+    let (auto_en, auto_es) = if limit {
+        Default::default()
+    } else {
+        (
+            format!("With model_auto_compact_token_limit = {CODEX_CTX} in ~/.codex/config.toml Codex compacts by itself before it gets that big."),
+            format!("Con model_auto_compact_token_limit = {CODEX_CTX} en ~/.codex/config.toml Codex compacta solo antes de crecer tanto."),
+        )
+    };
+    add(obj! {
+        "id" => val_s("codex-ctx"),
+        "title" => val_s(&ctx.trf(app,
+            format!("Long threads resend the whole conversation (over {line})"),
+            format!("Los hilos largos reenvían toda la conversación (más de {line})"))),
+        "status" => val_s(if big.is_empty() { "ok" } else if limit { "warn" } else { "todo" }),
+        "impact" => val_f(c_over),
+        "impact_note" => val_s(ctx.tr(app, "upper bound: cost of the context above the line", "techo: coste del contexto por encima de la línea")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("{} thread(s) went past {line} tokens of context{top_en}. Each reply resends it all: the part above the line cost ~{} ({}% of Codex's cost).", big.len(), money(c_over), pf(pct(c_over), 0)),
+            format!("{} hilo(s) pasaron de {line} tokens de contexto{top_es}. Cada respuesta lo reenvía entero: la parte por encima costó ~{} (el {}% del coste de Codex).", big.len(), money(c_over), pf(pct(c_over), 0)))),
+        "action" => val_s(&ctx.trf(app,
+            format!("Start a new thread (/new) when you switch task and /compact a long one before carrying on. {auto_en}"),
+            format!("Abre un hilo nuevo (/new) al cambiar de tarea y haz /compact en uno largo antes de seguir. {auto_es}"))),
+        "verify" => val_s(&ctx.trf(app,
+            format!("New threads stop going past {line}."),
+            format!("Los hilos nuevos dejan de pasar de {line}."))),
+        "tradeoff" => val_s(ctx.tr(app, "Compacting loses detail of the conversation.", "Compactar pierde detalle de la conversación.")),
+        "metric" => val_i(big.len() as i64),
+        "metric_label" => val_s(&ctx.trf(app, format!("threads over {line}"), format!("hilos de más de {line}"))),
+        "prompt" => val_s(&if limit { String::new() } else { ctx.trf(app,
+            format!("Add model_auto_compact_token_limit = {CODEX_CTX} at the top level of ~/.codex/config.toml, before any [table], without touching any other line. Show me the diff before saving."),
+            format!("Añade model_auto_compact_token_limit = {CODEX_CTX} en el nivel superior de ~/.codex/config.toml, antes de cualquier [tabla], sin tocar ninguna otra línea. Enséñame el diff antes de guardar.")) }),
+    });
+
+    // 2) Cache: OpenAI caches the repeated start of each request by itself; a low share means the start keeps changing
+    let (inp, cr, c_inp) = (f_of(k, "inp"), f_of(k, "cr"), f_of(k, "c_inp"));
+    let hit = if inp + cr != 0.0 {
+        100.0 * cr / (inp + cr)
+    } else {
+        0.0
+    };
+    let good = hit >= 80.0;
+    add(obj! {
+        "id" => val_s("codex-cache"),
+        "title" => val_s(ctx.tr(app, "Input read from the cache", "Entrada leída de la caché")),
+        "status" => val_s(if good { "ok" } else { "todo" }),
+        "impact" => val_f(if good { 0.0 } else { c_inp * 0.5 }),
+        "impact_note" => val_s(ctx.tr(app, "if half of the uncached input came from the cache", "si la mitad de la entrada sin caché viniera de ella")),
+        "confidence" => val_s(ctx.tr(app, "high", "alta")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("{}% of the input came from the cache, at a tenth of the price. The rest ({} tokens) cost {}.", pf(hit, 0), tok(inp), money(c_inp)),
+            format!("El {}% de la entrada salió de la caché, a una décima parte del precio. El resto ({} tokens) costó {}.", pf(hit, 0), tok(inp), money(c_inp)))),
+        "action" => val_s(if good {
+            ctx.tr(app, "Keep it: do not switch model inside a thread and do not edit AGENTS.md mid-task; after a long pause, a new thread is cheaper.",
+                "Mantenerlo: no cambies de modelo dentro de un hilo ni edites AGENTS.md a mitad de tarea; tras una pausa larga, un hilo nuevo sale más barato.")
+        } else {
+            ctx.tr(app, "The start of the requests keeps changing: avoid switching model inside a thread, editing AGENTS.md mid-task and resuming threads after long pauses.",
+                "El principio de las peticiones cambia mucho: evita cambiar de modelo dentro de un hilo, editar AGENTS.md a mitad de tarea y retomar hilos tras pausas largas.")
+        }),
+        "verify" => val_s(ctx.tr(app, "The share stays over 80%.", "El porcentaje se mantiene por encima del 80%.")),
+        "tradeoff" => val_s(ctx.tr(app, "None.", "Ninguna.")),
+        "metric" => val_f(round_n(hit, 1)),
+        "metric_label" => val_s(ctx.tr(app, "% of input from the cache", "% de la entrada desde la caché")),
+        "prompt" => val_s(""),
+    });
+
+    // 3) Reasoning: billed as output, the dearest token
+    let (effort, c_think) = (&cfg.effort, f_of(k, "c_think"));
+    let out = f_of(k, "out");
+    let think_pct = if out != 0.0 {
+        100.0 * f_of(k, "think") / out
+    } else {
+        0.0
+    };
+    let heavy =
+        matches!(effort.as_str(), "high" | "xhigh" | "max" | "ultra") && pct(c_think) > 10.0;
+    let (eff_en, eff_es) = if effort.is_empty() {
+        (
+            "; config.toml does not set model_reasoning_effort.".to_string(),
+            "; config.toml no fija model_reasoning_effort.".to_string(),
+        )
+    } else {
+        (
+            format!("; model_reasoning_effort is \"{effort}\"."),
+            format!("; model_reasoning_effort está en \"{effort}\"."),
+        )
+    };
+    add(obj! {
+        "id" => val_s("codex-reasoning"),
+        "title" => val_s(ctx.tr(app, "Reasoning effort", "Esfuerzo de razonamiento")),
+        "status" => val_s(if heavy { "todo" } else { "ok" }),
+        "impact" => val_f(if heavy { c_think * 0.5 } else { 0.0 }),
+        "impact_note" => val_s(ctx.tr(app, "assuming half the reasoning one level lower", "suponiendo la mitad de razonamiento un nivel más abajo")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("Reasoning is {}% of what the model writes and cost {} ({}% of Codex's cost){eff_en}", pf(think_pct, 0), money(c_think), pf(pct(c_think), 0)),
+            format!("El razonamiento es el {}% de lo que escribe el modelo y costó {} (el {}% del coste de Codex){eff_es}", pf(think_pct, 0), money(c_think), pf(pct(c_think), 0)))),
+        "action" => val_s(if heavy {
+            ctx.tr(app, "Use medium for everyday work and raise it only for hard problems (/reasoning changes it for one chat).",
+                "Usa medium para el día a día y súbelo solo para problemas difíciles (/reasoning lo cambia para un chat).")
+        } else {
+            ctx.tr(app, "It is not weighing much: leave it as it is.", "No pesa mucho: déjalo como está.")
+        }),
+        "verify" => val_s(ctx.tr(app, "Reasoning drops below 10% of Codex's cost.", "El razonamiento baja del 10% del coste de Codex.")),
+        "tradeoff" => val_s(ctx.tr(app, "Less effort can mean worse answers on hard problems.", "Menos esfuerzo puede dar peores respuestas en problemas difíciles.")),
+        "metric" => val_f(round_n(think_pct, 1)),
+        "metric_label" => val_s(ctx.tr(app, "% of output that is reasoning", "% de la salida que es razonamiento")),
+        "prompt" => val_s(if heavy {
+            ctx.tr(app, "Set model_reasoning_effort = \"medium\" at the top level of ~/.codex/config.toml without touching any other line. Show me the diff before saving.",
+                "Pon model_reasoning_effort = \"medium\" en el nivel superior de ~/.codex/config.toml sin tocar ninguna otra línea. Enséñame el diff antes de guardar.")
+        } else { "" }),
+    });
+
+    // 4) Automatic reviews: a second model looks at each command that needs approval
+    let subs = i_of(k, "subs");
+    if subs > 0 {
+        let c_sub = f_of(k, "c_sub");
+        let share = pct(c_sub);
+        let dear = share > 25.0;
+        add(obj! {
+            "id" => val_s("codex-reviews"),
+            "title" => val_s(ctx.tr(app, "Automatic command reviews", "Revisiones automáticas de comandos")),
+            "status" => val_s(if dear { "todo" } else { "info" }),
+            "impact" => val_f(if dear { c_sub * 0.5 } else { 0.0 }),
+            "impact_note" => val_s(ctx.tr(app, "if half of the reviews were not needed", "si la mitad de las revisiones sobraran")),
+            "evidence" => val_s(&ctx.trf(app,
+                format!("{subs} automatic review(s) cost {} ({}% of Codex's cost). Each command that needs approval is checked by another model before it runs.", money(c_sub), pf(share, 0)),
+                format!("{subs} revisión(es) automática(s) costaron {} (el {}% del coste de Codex). Cada comando que necesita aprobación lo revisa otro modelo antes de ejecutarse.", money(c_sub), pf(share, 0)))),
+            "action" => val_s(if dear {
+                ctx.tr(app, "In a folder you trust, give Codex the permissions it keeps asking for, so fewer commands need a review.",
+                    "En una carpeta de confianza, dale a Codex los permisos que pide una y otra vez, así menos comandos necesitan revisión.")
+            } else {
+                ctx.tr(app, "They cost little: worth keeping for the safety they give.", "Cuestan poco: compensa mantenerlas por la seguridad que dan.")
+            }),
+            "verify" => val_s(ctx.tr(app, "Reviews drop below 25% of Codex's cost.", "Las revisiones bajan del 25% del coste de Codex.")),
+            "tradeoff" => val_s(ctx.tr(app, "Fewer reviews means fewer checks before a command runs.", "Menos revisiones son menos comprobaciones antes de ejecutar.")),
+            "metric" => val_f(round_n(share, 1)),
+            "metric_label" => val_s(ctx.tr(app, "% of Codex's cost on reviews", "% del coste de Codex en revisiones")),
+            "prompt" => val_s(""),
+        });
+    }
+
+    // 5) Big command outputs stay in the thread and are resent on every reply
+    let outs = db::q(
+        con,
+        &format!("SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch, COALESCE(MAX(result_chars),0) top FROM tools WHERE result_chars > 20000 AND {w}"),
+        a,
+    )?;
+    let outs = outs.into_iter().next().unwrap_or_default();
+    let n = i_of(&outs, "n");
+    let many = n >= 3;
+    let (sum, top) = (tok(f_of(&outs, "ch") / 4.0), tok(f_of(&outs, "top") / 4.0));
+    add(obj! {
+        "id" => val_s("codex-tool-output"),
+        "title" => val_s(ctx.tr(app, "Long command outputs stay in the thread", "Las salidas largas de comandos se quedan en el hilo")),
+        "status" => val_s(if many { "todo" } else { "ok" }),
+        "impact" => Value::Null,
+        "impact_note" => val_s(ctx.tr(app, "cannot be converted to money exactly: it fills the context and is resent on every reply",
+            "no se puede pasar a dinero con exactitud: llena el contexto y se reenvía en cada respuesta")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("{n} command(s) returned over ~5K tokens (~{sum} in total, the largest ~{top})."),
+            format!("{n} comando(s) devolvieron más de ~5K tokens (~{sum} en total, el mayor ~{top})."))),
+        "action" => val_s(if many {
+            ctx.tr(app, "Ask in AGENTS.md to cut long outputs at the source: rg -m, head / Select-Object -First, --stat before a full diff.",
+                "Pide en AGENTS.md cortar las salidas largas en origen: rg -m, head / Select-Object -First, --stat antes del diff completo.")
+        } else {
+            ctx.tr(app, "Outputs are short: nothing to do.", "Las salidas son cortas: nada que hacer.")
+        }),
+        "verify" => val_s(ctx.tr(app, "Fewer than 3 outputs over ~5K tokens in the period.", "Menos de 3 salidas de más de ~5K tokens en el periodo.")),
+        "tradeoff" => val_s(ctx.tr(app, "Sometimes it will have to run a command twice to see more.", "A veces tendrá que repetir un comando para ver más.")),
+        "metric" => val_i(n),
+        "metric_label" => val_s(ctx.tr(app, "outputs over ~5K tokens", "salidas de más de ~5K tokens")),
+        "prompt" => val_s(if many {
+            ctx.tr(app, "Add a short rule to ~/.codex/AGENTS.md (create it if missing, keep what is there): limit command output at the source (rg -m 50, head -n 100 or Select-Object -First 100, git diff --stat before the full diff) and read files by ranges. Show me the diff before saving.",
+                "Añade una regla corta a ~/.codex/AGENTS.md (créalo si no existe y conserva lo que haya): limitar la salida de los comandos en origen (rg -m 50, head -n 100 o Select-Object -First 100, git diff --stat antes del diff completo) y leer ficheros por tramos. Enséñame el diff antes de guardar.")
+        } else { "" }),
+    });
+
+    // 6) A long global AGENTS.md is sent with every request
+    let chars = cfg.agents_chars;
+    if chars > 8000 {
+        let (turns, size) = (i_of(k, "turns"), tok(chars as f64 / 4.0));
+        add(obj! {
+            "id" => val_s("codex-agents-md"),
+            "title" => val_s(ctx.tr(app, "Your AGENTS.md goes with every request", "Tu AGENTS.md va en cada petición")),
+            "status" => val_s("todo"),
+            "impact" => Value::Null,
+            "impact_note" => val_s(ctx.tr(app, "read from the cache: cheap, but on every turn", "se lee de la caché: barato, pero en cada turno")),
+            "evidence" => val_s(&ctx.trf(app,
+                format!("~/.codex/AGENTS.md has {chars} characters (~{size} tokens) and goes into all {turns} requests."),
+                format!("~/.codex/AGENTS.md tiene {chars} caracteres (~{size} tokens) y va en las {turns} peticiones."))),
+            "action" => val_s(ctx.tr(app, "Keep only the rules that apply everywhere; move the rest to each project's AGENTS.md.",
+                "Deja solo las reglas que valen para todo; lo demás, al AGENTS.md de cada proyecto.")),
+            "verify" => val_s(ctx.tr(app, "It drops under 8,000 characters.", "Baja de 8.000 caracteres.")),
+            "tradeoff" => val_s(ctx.tr(app, "None if what moves goes to the right project.", "Ninguna si lo que se mueve va al proyecto correcto.")),
+            "metric" => val_i(chars),
+            "metric_label" => val_s(ctx.tr(app, "characters", "caracteres")),
+            "prompt" => val_s(ctx.tr(app, "Review ~/.codex/AGENTS.md and propose a shorter version that keeps only the rules for every project. Show me the diff before saving.",
+                "Revisa ~/.codex/AGENTS.md y propón una versión más corta que deje solo las reglas para todos los proyectos. Enséñame el diff antes de guardar.")),
+        });
+    }
+    Ok(recs)
+}
+
 /// A tool that fails three or more times in a row in the same conversation: each retry is a full request.
 pub fn error_loops_rec(
     con: &rusqlite::Connection,
@@ -1616,7 +1932,7 @@ pub fn error_loops_rec(
     let sql = format!(
         "SELECT t.session, t.name, t.is_error, t.day, {} cost FROM tools t JOIN msgs m ON m.id = t.msg_id WHERE t.sidechain=0 AND {} ORDER BY t.session, m.ts",
         c_expr.replace("model", "m.model"),
-        w.replace("day", "t.day").replace("client", "t.client")
+        w.replace("day", "t.day").replace("client", "t.client").replace("src", "t.src")
     );
     let rows = db::q(con, &sql, a)?;
     #[derive(Default, Clone)]
@@ -2046,7 +2362,7 @@ pub fn dynamic_recs(
         let br_rows = db::q(
             con,
             &format!(
-                "SELECT CASE WHEN day >= ? THEN 1 ELSE 0 END af, COUNT(*), SUM({}) FROM msgs WHERE sidechain=0 AND day >= ? AND day <= ? AND {} = ? GROUP BY 1",
+                "SELECT CASE WHEN day >= ? THEN 1 ELSE 0 END af, COUNT(*), SUM({}) FROM msgs WHERE sidechain=0 AND src='claude' AND day >= ? AND day <= ? AND {} = ? GROUP BY 1",
                 c_expr, c.expr
             ),
             &[s(&week_ago), s(&month_ago), s(&today_iso), db::from_json(&c.raw)],
@@ -2293,7 +2609,7 @@ pub fn recommendations(
         let rows = db::q(
             con,
             &format!(
-                "SELECT session, ts, {} FROM msgs WHERE sidechain=0 AND {} ORDER BY session, ts",
+                "SELECT session, ts, {} FROM msgs WHERE sidechain=0 AND src='claude' AND {} ORDER BY session, ts",
                 t_str(t, "cw"),
                 where_sql
             ),
@@ -2345,7 +2661,7 @@ pub fn recommendations(
         let tot_after = db::q(
             con,
             &format!(
-                "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE ts >= ?",
+                "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE ts >= ? AND src='claude'",
                 c_expr
             ),
             &[s(hts)],
@@ -2358,7 +2674,11 @@ pub fn recommendations(
         } else {
             0.0
         };
-        let first_row = db::q(con, "SELECT MIN(ts) FROM msgs WHERE sidechain=0", &[])?;
+        let first_row = db::q(
+            con,
+            "SELECT MIN(ts) FROM msgs WHERE sidechain=0 AND src='claude'",
+            &[],
+        )?;
         let first_val = first_row
             .first()
             .and_then(|r| r.values().next().cloned())
@@ -2379,7 +2699,7 @@ pub fn recommendations(
             db::q(
                 con,
                 &format!(
-                    "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE ts >= ? AND ts < ?",
+                    "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE ts >= ? AND ts < ? AND src='claude'",
                     c_expr
                 ),
                 &[s(&frm), s(hts)],

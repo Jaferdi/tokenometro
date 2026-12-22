@@ -113,6 +113,9 @@ pub struct Paths {
     pub claude_home: String,
     pub projects_dirs: Vec<String>,
     pub projects: String,
+    pub codex_home: String,
+    pub codex_dirs: Vec<String>,
+    pub codex_indexes: Vec<String>,
     pub db: String,
     pub prices: String,
     pub prices_local: String,
@@ -127,6 +130,10 @@ pub struct Paths {
 
 pub fn windows_dirs_from_wsl(home: &str, root: &str) -> Vec<String> {
     let _ = home;
+    windows_homes_from_wsl(root, ".claude", "projects")
+}
+
+pub fn windows_homes_from_wsl(root: &str, name: &str, sub: &str) -> Vec<String> {
     if std::env::var("WSL_DISTRO_NAME")
         .map(|v| v.is_empty())
         .unwrap_or(true)
@@ -142,9 +149,9 @@ pub fn windows_dirs_from_wsl(home: &str, root: &str) -> Vec<String> {
             let users = distro.path().join("Users");
             if let Ok(ru) = std::fs::read_dir(&users) {
                 for user in ru.flatten() {
-                    let claude = user.path().join(".claude");
-                    if claude.join("projects").is_dir() {
-                        found.push(claude.to_string_lossy().into_owned());
+                    let dir = user.path().join(name);
+                    if dir.join(sub).is_dir() {
+                        found.push(dir.to_string_lossy().into_owned());
                     }
                 }
             }
@@ -155,6 +162,16 @@ pub fn windows_dirs_from_wsl(home: &str, root: &str) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+pub fn codex_homes(home: &str) -> Vec<String> {
+    let env = std::env::var("CODEX_HOME").unwrap_or_default();
+    if !env.is_empty() {
+        return vec![expanduser(&env, home)];
+    }
+    let mut dirs = vec![join(home, ".codex")];
+    dirs.extend(windows_homes_from_wsl("/mnt", ".codex", "sessions"));
+    dirs
 }
 
 pub fn claude_dirs(home: &str) -> Vec<String> {
@@ -197,6 +214,7 @@ impl Paths {
             .unwrap_or_else(|| cd[0].clone());
         let projects_dirs: Vec<String> = cd.iter().map(|d| join(d, "projects")).collect();
         let projects = projects_dirs[0].clone();
+        let codex = codex_homes(&home);
         let j = |f: &str| join(&base, f);
         let plan_file = j("plan.json");
         let sub_meter_glob = join(&claude_home, "plugins/store/sub-meter_*.json");
@@ -213,6 +231,15 @@ impl Paths {
             sub_meter_glob,
             projects,
             projects_dirs,
+            codex_dirs: codex
+                .iter()
+                .flat_map(|h| [join(h, "sessions"), join(h, "archived_sessions")])
+                .collect(),
+            codex_indexes: codex
+                .iter()
+                .map(|h| join(h, "session_index.jsonl"))
+                .collect(),
+            codex_home: codex[0].clone(),
             claude_home,
             claude_dirs: cd,
             base,

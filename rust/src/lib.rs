@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod background;
+pub mod codex;
 pub mod config;
 pub mod data;
 pub mod db;

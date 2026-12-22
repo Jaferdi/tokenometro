@@ -133,6 +133,7 @@ impl Env {
             .filter(|k| {
                 k.starts_with("TOKENOMETRO_")
                     || k == "CLAUDE_CONFIG_DIR"
+                    || k == "CODEX_HOME"
                     || k == "WSL_DISTRO_NAME"
                     || k == "WSL_INTEROP"
                     || k == "LOCALAPPDATA"
@@ -274,6 +275,7 @@ impl Drop for Env {
             .filter(|k| {
                 k.starts_with("TOKENOMETRO_")
                     || k == "CLAUDE_CONFIG_DIR"
+                    || k == "CODEX_HOME"
                     || k == "WSL_DISTRO_NAME"
                     || k == "WSL_INTEROP"
                     || k == "LOCALAPPDATA"

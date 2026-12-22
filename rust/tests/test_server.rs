@@ -53,6 +53,7 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     let _g = lock();
     // demo.py is not migrated (section 1); this is the same environment contract the comparison harness builds.
     std::env::set_var("CLAUDE_CONFIG_DIR", "/real/claude");
+    std::env::set_var("CODEX_HOME", "/real/codex");
     std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
     std::env::set_var("WSL_INTEROP", "/run/WSL/1");
     std::env::set_var("TOKENOMETRO_AUTO_APPLY", "1");
@@ -60,6 +61,7 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     for k in [
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "TOKENOMETRO_AUTO_APPLY",
@@ -85,6 +87,7 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     );
     for k in [
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "TOKENOMETRO_AUTO_APPLY",
@@ -93,6 +96,7 @@ fn test_the_demo_child_processes_get_a_fake_home_on_every_os() {
     }
     for k in [
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "TOKENOMETRO_AUTO_APPLY",
@@ -639,6 +643,7 @@ fn run_installer(
     cmd.env_remove("TOKENOMETRO_HOME")
         .env_remove("TOKENOMETRO_AUTO_APPLY")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
         .env("HOME", &env.home)
         .env("USERPROFILE", &env.home)
         .env("LOCALAPPDATA", &env.localappdata)
@@ -961,6 +966,7 @@ fn test_plugin_start_brings_the_server_back_when_the_update_fails() {
             .env_remove("TOKENOMETRO_HOME")
             .env_remove("TOKENOMETRO_NO_START")
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env("HOME", &env.home)
             .env("USERPROFILE", &env.home)
             .env("LOCALAPPDATA", &env.localappdata)

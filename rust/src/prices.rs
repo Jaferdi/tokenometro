@@ -74,9 +74,9 @@ fn name_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\A[A-Za-z0-9._:/@-]{1,80}\z").unwrap())
 }
 
-fn claude_regex() -> &'static Regex {
+fn model_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\Aclaude-[a-z0-9-]{1,60}\z").unwrap())
+    RE.get_or_init(|| Regex::new(r"\A(?:claude-|gpt-|codex-|o[0-9])[a-z0-9.-]{0,60}\z").unwrap())
 }
 
 pub fn valid_prices(models: &Value) -> Obj {
@@ -84,7 +84,7 @@ pub fn valid_prices(models: &Value) -> Obj {
     let Value::Object(models) = models else {
         return out;
     };
-    let re = claude_regex();
+    let re = model_regex();
     for (k, v) in models {
         if !re.is_match(k) {
             continue;
@@ -128,15 +128,19 @@ pub fn py_float(v: &Value) -> Option<f64> {
     }
 }
 
-/// LiteLLM's Anthropic entries in our units (USD per million tokens). Missing cache prices follow Anthropic's rule.
+/// LiteLLM's Anthropic and OpenAI entries in our units (USD per million tokens). Missing cache prices follow each
+/// provider's rule: Anthropic reads at 0.1x, writes 5 minutes at 1.25x and 1 hour at 2x of input; OpenAI reads at
+/// 0.1x and charges nothing extra for writing.
 pub fn from_litellm(raw: &Value) -> Obj {
     let mut out = Obj::new();
     let Value::Object(raw) = raw else { return out };
     for (k, v) in raw {
         let Value::Object(v) = v else { continue };
-        if v.get("litellm_provider").and_then(|x| x.as_str()) != Some("anthropic") {
-            continue;
-        }
+        let (w5, w1) = match v.get("litellm_provider").and_then(|x| x.as_str()) {
+            Some("anthropic") => (1.25, 2.0),
+            Some("openai") => (1.0, 1.0),
+            _ => continue,
+        };
         let inp_v = match v.get("input_cost_per_token") {
             Some(x) => match py_float(x) {
                 Some(f) => f,
@@ -154,19 +158,19 @@ pub fn from_litellm(raw: &Value) -> Obj {
         };
         let get_or = |key: &str, default: f64| -> Option<f64> {
             match v.get(key) {
+                None | Some(Value::Null) => Some(default),
                 Some(x) => py_float(x),
-                None => Some(default),
             }
         };
         let cr = match get_or("cache_read_input_token_cost", inp / 1e7) {
             Some(x) => x * 1e6,
             None => continue,
         };
-        let cw5 = match get_or("cache_creation_input_token_cost", inp * 1.25 / 1e6) {
+        let cw5 = match get_or("cache_creation_input_token_cost", inp * w5 / 1e6) {
             Some(x) => x * 1e6,
             None => continue,
         };
-        let cw1h = match get_or("cache_creation_input_token_cost_above_1hr", inp * 2.0 / 1e6) {
+        let cw1h = match get_or("cache_creation_input_token_cost_above_1hr", inp * w1 / 1e6) {
             Some(x) => x * 1e6,
             None => continue,
         };

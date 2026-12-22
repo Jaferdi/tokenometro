@@ -1,5 +1,6 @@
 //! Transcript ingestion: walking ~/.claude/projects, reading new lines, the record handler, secret masking.
 
+use crate::codex;
 use crate::config::{reclassify, App};
 use crate::db::{self, SqlArg};
 use crate::paths::{join, sep, Paths};
@@ -394,7 +395,7 @@ fn ingest_file(
     (n, None)
 }
 
-fn save_file_row(
+pub(crate) fn save_file_row(
     con: &Connection,
     path: &str,
     off: i64,
@@ -486,50 +487,64 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
     let mut errors: Vec<(String, String)> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
     for d in &app.paths.projects_dirs {
-        paths.clear();
         walk_jsonl(d, &mut paths);
-        for path in &paths {
-            let (mut off, old_head) = known.get(path).cloned().unwrap_or((0, None));
-            let size = match std::fs::metadata(path) {
-                Ok(m) => m.len() as i64,
-                Err(_) => continue,
-            };
-            if size == off {
-                continue;
-            }
-            let head = match File::open(path).and_then(|mut f| {
-                let mut buf = vec![0u8; HEAD_BYTES];
-                let n = f
-                    .read(&mut buf)
-                    .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?;
-                buf.truncate(n);
-                Ok(buf)
-            }) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            // transcripts only grow; if it shrank or its start changed, it was rewritten: read it again
-            if size < off
-                || old_head
-                    .as_ref()
-                    .map(|h| {
-                        !h.is_empty()
-                            && head
-                                .get(..h.len())
-                                .map(|x| x != h.as_slice())
-                                .unwrap_or(true)
-                    })
-                    .unwrap_or(false)
-            {
-                off = 0;
-            }
-            let (n, err) = ingest_file(&con, app, path, off, size, &head);
-            if let Some(e) = err {
-                errors.push((path.clone(), e));
-            } else {
-                n_lines += n;
-            }
+    }
+    let mut found: Vec<String> = Vec::new();
+    for d in &app.paths.codex_dirs {
+        walk_jsonl(d, &mut found);
+    }
+    let rollouts: HashSet<String> = found.into_iter().collect();
+    let mut sorted: Vec<String> = rollouts.iter().cloned().collect();
+    sorted.sort();
+    paths.extend(sorted);
+    for path in &paths {
+        let (mut off, old_head) = known.get(path).cloned().unwrap_or((0, None));
+        let size = match std::fs::metadata(path) {
+            Ok(m) => m.len() as i64,
+            Err(_) => continue,
+        };
+        if size == off {
+            continue;
         }
+        let head = match File::open(path).and_then(|mut f| {
+            let mut buf = vec![0u8; HEAD_BYTES];
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?;
+            buf.truncate(n);
+            Ok(buf)
+        }) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        // transcripts only grow; if it shrank or its start changed, it was rewritten: read it again
+        if size < off
+            || old_head
+                .as_ref()
+                .map(|h| {
+                    !h.is_empty()
+                        && head
+                            .get(..h.len())
+                            .map(|x| x != h.as_slice())
+                            .unwrap_or(true)
+                })
+                .unwrap_or(false)
+        {
+            off = 0;
+        }
+        let (n, err) = if rollouts.contains(path) {
+            codex::ingest_file(&con, app, path, off, size, &head)
+        } else {
+            ingest_file(&con, app, path, off, size, &head)
+        };
+        if let Some(e) = err {
+            errors.push((path.clone(), e));
+        } else {
+            n_lines += n;
+        }
+    }
+    for index in &app.paths.codex_indexes {
+        codex::read_titles(&con, &known, index);
     }
     {
         let mut st = app.ingest_state.lock().unwrap();

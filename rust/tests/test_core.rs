@@ -384,7 +384,11 @@ fn test_unsafe_names_and_values_are_dropped() {
     let keys: HashSet<String> = tbl.keys().cloned().collect();
     assert_eq!(
         keys,
-        HashSet::from(["claude-future-9".to_string(), "claude-opus-5-5".to_string()])
+        HashSet::from([
+            "claude-future-9".to_string(),
+            "claude-opus-5-5".to_string(),
+            "gpt-9".to_string()
+        ])
     );
 }
 
