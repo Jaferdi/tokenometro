@@ -85,6 +85,8 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
     let env = Env::new();
     std::fs::write(env.settings(), r#"{"mine":true}"#).unwrap();
     std::fs::write(Path::new(&env.app).join("usage.db"), "my database").unwrap();
+    // the executable is enough: it carries its own prices
+    std::fs::remove_file(env.app_path("prices.json")).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let before = snapshot(env.tmp.path());
 

@@ -165,10 +165,14 @@ fn same_file(a: &str, b: &str) -> bool {
     }
 }
 
-/// Copy aside and swap, so a server starting at that moment never reads half a file.
 pub fn copy_file(s: &str, d: &str) -> Result<(), String> {
+    swap_in(d, |tmp| std::fs::copy(s, tmp).map(|_| ()))
+}
+
+/// Write aside and swap, so a server starting at that moment never reads half a file.
+fn swap_in(d: &str, write: impl FnOnce(&str) -> std::io::Result<()>) -> Result<(), String> {
     let tmp = format!("{}.tmp{}", d, std::process::id());
-    let swapped = std::fs::copy(s, &tmp).and_then(|_| replace(&tmp, d));
+    let swapped = write(&tmp).and_then(|_| replace(&tmp, d));
     if swapped.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -192,10 +196,12 @@ fn replace(tmp: &str, d: &str) -> std::io::Result<()> {
 pub const LOCAL_NOTE: &str = "Your own prices: they win over prices.json, which is replaced on every update. Give only what differs, \
 e.g. {\"claude-opus-5-5\": {\"input\": 4.5}} or {\"_currency\": {\"eur_per_usd\": 0.95}}. Restart Tokenometro after editing.";
 
+/// Embedded, so the executable on its own is enough to install, update or run the demo.
+pub const PRICES: &str = include_str!("../../prices.json");
+
 /// prices.json belongs to the repo and is replaced on every update; the user's own prices live in
 /// prices.local.json, which always wins. Returns True if prices.json was replaced.
-pub fn update_prices(src: &str, dest: &str) -> Result<bool, String> {
-    let s = join(src, "prices.json");
+pub fn update_prices(dest: &str) -> Result<bool, String> {
     let d = join(dest, "prices.json");
     let local = join(dest, "prices.local.json");
     if !std::path::Path::new(&local).exists() {
@@ -205,11 +211,11 @@ pub fn update_prices(src: &str, dest: &str) -> Result<bool, String> {
         std::fs::write(&tmp, text_newlines(&text).as_bytes()).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &local).map_err(|e| e.to_string())?;
     }
-    if paths::is_file(&s) && !(paths::is_file(&d) && same_file(&s, &d)) {
-        copy_file(&s, &d)?;
-        return Ok(true);
+    if std::fs::read(&d).is_ok_and(|now| now == PRICES.as_bytes()) {
+        return Ok(false);
     }
-    Ok(false)
+    swap_in(&d, |tmp| std::fs::write(tmp, PRICES))?;
+    Ok(true)
 }
 
 fn code_files() -> Vec<String> {
@@ -246,7 +252,7 @@ pub fn sync(src: &str, dest: &str, port: &str) -> Result<(bool, bool), String> {
             copy_file(&s, &d)?;
         }
     }
-    if update_prices(src, dest)? {
+    if update_prices(dest)? {
         changed = true;
         if !stopped {
             stopped = stop(dest, port) == "stopped";

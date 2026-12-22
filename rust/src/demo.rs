@@ -722,11 +722,11 @@ fn remove_stale(temp: &Path) {
     }
 }
 
-fn fill(folder: &Folder, prices: &str, now: DateTime<Utc>) -> std::io::Result<usize> {
+fn fill(folder: &Folder, now: DateTime<Utc>) -> std::io::Result<usize> {
     let (home, app) = (folder.home(), folder.app());
     fs::create_dir_all(home.join(".claude"))?;
     fs::create_dir_all(&app)?;
-    fs::copy(prices, app.join("prices.json"))?;
+    fs::write(app.join("prices.json"), crate::start::PRICES)?;
     fs::write(
         home.join(".claude").join("settings.json"),
         json!({"autoCompactWindow": COMPACT_AT}).to_string(),
@@ -909,18 +909,11 @@ fn serve_until_stopped(a: &Args, open_browser: fn(&str)) -> Result<(), String> {
             }
         ));
     }
-    let prices = paths::join(&paths::base_dir(), "prices.json");
-    if !paths::is_file(&prices) {
-        return Err(format!(
-            "{} is missing: keep prices.json next to the program",
-            prices
-        ));
-    }
     remove_stale(&std::env::temp_dir());
     println!("Preparing a year of made-up sessions...");
     let folder = Folder::new()?;
     folder.mark_alive();
-    let sessions = fill(&folder, &prices, crate::timeutil::utc_now())
+    let sessions = fill(&folder, crate::timeutil::utc_now())
         .map_err(|e| format!("Could not write the demo data: {}", e))?;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

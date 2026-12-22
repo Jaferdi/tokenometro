@@ -735,6 +735,66 @@ fn test_statusline_is_ours_when_free() {
         "{}",
         cmd
     );
+#[test]
+fn test_install_from_a_lone_executable_brings_its_prices() {
+    let _g = lock();
+    let env = installer_env();
+    let src = paths::join(&env.tmp.path().to_string_lossy(), "lone");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy(bin_path(), paths::join(&src, &start::exe_name())).unwrap();
+    let dest = paths::data_dir();
+    env.assert_safe_dest("install dest", &dest);
+    std::fs::create_dir_all(&dest).unwrap();
+    let mine = r#"{"claude-opus-5-5": {"input": 4.5}}"#;
+    std::fs::write(paths::join(&dest, "prices.json"), "{}").unwrap();
+    std::fs::write(paths::join(&dest, "prices.local.json"), mine).unwrap();
+    let (rc, _, err) = install_run(&src, &env, &[]);
+    assert_eq!(rc, 0, "{}", err);
+    assert_eq!(
+        std::fs::read_to_string(paths::join(&dest, "prices.json")).unwrap(),
+        std::fs::read_to_string(paths::join(&repo_root(), "prices.json")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(paths::join(&dest, "prices.local.json")).unwrap(),
+        mine
+    );
+}
+
+#[test]
+fn test_install_replaces_the_hooks_of_the_rust_executable() {
+    let _g = lock();
+    let env = installer_env();
+    let src = installer_src(&env);
+    std::fs::write(
+        env.settings(),
+        json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" start"}]},
+            {"hooks": [{"type": "command", "command": "\"C:/Users/x/AppData/tokenometro/tokenometro.exe\" start --port 7999"}]},
+            {"hooks": [{"type": "command", "command": "echo tokenometro starts"}]}]},
+            "statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}})
+        .to_string(),
+    )
+    .unwrap();
+    let (rc, _, err) = install_run(&src, &env, &["--statusline"]);
+    assert_eq!(rc, 0, "{}", err);
+    let hooks = hooks_of(&env);
+    assert_eq!(hooks.len(), 2, "{:?}", hooks);
+    assert!(hooks.iter().any(|h| h == "echo tokenometro starts"));
+    assert!(hooks
+        .iter()
+        .any(|h| install::is_ours_command(h) && h.contains("--port 7998")));
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
+    let cmd = s["statusLine"]["command"].as_str().unwrap();
+    assert!(
+        install::is_ours_command(cmd) && cmd.contains("statusline"),
+        "{}",
+        cmd
+    );
+    let (rc, _, err) = uninstall_run(&src, &env);
+    assert_eq!(rc, 0, "{}", err);
+    assert_eq!(hooks_of(&env), ["echo tokenometro starts"]);
+}
+
     let (rc, _, _) = uninstall_run(&src, &env);
     assert_eq!(rc, 0);
     let s: Value = serde_json::from_str(&std::fs::read_to_string(env.settings()).unwrap()).unwrap();
