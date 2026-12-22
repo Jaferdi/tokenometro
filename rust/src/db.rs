@@ -315,6 +315,24 @@ fn migrate(con: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(err_str)?;
+    // what each session carries before its first answer, and every skill or agent ever called; what was
+    // called in transcripts that are gone is taken from what was kept of them
+    if table_columns(con, "startup")?.is_empty() {
+        con.execute_batch(
+            r#"
+            CREATE TABLE startup(session TEXT, kind TEXT, src TEXT, ts TEXT, chars INTEGER, names TEXT,
+              PRIMARY KEY(session, kind));
+            CREATE TABLE used(src TEXT, kind TEXT, name TEXT, PRIMARY KEY(src, kind, name));
+            INSERT OR IGNORE INTO used
+              SELECT src, 'skills', input_head FROM tools WHERE name='Skill' AND input_head<>'';
+            INSERT OR IGNORE INTO used SELECT 'claude', 'agents', type FROM
+              (SELECT CASE WHEN json_valid(meta) THEN json_extract(meta, '$.agentType') END type FROM agents)
+              WHERE type IS NOT NULL;
+            UPDATE files SET offset=0;
+            "#,
+        )
+        .map_err(err_str)?;
+    }
     if !table_columns(con, "applied")?
         .iter()
         .any(|c| c == "settings")

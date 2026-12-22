@@ -115,15 +115,6 @@ fn rollout(env: &Env, name: &str, lines: &[String]) -> PathBuf {
     path
 }
 
-fn rows(app: &App, sql: &str) -> Value {
-    let con = db::connect(app).unwrap();
-    db::q(&con, sql, &[])
-        .unwrap()
-        .into_iter()
-        .map(|r| Value::Array(r.into_iter().map(|(_, v)| v).collect()))
-        .collect()
-}
-
 fn by_src(app: &App, days: i64, src: &str) -> Obj {
     data_by(app, &Ctx::new(), days, ALL, &app.cut_default(), src).unwrap()
 }
@@ -660,6 +651,121 @@ fn a_thread_resumed_on_a_newer_version_keeps_its_earlier_turns() {
     assert_eq!(
         rows(&app, "SELECT inp, out FROM msgs ORDER BY ts, inp"),
         json!([[100, 10], [200, 20], [300, 30], [400, 40]])
+    );
+}
+
+/// What Codex writes before the first answer of a thread, and one of its lists again after it.
+fn loaded_session() -> Vec<String> {
+    let block = |s: i64, role: &str, text: String| {
+        let content = json!([{"type": "input_text", "text": text}]);
+        let message = json!({"type": "message", "role": role, "content": content});
+        line(s, "response_item", message)
+    };
+    let tagged = |tag: &str, size: usize| {
+        let around = 2 * tag.len() + 5;
+        format!("<{tag}>{}</{tag}>", "x".repeat(size - around))
+    };
+    let skill = |name: &str, size: usize| {
+        let head = format!("- {name}: ");
+        format!("{head}{}", "d".repeat(size - 1 - head.len()))
+    };
+    let skills = |rows: &[String]| {
+        format!(
+            "<skills_instructions>\n### Skill roots\n- `r0` = `/h/.codex/skills`\n### Available skills\n{}\n\
+             ### How to use skills\n- Discovery: read SKILL.md\n</skills_instructions>",
+            rows.join("\n")
+        )
+    };
+    // {"name":"exec","x":"…"}
+    let tool = |name: &str, size: usize| {
+        let empty = json!({"name": name, "x": ""}).to_string().len();
+        json!({"name": name, "x": "x".repeat(size - empty)})
+    };
+    let base = "b".repeat(20_000);
+    vec![
+        line(
+            0,
+            "session_meta",
+            json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo",
+                "base_instructions": {"text": base}}),
+        ),
+        line(
+            0,
+            "response_item",
+            json!({"type": "additional_tools", "role": "developer",
+                "tools": [tool("functions", 12_000), tool("mcp__repl", 4_000)]}),
+        ),
+        // the log repeats the instructions as a message
+        block(0, "developer", "b".repeat(20_000)),
+        block(0, "developer", tagged("permissions instructions", 2_000)),
+        block(0, "developer", tagged("app-context", 1_600)),
+        block(
+            0,
+            "developer",
+            skills(&[skill("pdf", 2_000), skill("team:ship", 2_400)]),
+        ),
+        block(
+            0,
+            "user",
+            format!("# AGENTS.md instructions\n{}", "a".repeat(1_975)),
+        ),
+        block(1, "user", tagged("environment_context", 400)),
+        line(
+            1,
+            "turn_context",
+            json!({"turn_id": "t1", "cwd": "/work/demo", "model": "gpt-5.3-codex"}),
+        ),
+        message(2, "fix the login form"),
+        response(3, MAIN, "resp_1", usage(20_000, 4_000, 50, 0)),
+        block(4, "developer", skills(&[skill("pdf", 9_000)])),
+        response(5, MAIN, "resp_2", usage(30_000, 20_000, 50, 0)),
+    ]
+}
+
+#[test]
+fn codex_skills_in_the_list_and_their_uses() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = loaded_session();
+    let command = |s: i64, id: &str, cmd: &str| {
+        let input = json!({"cmd": cmd}).to_string();
+        line(
+            s,
+            "response_item",
+            json!({"type": "function_call", "call_id": id, "name": "exec_command", "arguments": input}),
+        )
+    };
+    lines.extend([
+        command(
+            6,
+            "c1",
+            r"Get-Content -Raw 'C:\Users\x\.codex\skills\imagegen\SKILL.md'",
+        ),
+        command(
+            7,
+            "c2",
+            "python /h/.codex/skills/sheets/scripts/run.py --all",
+        ),
+        command(8, "c3", "cat README.md"),
+        message(
+            9,
+            "<skill>\n<name>team:ship</name>\n<path>/h/ship/SKILL.md</path>\nSECRET</skill>",
+        ),
+    ]);
+    rollout(&env, "main", &lines);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT names FROM startup WHERE kind='skills'"),
+        json!([[r#"{"pdf":2000,"team:ship":2400}"#]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT src, kind, name FROM used ORDER BY name"),
+        json!([
+            ["codex", "skills", "imagegen"],
+            ["codex", "skills", "sheets"],
+            ["codex", "skills", "team:ship"],
+        ])
     );
 }
 

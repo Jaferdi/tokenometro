@@ -998,6 +998,165 @@ fn test_heavy_unused_mcp_server_is_recommended() {
 }
 
 #[test]
+fn test_startup_records_keep_names_and_sizes_but_not_the_text() {
+    let _g = lock();
+    let env = Env::new();
+    let instructions =
+        |typ: &str, text: &str| json!({"path": "/h/x.md", "type": typ, "content": text});
+    let at_start = [
+        // a description can bring its own bullets
+        json!({"type": "skill_listing", "names": ["pdf", "pdf-forms"],
+               "content": "- pdf: SECRET\n- pdf too\n- pdf-forms"}),
+        agent_listing(&[("Explore", 100), ("team:qa", 200)], &["Explore"]),
+        json!({"type": "deferred_tools_delta",
+               "addedLines": ["WebFetch", "mcp__docs__search", "mcp__docs__get"]}),
+        json!({"type": "mcp_instructions_delta",
+               "addedNames": ["docs", "plugin:git hub:x"], "addedBlocks": ["SECRET", "## SECRET"]}),
+        json!({"type": "instructions", "files": [
+            instructions("User", "SECRET"), instructions("User", "SECRET 1"),
+            instructions("Project", "SECRET 22"), instructions("AutoMem", "SECRET 333")]}),
+        json!({"type": "hook_additional_context", "hookEvent": "SessionStart",
+               "content": ["SECRET", "12345"]}),
+        json!({"type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+               "content": ["SECRET"]}),
+    ];
+    let mut lines: Vec<String> = at_start.map(|a| attachment("s1", 5, a)).to_vec();
+    lines.push(turn_n("s1", "m1", "/work/demo", None, 40_000, 4, &[]));
+    env.write("s1.jsonl", &lines);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT kind, src, chars, names FROM startup ORDER BY kind"
+        ),
+        json!([
+            ["agents", "claude", 300, r#"{"team:qa":200}"#],
+            ["claude_md", "claude", 14, null],
+            ["hooks", "claude", 11, null],
+            [
+                "mcp_text",
+                "claude",
+                15,
+                r#"{"mcp:docs":6,"mcp:plugin_git_hub_x":9}"#
+            ],
+            ["memory", "claude", 10, null],
+            ["project_md", "claude", 9, null],
+            ["skills", "claude", 36, r#"{"pdf":24,"pdf-forms":12}"#],
+            ["tool_names", "claude", 42, r#"{"builtin":9,"mcp:docs":33}"#],
+        ])
+    );
+}
+
+#[test]
+fn test_startup_records_after_the_first_answer_do_not_count() {
+    let _g = lock();
+    let env = Env::new();
+    let mut aside: Value =
+        serde_json::from_str(&attachment("s1", 11, agent_listing(&[("qa", 700)], &[]))).unwrap();
+    aside["isSidechain"] = json!(true);
+    env.write(
+        "s1.jsonl",
+        &[
+            aside.to_string(),
+            attachment("s1", 10, skill_listing(&[("pdf", 100)])),
+            turn_n("s1", "m1", "/work/demo", None, 40_000, 9, &[]),
+            // Claude Code repeats them after compacting or resuming
+            attachment("s1", 8, skill_listing(&[("pdf", 5_000)])),
+            attachment("s1", 8, agent_listing(&[("qa", 900)], &[])),
+        ],
+    );
+    env.write_at(
+        "-work-demo/s1/subagents/agent-x.jsonl",
+        format!(
+            "{}\n",
+            attachment("s1", 10, agent_listing(&[("qa", 800)], &[]))
+        )
+        .as_bytes(),
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let kept = || rows(&app, "SELECT kind, chars FROM startup");
+    assert_eq!(kept(), json!([["skills", 100]]));
+    db::exec(
+        &db::connect(&app).unwrap(),
+        "UPDATE files SET offset=0",
+        &[],
+    )
+    .unwrap();
+    ingest(&app).unwrap();
+    assert_eq!(kept(), json!([["skills", 100]]));
+}
+
+#[test]
+fn test_every_use_of_a_skill_or_an_agent_is_remembered() {
+    let _g = lock();
+    let env = Env::new();
+    let tools = [
+        ("Skill", json!({"skill": "team:ship", "args": "now"})),
+        (
+            "Agent",
+            json!({"subagent_type": "qa", "description": "look"}),
+        ),
+        (
+            "Task",
+            json!({"subagent_type": "Explore", "prompt": "find"}),
+        ),
+        ("Agent", json!({"description": "no type"})),
+    ];
+    let typed = json!({"type": "user", "uuid": "u1", "sessionId": "s1", "timestamp": now_ts(3), "cwd": "/work/demo",
+        "message": {"role": "user", "content":
+            "<command-message>caveman is running</command-message>\n<command-name>/caveman</command-name>"}});
+    env.write(
+        "s1.jsonl",
+        &[
+            turn_n("s1", "m1", "/work/demo", None, 40_000, 4, &tools),
+            typed.to_string(),
+        ],
+    );
+    // a workflow starts its agents without the Agent tool: only their own file says the type
+    let own = "-work-demo/s1/subagents/workflows/w1/agent-x";
+    env.write_at(
+        &format!("{own}.jsonl"),
+        subagent("s1", "m2", "x", 2, 9).as_bytes(),
+    );
+    env.write_at(&format!("{own}.meta.json"), br#"{"agentType": "reviewer"}"#);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT src, kind, name FROM used ORDER BY kind, name"),
+        json!([
+            ["claude", "agents", "Explore"],
+            ["claude", "agents", "qa"],
+            ["claude", "agents", "reviewer"],
+            ["claude", "skills", "caveman"],
+            ["claude", "skills", "team:ship"],
+        ])
+    );
+}
+
+#[test]
+fn test_old_database_keeps_the_uses_whose_transcript_is_gone() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let con = db::connect(&app).unwrap();
+    con.execute_batch(
+        r#"DROP TABLE startup; DROP TABLE used;
+         INSERT INTO tools(id, name, input_head) VALUES('t1', 'Skill', 'pdf'), ('t2', 'Bash', 'ls'), ('t3', 'Skill', '');
+         INSERT INTO agents VALUES('x', 's0', '{"agentType":"qa"}'), ('y', 's0', '{}'), ('z', 's0', 'broken');
+         INSERT INTO files(path, offset, size) VALUES('x.jsonl', 500, 500);"#,
+    )
+    .unwrap();
+    db::_ensure_schema(&con).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT src, kind, name FROM used ORDER BY kind"),
+        json!([["claude", "agents", "qa"], ["claude", "skills", "pdf"]])
+    );
+    assert_eq!(rows(&app, "SELECT offset FROM files"), json!([[0]]));
+}
+
+#[test]
 fn test_old_database_gets_the_branch_and_reads_history_again() {
     let _g = lock();
     let env = Env::new();

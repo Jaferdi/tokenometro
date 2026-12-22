@@ -6,7 +6,8 @@ use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use tokenometro::paths;
+use tokenometro::config::App;
+use tokenometro::{db, paths};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -429,6 +430,43 @@ pub fn shape(sid: &str, mcp: Option<&str>, deferred: usize, system: usize) -> St
     json!({"type": "api-request-shape", "sessionId": sid, "timestamp": now_ts(0),
            "shape": {"system": [{"type": "text", "text": "s".repeat(system)}], "tools": tools}})
     .to_string()
+}
+
+pub fn rows(app: &App, sql: &str) -> Value {
+    let con = db::connect(app).unwrap();
+    db::q(&con, sql, &[])
+        .unwrap()
+        .into_iter()
+        .map(|r| Value::Array(r.into_iter().map(|(_, v)| v).collect()))
+        .collect()
+}
+
+/// One of the records Claude Code writes with what it adds to the context.
+pub fn attachment(sid: &str, minutes_ago: i64, a: Value) -> String {
+    // the order of the real ones: "type" comes after the content
+    json!({"isSidechain": false, "attachment": a, "type": "attachment",
+           "timestamp": now_ts(minutes_ago), "cwd": "/work/demo", "sessionId": sid})
+    .to_string()
+}
+
+/// `- name: ddd`, `size` characters long with its line break.
+fn list_line(name: &str, size: usize) -> String {
+    let head = format!("- {}: ", name);
+    format!("{}{}", head, "d".repeat(size - 1 - head.len()))
+}
+
+pub fn skill_listing(skills: &[(&str, usize)]) -> Value {
+    let names: Vec<&str> = skills.iter().map(|(n, _)| *n).collect();
+    let lines: Vec<String> = skills.iter().map(|(n, size)| list_line(n, *size)).collect();
+    json!({"type": "skill_listing", "content": lines.join("\n"), "names": names,
+           "skillCount": names.len(), "isInitial": true})
+}
+
+pub fn agent_listing(agents: &[(&str, usize)], built_in: &[&str]) -> Value {
+    let names: Vec<&str> = agents.iter().map(|(n, _)| *n).collect();
+    let lines: Vec<String> = agents.iter().map(|(n, size)| list_line(n, *size)).collect();
+    json!({"type": "agent_listing_delta", "addedTypes": names, "addedLines": lines,
+           "builtInTypes": built_in, "builtInPluginTypes": [], "removedTypes": [], "isInitial": true})
 }
 
 pub fn rec(sid: &str, ts: &str, mid: &str) -> String {

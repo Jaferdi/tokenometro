@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use support::*;
 use tokenometro::config::{App, Ctx, ALL};
 use tokenometro::data::{data_by, year_by, year_card};
-use tokenometro::db;
 use tokenometro::ingest::ingest;
 use tokenometro::prices::{cost_expr, load_prices};
 use tokenometro::pyfmt::Obj;
@@ -195,15 +194,6 @@ impl Oc {
         );
         oc
     }
-}
-
-fn rows(app: &App, sql: &str) -> Value {
-    let con = db::connect(app).unwrap();
-    db::q(&con, sql, &[])
-        .unwrap()
-        .into_iter()
-        .map(|r| Value::Array(r.into_iter().map(|(_, v)| v).collect()))
-        .collect()
 }
 
 fn ids(app: &App) -> Value {
