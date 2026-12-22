@@ -26,11 +26,11 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto estoy gastando?</b><br>El gasto de hoy en un cuentakilómetros, lo que llevas de mes y dónde acabará al ritmo actual. Si un día se dispara, te avisa y nombra la sesión que lo provocó.</td>
-    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Cuánto has gastado de la ventana de 5 horas y de la semana, cuándo se reinicia cada una y si lo agotarás antes.</td>
+    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Tarjetas hechas con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
-    <td width="50%" valign="top"><b>¿Ha funcionado?</b><br>Lo que has ahorrado desde que aplicaste cada recomendación, y una comparación antes/después de la fecha que elijas.</td>
+    <td width="50%" valign="top"><b>¿Ha funcionado?</b><br>Lo que has ahorrado con cada recomendación aplicada desde el panel, y una comparación antes/después de la fecha que elijas.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto ha costado esta tarea?</b><br>Coste por rama de git. Si el nombre lleva un ticket, todos los repos que tocaste para él suman una sola tarea.</td>

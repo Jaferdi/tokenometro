@@ -26,11 +26,11 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>How much am I spending?</b><br>Today's spend on a rolling odometer, the month so far and where it ends at your current pace. An unusual day gets a warning that names the session behind it.</td>
-    <td width="50%" valign="top"><b>Will my plan last?</b><br>How much of the 5-hour window and the week is gone, when each one resets, and whether you'll run out first.</td>
+    <td width="50%" valign="top"><b>Will my plan last?</b><br>How much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>What should I change?</b><br>Cards built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
-    <td width="50%" valign="top"><b>Did it work?</b><br>What you have saved since you applied each recommendation, and a before/after comparison around any date.</td>
+    <td width="50%" valign="top"><b>Did it work?</b><br>What you have saved with each recommendation applied from the dashboard, and a before/after comparison around any date.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>What did this task cost?</b><br>Cost per git branch. If the name carries a ticket, every repo you touched for it adds up into one task.</td>
