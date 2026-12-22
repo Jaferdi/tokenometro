@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img alt="Tokenómetro: el gasto de hoy girando, las sesiones abiertas con su contexto, el uso del plan y el detalle de una sesión" src="docs/demo.es.gif" width="880">
+  <img alt="Tokenómetro: el gasto de hoy girando entre los dos relojes del plan, las sesiones abiertas con su contexto, las mejoras y el detalle de una sesión" src="docs/demo.es.gif" width="880">
 </p>
 
 ## Qué te da
@@ -26,10 +26,10 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto estoy gastando?</b><br>El gasto de hoy en un cuentakilómetros, lo que llevas de mes y dónde acabará al ritmo actual. Si un día se dispara, te avisa y nombra la sesión que lo provocó.</td>
-    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes.</td>
+    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Tarjetas hechas con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
+    <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Una lista hecha con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
     <td width="50%" valign="top"><b>¿Ha funcionado?</b><br>Lo que has ahorrado con cada recomendación aplicada desde el panel, y una comparación antes/después de la fecha que elijas.</td>
   </tr>
   <tr>
@@ -43,7 +43,7 @@
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/recommendations-dark.es.png">
-        <img alt="Tarjetas de mejoras recomendadas con estado, impacto, evidencia y prompt para copiar" src="docs/recommendations-light.es.png">
+        <img alt="Mejoras recomendadas, cada una con su importe y una acción, y una de ellas abierta con su evidencia y su prompt para copiar" src="docs/recommendations-light.es.png">
       </picture>
     </td>
     <td width="50%">
@@ -62,8 +62,8 @@
 | | |
 |---|---|
 | **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
-| **Tu plan** | % de la ventana de 5 horas y de la semana, cuándo se reinician, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. |
-| **Mejoras recomendadas** | Tarjetas hechas con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
+| **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. |
+| **Mejoras recomendadas** | Una lista hecha con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
 | **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
 | **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
 | **Por rama / tarea** | Coste por rama de git. Si el nombre de la rama lleva un ticket (`feature/7067`, `fix/ABC-123`), todos los repos que tocaste para él suman una sola tarea; si no, igualmente ves el coste por rama. Las sesiones abiertas en una carpeta que contiene varios repos toman la rama de los comandos git que lanzaron (`switch`, `checkout -b`, `push`). |
@@ -75,7 +75,7 @@
 
 </details>
 
-Arriba eliges periodo, cliente, moneda (€ o $), idioma (inglés o castellano) y tema. Al cambiar el idioma cambia también la moneda (castellano en €, inglés en $); puedes elegir la otra a mano. Pulsa una sesión para ver su detalle.
+Arriba eliges el periodo, el cliente y, si usas más de uno, el agente. En el botón *Preferencias*, al lado, están la moneda (€ o $), el idioma (inglés o castellano) y el tema. Al cambiar el idioma cambia también la moneda (castellano en €, inglés en $); puedes elegir la otra a mano. Pulsa una sesión para ver su detalle.
 
 > Sin relación con Anthropic. Claude y Claude Code son marcas de Anthropic.
 
@@ -112,7 +112,7 @@ El panel solo responde al navegador que tiene su clave, porque otras cuentas del
 
 **SmartScreen en Windows y Gatekeeper en macOS**: el ejecutable no está firmado. En Windows, si SmartScreen dice *Windows ha protegido tu PC*, pulsa **Más información → Ejecutar de todos modos**. En macOS, tras descomprimirlo ejecuta `xattr -d com.apple.quarantine ./tokenometro` o, tras el primer intento bloqueado, permítelo en Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente. Siempre puedes comprobar la descarga con `SHA256SUMS`.
 
-**Actualizaciones**: cuando sale una versión nueva, el panel muestra *vX.Y disponible* junto al título. Descarga el ejecutable nuevo y ejecuta otra vez `tokenometro install`. Para enterarte por correo, en GitHub *Watch → Custom → Releases*.
+**Actualizaciones**: cuando sale una versión nueva, el panel muestra *vX.Y disponible* bajo la barra de arriba. Descarga el ejecutable nuevo y ejecuta otra vez `tokenometro install`. Para enterarte por correo, en GitHub *Watch → Custom → Releases*.
 
 Para quitarlo: `tokenometro uninstall` (quita el hook y nuestra statusLine; los datos se quedan hasta que borres la carpeta).
 
@@ -137,16 +137,16 @@ Es lo que costarían esos tokens a tarifa API (`prices.json`). Con suscripción 
 
 Cada tarjeta sale de una regla que cruza tus datos del periodo con tu configuración real (`settings.json`, hooks y plugins activos). Solo aparece si la regla tiene algo que decir. Lleva:
 
-- **Estado**: *pendiente* (no está aplicado), *sin efecto claro* (está aplicado pero los datos no mejoran), *bien* (aplicado y se nota) o *informativa*.
-- **Impacto**: importe aproximado del periodo y cómo se ha calculado («Contrapartida, cálculo y confianza»).
+- **Estado**: *Pendiente* (no está aplicada), *Aplicada · revisar* (está aplicada pero los datos no mejoran), *Aplicada · funciona* (aplicada y se nota) o *Informativa*.
+- **Impacto**: importe aproximado del periodo y cómo se ha calculado.
 - **Métrica e historial**: cada hora se guarda una foto diaria de todas las tarjetas (`recs_hist`). De ahí salen los cuadritos de los últimos 14 días, «pendiente desde…» o «bien desde…» y la tendencia frente a hace 7 días. Si una tarjeta cambia mientras miras el panel, parpadea.
 - **Antes / después**: algunas reglas comparan con la fecha de corte. Hasta tener 7 días desde el corte la tarjeta sale «En observación», porque con menos días el tipo de tarea pesa más que el cambio.
 - **Pausas**: la tarjeta de pausas largas compara qué parte de tu gasto se va en pausas, no dólares por semana (los dólares engañan cuando el gasto total cambia mucho). Con el hook puesto cuenta como que funciona una semana después si las pausas pesan menos de la mitad que antes, o menos del 1 % de tu gasto.
 - **Con qué**: herramientas o ajustes que existen y compensan para resolverlo.
 - **Aplicar**: cuando el arreglo es un solo ajuste (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`), la tarjeta trae un botón *Aplicar*. Guarda una copia fechada de `~/.claude/settings.json`, cambia solo esa clave y, desde el día siguiente, enseña la métrica de la tarjeta antes y después. *Deshacer* devuelve el valor anterior, salvo que lo hayas cambiado a mano después.
 - **Benchmark**: automático para toda tarjeta aplicada (dejó de estar *pendiente*, a mano o con *Aplicar*). Compara el impacto de la tarjeta (el dinero que dice que se desperdicia) en los 14 días anteriores al cambio con los días desde entonces, usando las fotos diarias; el día del cambio es el que se aplicó o el primero en que dejó de estar pendiente. Cuanto más bajo, mejor: a los 7 días pone *funciona* (baja un 25 % o más), *sin cambio claro* o *no mejora*; antes, *midiendo*. La línea sale en la tarjeta, en el fichero de mejoras y en el informe semanal. No hay nada que comprobar a mano.
-- **Ahorro estimado**: el *Resumen del periodo* suma lo que han ahorrado los cambios aplicados desde el panel. Por cada uno que el benchmark da por bueno, es la séptima parte de la bajada semanal por los días que han pasado desde el cambio, elijas el periodo o el cliente que elijas. Los que aún se están midiendo no suman, y los que han ido a peor salen en la lista pero no se restan.
-- **Piloto automático (opcional, apagado por defecto)**: actívalo con el interruptor de la tarjeta *Mejoras recomendadas*, o con `TOKENOMETRO_AUTO_APPLY=1` como valor por defecto mientras no toques el interruptor. Aplica solo los arreglos de un clic (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`) cuando pasan el filtro de *En estudio*, de una en una: nada nuevo mientras haya algo aplicado en los últimos 7 días. Decide el benchmark: lo que mejora se queda; lo que no (*sin cambio claro* o *no mejora*) se deshace y no se vuelve a intentar. Si deshaces una a mano, se respeta. Puedes apagarlo cuando quieras; lo que ya aplicó se queda hasta que lo deshagas.
+- **Ahorro estimado**: al principio de *Mejoras recomendadas* se suma lo que han ahorrado los cambios aplicados desde el panel. Por cada uno que el benchmark da por bueno, es la séptima parte de la bajada semanal por los días que han pasado desde el cambio, elijas el periodo o el cliente que elijas. Los que aún se están midiendo no suman, y los que han ido a peor salen en la lista pero no se restan.
+- **Piloto automático (opcional, apagado por defecto)**: actívalo con el interruptor que hay junto al título *Mejoras recomendadas*, o con `TOKENOMETRO_AUTO_APPLY=1` como valor por defecto mientras no toques el interruptor. Aplica solo los arreglos de un clic (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`) cuando pasan el filtro de *En estudio*, de una en una: nada nuevo mientras haya algo aplicado en los últimos 7 días. Decide el benchmark: lo que mejora se queda; lo que no (*sin cambio claro* o *no mejora*) se deshace y no se vuelve a intentar. Si deshaces una a mano, se respeta. Puedes apagarlo cuando quieras; lo que ya aplicó se queda hasta que lo deshagas.
 - **Solo lo que se sostiene**: un hallazgo se recomienda cuando aparece 3 de los últimos 7 días y ahorra lo suficiente para *tu* gasto (el 1 % semanal, entre 0,25 y 2 USD). Mientras, espera en *En estudio* diciendo qué le falta. *No aplica* oculta una tarjeta hasta que su coste se duplica; *Recuperar* la devuelve.
 - **Prompt**: el texto para pedírselo a Claude se guarda en `~/.claude/reports/mejoras-AAAA-MM-DD.md` (`improvements-…` en inglés) y se copia con «Copiar prompt».
 
@@ -171,7 +171,7 @@ Las ediciones de documentación (`.md`, `.json`, `.yaml`…) no cuentan como có
 
 ## Uso del plan (5 horas y semana)
 
-El % del plan solo existe con suscripción (Pro, Max, Team…): con API no hay límites de 5 horas ni semanales y esta parte enseña solo lo gastado. El % no está en los registros. Claude Code lo recibe de Anthropic y solo se lo pasa a la statusLine y a los plugins. El tokenómetro lo toma de:
+El % del plan solo existe con suscripción (Pro, Max, Team…): con API no hay límites de 5 horas ni semanales y no salen los relojes, solo lo gastado. El % no está en los registros. Claude Code lo recibe de Anthropic y solo se lo pasa a la statusLine y a los plugins. El tokenómetro lo toma de:
 
 1. **El plugin sub-meter**, si lo tienes: guarda su última lectura en `~/.claude/plugins/store/sub-meter_*.json`.
 2. **`tokenometro statusline`**, incluido aquí: lee el JSON que Claude Code manda a la statusLine (`rate_limits`) y lo deja en `~/.local/share/tokenometro/plan.json`. Se activa con `tokenometro install --statusline`, o a mano en `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}`. Si ya tienes otra statusLine, encadénala:
@@ -247,7 +247,7 @@ tokenometro report 2026-11 --by client --cur EUR   # CSV mensual por la salida e
 tokenometro digest 2026-11-17   # resumen de la semana que contiene ese día
 ```
 
-`report` admite `[AAAA-MM]` (por defecto el mes actual), `--by session|client`, `--client NOMBRE`, `--cur USD|EUR` y `--json` (las mismas filas en JSON, para scripts). El mismo CSV está en el panel, en la tarjeta *Por cliente*. `digest` imprime el resumen en Markdown de una semana (de lunes a domingo; por defecto la pasada), o en JSON con `--json`. El servidor también escribe solo el de la semana pasada, una vez, como `~/.claude/reports/tokenometro-semana-AAAA-Www.md` (`tokenometro-week-…` en inglés).
+`report` admite `[AAAA-MM]` (por defecto el mes actual), `--by session|client`, `--client NOMBRE`, `--cur USD|EUR` y `--json` (las mismas filas en JSON, para scripts). El mismo CSV está en el panel, en *Desglose → Por cliente*. `digest` imprime el resumen en Markdown de una semana (de lunes a domingo; por defecto la pasada), o en JSON con `--json`. El servidor también escribe solo el de la semana pasada, una vez, como `~/.claude/reports/tokenometro-semana-AAAA-Www.md` (`tokenometro-week-…` en inglés).
 
 Reiniciar el servidor (solo lo para si es Tokenometro):
 
@@ -258,7 +258,7 @@ tokenometro restart
 ## Si algo falla
 
 - **El panel no abre.** Se levanta con cada sesión de Claude Code; para levantarlo a mano: `tokenometro start`. Si sigue sin responder, mira `tracker.log` en la misma carpeta. Si otro programa usa el puerto 7878, define `TOKENOMETRO_PORT` y vuelve a instalar.
-- **No sale «Tu plan».** Necesita una lectura del uso del plan: activa `tokenometro statusline` (ver [Uso del plan](#uso-del-plan-5-horas-y-semana)) y manda un mensaje en Claude Code.
+- **No salen los relojes del plan («Sin lectura del plan: solo lo gastado»).** Necesitan una lectura del uso del plan: activa `tokenometro statusline` (ver [Uso del plan](#uso-del-plan-5-horas-y-semana)) y manda un mensaje en Claude Code.
 - **«N modelo(s) sin precio».** Hay un modelo en tus logs que no está en `prices.json` y se valora a `_default`. Añádelo a `prices.local.json` y reinicia.
 - **«N fichero(s) no se pudieron ingerir» / `ingest error:` en `tracker.log`.** La base de datos rechazó un transcript; el panel muestra un aviso rojo con el primer fichero y el error. No se pierde nada: esos ficheros se reintentan en cada refresco y sus datos faltan en el panel hasta que funcione. Lo habitual es un `usage.db` escrito por otra versión de Tokenómetro: actualiza a la última versión o renombra `usage.db` para que se reconstruya desde tus logs. Solo vuelven las sesiones cuyos logs sigan en disco (Claude Code borra los antiguos); el historial de las tarjetas, lo aplicado o descartado y las lecturas del plan se pierden, así que conserva el fichero renombrado.
 - **Las cifras no cuadran con mi factura.** Con suscripción pagas el plan, no estos importes; con la API, mira [qué significa «€ eq.»](#qué-significa--eq).
