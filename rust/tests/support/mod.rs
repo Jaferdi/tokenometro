@@ -545,6 +545,16 @@ pub fn http(
         req.push_str(&format!("Host: 127.0.0.1:{}\r\n", port));
     }
     req.push_str("Connection: close\r\n");
+    let control = tokenometro::config::App::new().paths.control;
+    let key = std::fs::read_to_string(std::path::Path::new(&control).with_file_name(".session"));
+    if let Ok(key) = key {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        {
+            req.push_str(&format!("Cookie: tokenometro_{}={}\r\n", port, key.trim()));
+        }
+    }
     for (k, v) in headers {
         req.push_str(&format!("{}: {}\r\n", k, v));
     }

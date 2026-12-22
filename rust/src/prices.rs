@@ -2,7 +2,7 @@
 
 use crate::paths::{tenv, Paths};
 use crate::pyfmt::{
-    dumps_ascii, num_f, py_str_value, py_truthy, read_json, round_n, small_json, val_f, val_i,
+    dumps_ascii, num_f, py_str_value, py_truthy, round_n, small_json, user_json, val_f, val_i,
     val_s, Obj,
 };
 use regex::Regex;
@@ -19,21 +19,34 @@ pub const PRICE_FIELDS: [&str; 5] = [
 
 /// prices.json with prices.local.json on top, field by field: the user gives only what differs from ours.
 pub fn own_prices(paths: &Paths) -> Obj {
-    let mut p: Obj = match read_json(std::path::Path::new(&paths.prices)) {
-        Ok(Value::Object(m)) => m,
-        _ => Obj::new(),
-    };
-    let local: Obj = match read_json(std::path::Path::new(&paths.prices_local)) {
-        Ok(Value::Object(m)) => m,
-        _ => Obj::new(),
-    };
+    // without the file (a bare executable) or with a broken one, the prices built into it still apply
+    let mut p: Obj =
+        user_json(std::path::Path::new(&paths.prices)).unwrap_or_else(
+            || match serde_json::from_str(crate::start::PRICES) {
+                Ok(Value::Object(m)) => m,
+                _ => Obj::new(),
+            },
+        );
+    let local: Obj = user_json(std::path::Path::new(&paths.prices_local)).unwrap_or_default();
+    let ours = p.clone();
     let name_re = name_regex();
     for (k, v) in local {
         if k == "_note" {
             continue;
         }
         let mut v = v;
-        if !k.starts_with('_') || k == "_default" {
+        if k == "_currency" {
+            // only an object with usable values may change the block we ship
+            let Value::Object(fields) = &v else { continue };
+            let mut clean = fields.clone();
+            if clean
+                .get("eur_per_usd")
+                .is_some_and(|x| !py_float(x).is_some_and(|n| n > 0.0))
+            {
+                clean.remove("eur_per_usd");
+            }
+            v = Value::Object(clean);
+        } else if !k.starts_with('_') || k == "_default" {
             // hand-written and put into the cost SQL: only safe names and numbers, the rest is left at our price
             if !v.is_object() || !(k == "_default" || name_re.is_match(&k)) {
                 continue;
@@ -47,26 +60,71 @@ pub fn own_prices(paths: &Paths) -> Obj {
                         }
                     }
                 }
+                // an entry with nothing usable must not count as priced
+                if clean.is_empty() {
+                    continue;
+                }
                 v = Value::Object(clean);
             }
         }
-        let merged = if v.is_object() && p.get(&k).map(|x| x.is_object()).unwrap_or(false) {
-            let mut m = match p.get(&k) {
-                Some(Value::Object(old)) => old.clone(),
-                _ => Obj::new(),
-            };
-            if let Value::Object(new) = v {
+        let base = match ours.get(&k) {
+            Some(x) => Some(x),
+            // a dated id takes what it omits from its base model, not from _default
+            None if !k.starts_with('_') => ours
+                .iter()
+                .filter(|(m, _)| !m.starts_with('_') && model_matches(&k, m))
+                .max_by_key(|(m, _)| m.len())
+                .map(|(_, x)| x),
+            None => None,
+        };
+        let merged = match (base, v) {
+            (Some(Value::Object(old)), Value::Object(new)) => {
+                let mut m = old.clone();
                 for (fk, fv) in new {
                     m.insert(fk, fv);
                 }
+                Value::Object(m)
             }
-            Value::Object(m)
-        } else {
-            v
+            (_, v) => v,
         };
         p.insert(k, merged);
     }
     p
+}
+
+/// Whether the price entry `key` applies to the model id. A date or a provider suffix may follow the
+/// key, another version number may not: claude-opus-5 is not the price of claude-opus-5-6.
+pub fn model_matches(model: &str, key: &str) -> bool {
+    let version_follows = |rest: &str| {
+        let b = rest.as_bytes();
+        match b.first() {
+            Some(c) if c.is_ascii_digit() => true,
+            Some(b'-' | b'.') => {
+                let n = b[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                n == 1 || n == 2
+            }
+            _ => false,
+        }
+    };
+    !key.is_empty()
+        && model.contains(key)
+        && !model
+            .match_indices(key)
+            .any(|(i, _)| version_follows(&model[i + key.len()..]))
+}
+
+/// model_matches as an SQL condition. GLOB is case-sensitive and the names allow none of its wildcards.
+fn sql_match(column: &str, key: &str) -> String {
+    let no = [
+        "[0-9]*",
+        "[-.][0-9]",
+        "[-.][0-9][^0-9]*",
+        "[-.][0-9][0-9]",
+        "[-.][0-9][0-9][^0-9]*",
+    ]
+    .map(|tail| format!("{column} NOT GLOB '*{key}{tail}'"))
+    .join(" AND ");
+    format!("{column} GLOB '*{key}*' AND {no}")
 }
 
 fn name_regex() -> &'static Regex {
@@ -208,11 +266,16 @@ fn obj_values<const N: usize>(pairs: [(&str, f64); N]) -> Obj {
 /// Our prices (own_prices), plus LiteLLM's price for models they do not have. Ours always win.
 pub fn load_prices(paths: &Paths) -> Obj {
     let mut p = own_prices(paths);
+    let ours = p.clone();
     if tenv("PRICE_REFRESH", "1") != "0" {
         let c = small_json(std::path::Path::new(&paths.litellm_file));
         let models = c.get("models").cloned().unwrap_or(Value::Null);
         for (k, v) in valid_prices(&models) {
-            if !p.contains_key(&k) {
+            // "ours always win", also over a dated id of one of our models
+            if !ours
+                .keys()
+                .any(|own| !own.starts_with('_') && model_matches(&k, own))
+            {
                 p.insert(k.clone(), v);
                 if !matches!(p.get("_sources"), Some(Value::Object(_))) {
                     p.insert("_sources".to_string(), Value::Object(Obj::new()));
@@ -269,8 +332,8 @@ fn price_field(p: &Obj, f: &str) -> String {
     }
 }
 
-/// SQL expressions for the equivalent USD cost per token type, by model.
-pub fn cost_terms(prices: &Obj) -> Vec<(String, String)> {
+/// _default completed with the built-in values, so no field is ever missing.
+fn full_default(prices: &Obj) -> Obj {
     let mut default = Obj::new();
     default.insert("input".to_string(), val_i(4));
     default.insert("output".to_string(), val_i(20));
@@ -278,23 +341,21 @@ pub fn cost_terms(prices: &Obj) -> Vec<(String, String)> {
     default.insert("cache_write_5m".to_string(), val_i(5));
     default.insert("cache_write_1h".to_string(), val_i(8));
     if let Some(Value::Object(d)) = prices.get("_default") {
-        default = d.clone();
-    }
-    // Longest name first, stable on ties (Python's sorted is stable).
-    let mut models: Vec<(String, Obj)> = Vec::new();
-    for (m, p) in prices {
-        if m.starts_with('_') {
-            continue;
-        }
-        if let Value::Object(p) = p {
-            let mut merged = default.clone();
-            for (k, v) in p {
-                merged.insert(k.clone(), v.clone());
-            }
-            models.push((m.clone(), merged));
+        for (k, v) in d {
+            default.insert(k.clone(), v.clone());
         }
     }
-    models.sort_by_key(|x| std::cmp::Reverse(x.0.chars().count()));
+    default
+}
+
+/// SQL expressions for the equivalent USD cost per token type, by model.
+pub fn cost_terms(prices: &Obj) -> Vec<(String, String)> {
+    cost_terms_for(prices, &[])
+}
+
+pub fn cost_terms_for(prices: &Obj, known: &[String]) -> Vec<(String, String)> {
+    let lookup = price_of(prices);
+    let PriceLookup { models, default } = price_of(prices);
 
     let inp = |p: &Obj| format!("inp*{}", price_field(p, "input"));
     let out = |p: &Obj| format!("out*{}", price_field(p, "output"));
@@ -312,24 +373,57 @@ pub fn cost_terms(prices: &Obj) -> Vec<(String, String)> {
     for (k, func) in fields {
         let whens = models
             .iter()
-            .map(|(m, p)| format!("WHEN model LIKE '%{}%' THEN {}", m, func(p)))
+            .map(|(m, p)| format!("WHEN {} THEN {}", sql_match("model", m), func(p)))
             .collect::<Vec<_>>()
             .join(" ");
-        let text = format!("((CASE {} ELSE {} END)/1e6)", whens, func(&default));
-        terms.push((k.to_string(), text));
+        // SQLite rejects a CASE without any WHEN
+        let value = if models.is_empty() {
+            func(&default)
+        } else {
+            format!("CASE {} ELSE {} END", whens, func(&default))
+        };
+        let mut same: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for m in known {
+            let quoted = format!("'{}'", m.replace('\'', "''"));
+            same.entry(func(lookup.get(m))).or_default().push(quoted);
+        }
+        let value = if same.is_empty() {
+            value
+        } else {
+            let fast = same
+                .iter()
+                .map(|(v, names)| format!("WHEN model IN ({}) THEN {v}", names.join(",")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("CASE {fast} ELSE {value} END")
+        };
+        terms.push((k.to_string(), format!("(({})/1e6)", value)));
     }
     terms
 }
 
 pub fn cost_expr(prices: &Obj) -> String {
-    let t = cost_terms(prices);
+    cost_expr_for(prices, &[])
+}
+
+/// `known`: the models in the database, whose price is settled here once instead of on every row.
+pub fn cost_expr_for(prices: &Obj, known: &[String]) -> String {
     format!(
         "({})",
-        t.iter()
-            .map(|(_, v)| v.clone())
+        cost_terms_for(prices, known)
+            .into_iter()
+            .map(|(_, v)| v)
             .collect::<Vec<_>>()
             .join(" + ")
     )
+}
+
+/// A cost expression for a query where the model column needs its table name. Only the column is
+/// renamed: a price name may itself contain "model".
+pub fn qualify(expr: &str, column: &str) -> String {
+    expr.replace("model IN (", &format!("{column} IN ("))
+        .replace("model GLOB", &format!("{column} GLOB"))
+        .replace("model NOT GLOB", &format!("{column} NOT GLOB"))
 }
 
 pub struct PriceLookup {
@@ -340,7 +434,7 @@ pub struct PriceLookup {
 impl PriceLookup {
     pub fn get(&self, model: &str) -> &Obj {
         for (m, p) in &self.models {
-            if model.contains(m.as_str()) {
+            if model_matches(model, m) {
                 return p;
             }
         }
@@ -350,17 +444,7 @@ impl PriceLookup {
 
 /// Per-model price lookup in Rust, with the same matching as cost_terms (longest name first).
 pub fn price_of(prices: &Obj) -> PriceLookup {
-    let mut default = Obj::new();
-    default.insert("input".to_string(), val_i(4));
-    default.insert("output".to_string(), val_i(20));
-    default.insert("cache_read".to_string(), val_f(0.2));
-    default.insert("cache_write_5m".to_string(), val_i(5));
-    default.insert("cache_write_1h".to_string(), val_i(8));
-    if let Some(Value::Object(d)) = prices.get("_default") {
-        for (k, v) in d {
-            default.insert(k.clone(), v.clone());
-        }
-    }
+    let default = full_default(prices);
     let mut models: Vec<(String, Obj)> = Vec::new();
     for (m, p) in prices {
         if m.starts_with('_') {
@@ -376,6 +460,26 @@ pub fn price_of(prices: &Obj) -> PriceLookup {
     }
     models.sort_by_key(|x| std::cmp::Reverse(x.0.chars().count()));
     PriceLookup { models, default }
+}
+
+/// The tokenizer introduced with Claude Opus 4.7 gives about 2.5 characters per token; 4 before it
+/// (and for the other providers). Only sizes are estimated with this: costs come from the real tokens.
+pub fn chars_per_token(model: &str) -> f64 {
+    static VERSION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        regex::Regex::new(r"(?:opus|sonnet|haiku)-(\d)(?:-(\d))?(?:\D|$)").unwrap()
+    });
+    let number = |c: &regex::Captures, i| c.get(i).map_or(0, |m| m.as_str().parse().unwrap_or(0));
+    let new = model.contains("fable")
+        || model.contains("mythos")
+        || version
+            .captures(model)
+            .is_some_and(|c| (number(&c, 1), number(&c, 2)) >= (4u8, 7u8));
+    if new {
+        2.5
+    } else {
+        4.0
+    }
 }
 
 pub fn price_f(p: &Obj, field: &str) -> f64 {
@@ -396,7 +500,7 @@ pub fn unpriced_indices(models: &[Obj], prices: &Obj) -> Vec<usize> {
         if name.is_empty() || name == "?" {
             continue;
         }
-        if !keys.iter().any(|k| name.contains(k.as_str())) {
+        if !keys.iter().any(|k| model_matches(&name, k)) {
             out.push(idx);
         }
     }

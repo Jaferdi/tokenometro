@@ -3,11 +3,10 @@
 use crate::db;
 use crate::paths::{tenv, Paths};
 use crate::prices;
-use crate::pyfmt::{pf, py_str_value, py_truthy, read_json, val_s, Obj};
+use crate::pyfmt::{pf, py_str_value, py_truthy, user_json, val_s, warn, Obj};
 use chrono::NaiveDate;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 
 pub const ALL: &str = "all";
@@ -147,6 +146,10 @@ pub struct IngestState {
 pub struct Tokens {
     pub page: String,
     pub control: Option<String>,
+    /// What the browser's cookie must carry; kept in a file only this user can read.
+    pub session: String,
+    /// One-time codes that `tokenometro open` trades for that cookie.
+    pub logins: Vec<String>,
 }
 
 pub struct App {
@@ -156,7 +159,8 @@ pub struct App {
     pub repo: String,
     pub clients: Vec<(String, Vec<String>)>,
     pub projects_cfg: Vec<(String, Vec<String>)>,
-    pub cut_default: String,
+    /// The cut date of clients.json or TOKENOMETRO_CUT, when it is a valid one.
+    pub cut_configured: Option<String>,
     pub eur_rate: f64,
     pub cur_default: String,
     pub eur_date: String,
@@ -168,11 +172,12 @@ pub struct App {
     pub tokens: Mutex<Tokens>,
     pub stop: std::sync::atomic::AtomicBool,
     pub quit_sent: AtomicU64,
+    pub data_cache: Mutex<crate::data::Cache>,
 }
 
 pub fn token_hex16() -> String {
     let mut buf = [0u8; 16];
-    let _ = getrandom::fill(&mut buf);
+    getrandom::fill(&mut buf).expect("no source of randomness");
     buf.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -203,10 +208,7 @@ fn clean_group(v: Option<&Value>, out: &mut Vec<(String, Vec<String>)>) {
 }
 
 fn load_groups(paths: &Paths) -> (Vec<(String, Vec<String>)>, Vec<(String, Vec<String>)>, Obj) {
-    let raw = match read_json(std::path::Path::new(&paths.clients_file)) {
-        Ok(Value::Object(m)) => m,
-        _ => Obj::new(),
-    };
+    let raw = user_json(std::path::Path::new(&paths.clients_file)).unwrap_or_default();
     let mut clients = Vec::new();
     let mut projects = Vec::new();
     clean_group(raw.get("clients"), &mut clients);
@@ -214,12 +216,37 @@ fn load_groups(paths: &Paths) -> (Vec<(String, Vec<String>)>, Vec<(String, Vec<S
     (clients, projects, raw)
 }
 
+/// A fragment ends at a folder boundary: "/work/acme" is not "/work/acme-old".
+fn has_fragment(path: &str, frag: &str, sep: char) -> bool {
+    frag.ends_with(sep)
+        || path.ends_with(frag)
+        || path.contains(&format!("{frag}{sep}"))
+        // a subfolder, in the dashed form too
+        || (sep == '-' && path.contains(&format!("{frag}/")))
+}
+
 /// First group whose fragment appears in the path, also in its dashed form.
 pub fn match_group(groups: &[(String, Vec<String>)], cwd: &str) -> Option<String> {
-    let c = cwd;
+    let windows = cwd.contains('\\') || cwd.as_bytes().get(1) == Some(&b':');
+    // Windows and macOS do not tell folder names apart by case
+    let fold = |s: &str| {
+        let s = s.replace('\\', "/");
+        if windows || cwd.starts_with("/Users/") {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let c = fold(cwd);
     for (name, frags) in groups {
         for f in frags {
-            if !f.is_empty() && (c.contains(f.as_str()) || c.contains(&f.replace('/', "-"))) {
+            let f = fold(f);
+            if !f.is_empty()
+                && (c.contains(&f) && has_fragment(&c, &f, '/')
+                    || !c.contains('/')
+                        && has_fragment(&c, &f.replace('/', "-"), '-')
+                        && c.contains(&f.replace('/', "-")))
+            {
                 return Some(name.clone());
             }
         }
@@ -232,12 +259,33 @@ pub fn client_of(app: &App, cwd: &str) -> String {
 }
 
 pub fn short_path(app: &App, ctx: &Ctx, p: &str) -> String {
-    let p = p.replace(&app.paths.home, "~");
-    if p.starts_with("/tmp/claude-") {
-        ctx.tr(app, "(Claude scratchpad)", "(scratchpad de Claude)")
-            .to_string()
+    let flat = p.replace('\\', "/");
+    let lower = flat.to_lowercase();
+    // Claude's scratch folders: /tmp on Linux, /private/tmp on macOS, the user's Temp on Windows
+    if flat.starts_with("/tmp/claude-")
+        || flat.starts_with("/private/tmp/claude-")
+        || lower.contains("/appdata/local/temp/claude/")
+    {
+        return ctx
+            .tr(app, "(Claude scratchpad)", "(scratchpad de Claude)")
+            .to_string();
+    }
+    let home = app.paths.home.replace('\\', "/");
+    let home = home.trim_end_matches('/');
+    let windows = home.as_bytes().get(1) == Some(&b':');
+    let inside = !home.is_empty()
+        && flat.get(..home.len()).is_some_and(|start| {
+            if windows {
+                start.eq_ignore_ascii_case(home)
+            } else {
+                start == home
+            }
+        })
+        && matches!(flat.as_bytes().get(home.len()), None | Some(b'/'));
+    if inside {
+        format!("~{}", &p[home.len()..])
     } else {
-        p
+        p.to_string()
     }
 }
 
@@ -245,21 +293,32 @@ pub fn short_path(app: &App, ctx: &Ctx, p: &str) -> String {
 pub fn reclassify(con: &rusqlite::Connection, app: &App) -> Result<(), String> {
     let rows = db::q(
         con,
-        "SELECT session, project, COUNT(*) FROM msgs GROUP BY session, project",
+        // by month: going on with a session for another client leaves the months already billed alone
+        "SELECT session || char(31) || substr(day, 1, 7) session, project, COUNT(*) FROM msgs GROUP BY 1, 2",
         &[],
     )?;
     let groups = session_groups(app, &rows);
-    for (sid, (cl, _p)) in groups {
+    // one commit for all the updates; a caller already inside a transaction keeps its own
+    let tx = if con.is_autocommit() {
+        Some(con.unchecked_transaction().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    for (key, (cl, _p)) in groups {
+        let (sid, month) = key.split_once('\u{1f}').unwrap_or((&key, ""));
         for t in ["msgs", "tools", "prompts"] {
             db::exec(
                 con,
                 &format!(
-                    "UPDATE {} SET client=? WHERE session=? AND client IS NOT ?",
+                    "UPDATE {} SET client=? WHERE session=? AND substr(day, 1, 7)=? AND client IS NOT ?",
                     t
                 ),
-                &[db::s(&cl), db::s(&sid), db::s(&cl)],
+                &[db::s(&cl), db::s(sid), db::s(month), db::s(&cl)],
             )?;
         }
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -274,6 +333,8 @@ fn py_key(v: Option<&Value>) -> String {
 
 /// rows: (session, cwd, message count). Each session counts entirely for one client and one project.
 pub fn session_groups(app: &App, rows: &[Obj]) -> Vec<(String, (String, String))> {
+    // read again: the CLI and a server started before an edit must classify the same database alike
+    let (clients, projects_cfg, _) = load_groups(&app.paths);
     let mut per: Vec<(String, Vec<(String, i64)>)> = Vec::new();
     let mut idx = std::collections::HashMap::new();
     for r in rows {
@@ -291,10 +352,12 @@ pub fn session_groups(app: &App, rows: &[Obj]) -> Vec<(String, (String, String))
     }
     let mut out = Vec::new();
     for (sid, cs) in per {
-        let pick = |groups: &[(String, Vec<String>)]| -> Option<String> {
+        // `rest`: what a folder of no group counts for; None leaves it out of the vote
+        let pick = |groups: &[(String, Vec<String>)], rest: Option<&str>| -> Option<String> {
             let mut score: Vec<(String, i64)> = Vec::new();
             for (cwd, n) in &cs {
-                if let Some(g) = match_group(groups, cwd) {
+                let other = rest.filter(|_| !cwd.is_empty()).map(str::to_string);
+                if let Some(g) = match_group(groups, cwd).or(other) {
                     if let Some(pos) = score.iter().position(|(name, _)| *name == g) {
                         score[pos].1 += *n;
                     } else {
@@ -318,8 +381,8 @@ pub fn session_groups(app: &App, rows: &[Obj]) -> Vec<(String, (String, String))
                 top_cwd = cwd;
             }
         }
-        let cl = pick(&app.clients).unwrap_or_else(|| OTHERS.to_string());
-        let pr = pick(&app.projects_cfg).unwrap_or_else(|| short_path(app, &Ctx::new(), top_cwd));
+        let cl = pick(&clients, Some(OTHERS)).unwrap_or_else(|| OTHERS.to_string());
+        let pr = pick(&projects_cfg, None).unwrap_or_else(|| short_path(app, &Ctx::new(), top_cwd));
         out.push((sid, (cl, pr)));
     }
     out
@@ -342,19 +405,32 @@ pub fn days_ago(n: i64) -> String {
 }
 
 impl App {
+    /// Worked out on each call, so a server left running keeps "7 days ago" current.
+    pub fn cut_default(&self) -> String {
+        self.cut_configured.clone().unwrap_or_else(|| days_ago(7))
+    }
+
     pub fn new() -> App {
         let paths = Paths::new();
         let (clients, projects_cfg, cfg_raw) = load_groups(&paths);
-        let cut_cfg = match cfg_raw.get("cut") {
-            Some(v) if py_truthy(v) => py_str_value(v),
-            _ => (crate::timeutil::today_local() - chrono::Duration::days(7))
-                .format("%Y-%m-%d")
-                .to_string(),
-        };
-        let cut_default = tenv("CUT", &cut_cfg);
+        let cut_cfg = cfg_raw
+            .get("cut")
+            .filter(|v| py_truthy(v))
+            .map(py_str_value)
+            .unwrap_or_default();
+        let cut = tenv("CUT", &cut_cfg);
+        let cut_configured = (!cut.is_empty()).then_some(cut).filter(|c| {
+            let ok = crate::timeutil::parse_date(c).is_some();
+            if !ok {
+                warn(&format!(
+                    "cut date \"{c}\" is not YYYY-MM-DD; using 7 days ago"
+                ));
+            }
+            ok
+        });
         let (eur_rate, cur_default, eur_date) = prices::currency_cfg(&paths);
         let lang_default = {
-            let l = tenv("LANG", "en").to_lowercase();
+            let l: String = tenv("LANG", "en").to_lowercase().chars().take(2).collect();
             if l == "es" {
                 "es".to_string()
             } else {
@@ -370,7 +446,7 @@ impl App {
             repo: "Jaferdi/tokenometro".to_string(),
             clients,
             projects_cfg,
-            cut_default,
+            cut_configured,
             eur_rate,
             cur_default,
             eur_date,
@@ -386,14 +462,21 @@ impl App {
             tokens: Mutex::new(Tokens {
                 page: token_hex16(),
                 control: None,
+                session: String::new(),
+                logins: Vec::new(),
             }),
             stop: std::sync::atomic::AtomicBool::new(false),
             quit_sent: AtomicU64::new(0),
+            data_cache: Default::default(),
         }
     }
 
     pub fn client_names(&self) -> Vec<String> {
-        self.clients.iter().map(|(k, _)| k.clone()).collect()
+        load_groups(&self.paths)
+            .0
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     }
 
     pub fn today(&self) -> NaiveDate {
@@ -405,24 +488,4 @@ impl Default for App {
     fn default() -> Self {
         Self::new()
     }
-}
-
-#[allow(dead_code)]
-fn _unused(
-    _: Ordering,
-    _: DateTimeAlias,
-    _: &HashSet<u8>,
-    _: fn(f64, usize) -> f64,
-    _: fn(&Value) -> Option<f64>,
-    _: fn(&str) -> Value,
-) {
-}
-#[allow(dead_code)]
-type DateTimeAlias = chrono::DateTime<chrono::Utc>;
-#[allow(dead_code)]
-fn _more_unused(
-    _: fn(&str) -> String,
-    _: fn(&str) -> Vec<(String, String)>,
-    _: fn(&str) -> String,
-) {
 }

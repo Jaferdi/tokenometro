@@ -172,16 +172,6 @@ pub fn pf_signed(x: f64, n: usize) -> String {
     format!("{:+.1$}", x, n)
 }
 
-/// Python f"{x:+.{n}f}" with runtime precision.
-pub fn pf_plus(x: f64, n: usize) -> String {
-    let s = format!("{:.*}", n, x);
-    if x.is_sign_negative() {
-        s
-    } else {
-        format!("+{}", s)
-    }
-}
-
 /// Python repr() of a float: shortest round-trip text, with `.0` for whole values and scientific
 /// notation below 1e-4 or from 1e16 up.
 pub fn py_float_repr(f: f64) -> String {
@@ -493,7 +483,56 @@ pub fn read_text_strict(path: &std::path::Path) -> Result<String, String> {
 
 pub fn read_json(path: &std::path::Path) -> Result<Value, String> {
     let text = read_text_strict(path)?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    // Windows tools (PowerShell 5.1) write a byte order mark
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
+}
+
+static FILE_ERRORS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A JSON file the user edits by hand. None if it is not there; one that cannot be understood is
+/// also None, and says so in the log and on the dashboard instead of looking empty.
+pub fn user_json(path: &std::path::Path) -> Option<Obj> {
+    let name = path.display().to_string();
+    let read = if path.exists() {
+        match read_json(path) {
+            Ok(Value::Object(m)) => Ok(Some(m)),
+            Ok(_) => Err("not a JSON object".to_string()),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(None)
+    };
+    let mut errors = FILE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    match read {
+        Ok(m) => {
+            errors.remove(&name);
+            m
+        }
+        Err(e) => {
+            if errors.get(&name) != Some(&e) {
+                warn(&format!("{name}: {e}"));
+                errors.insert(name, e);
+            }
+            None
+        }
+    }
+}
+
+/// The files user_json could not read, as (path, reason).
+pub fn file_errors() -> Vec<(String, String)> {
+    FILE_ERRORS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// To the error output (the server's log), ignoring a closed one.
+pub fn warn(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 /// _small_json: our own small file that may not exist yet or be half-written; never an error, an empty dict.
@@ -540,8 +579,8 @@ mod tests {
         assert_eq!(pf(0.125, 2), "0.12");
         assert_eq!(pf_signed(5.0, 0), "+5");
         assert_eq!(pf_signed(-5.0, 0), "-5");
-        assert_eq!(pf_plus(5.0, 0), "+5");
-        assert_eq!(pf_plus(-5.0, 0), "-5");
+        assert_eq!(pf_signed(5.0, 0), "+5");
+        assert_eq!(pf_signed(-5.0, 0), "-5");
     }
 
     #[test]

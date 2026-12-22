@@ -2,7 +2,7 @@
 use crate::obj;
 
 use crate::config::token_hex16;
-use crate::paths::{join, Paths};
+use crate::paths::join;
 use crate::prices::py_float;
 use crate::pyfmt::*;
 use crate::timeutil;
@@ -79,8 +79,8 @@ pub fn label(lang: &str, kind: &str, pct: f64, end: Option<chrono::DateTime<Utc>
 }
 
 pub fn main(args: &[String]) {
-    let paths = Paths::new();
-    let out_path = join(&paths.base, "plan.json");
+    // Paths::new() looks for Claude's folders, which on WSL means walking the Windows disks
+    let out_path = join(&crate::paths::base_dir(), "plan.json");
     let lang_raw = std::env::var("TOKENOMETRO_LANG")
         .ok()
         .filter(|v| !v.is_empty())
@@ -144,15 +144,35 @@ pub fn main(args: &[String]) {
             reset,
         });
     }
-    if !limits.is_empty() {
-        let mut arr: Vec<Value> = Vec::new();
-        for x in &limits {
-            arr.push(obj! {
-                "kind" => val_s(&x.kind),
-                "percentUsed" => x.percent_used.clone(),
-                "resetsAt" => val_s(&x.reset_text),
-            });
+    let stored: Vec<Value> = std::fs::read_to_string(&out_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("limits").and_then(|l| l.as_array()).cloned())
+        .unwrap_or_default();
+    // an idle session still reports what it last saw: within one window usage only grows
+    let mut arr = stored.clone();
+    for x in &limits {
+        let new = obj! {
+            "kind" => val_s(&x.kind),
+            "percentUsed" => x.percent_used.clone(),
+            "resetsAt" => val_s(&x.reset_text),
+        };
+        let Some(i) = arr
+            .iter()
+            .position(|o| o.get("kind").and_then(Value::as_str) == Some(x.kind.as_str()))
+        else {
+            arr.push(new);
+            continue;
+        };
+        let reset = arr[i].get("resetsAt").and_then(Value::as_str).unwrap_or("");
+        let pct = arr[i].get("percentUsed").and_then(py_float).unwrap_or(0.0);
+        let newer_window = x.reset_text.as_str() > reset;
+        if newer_window || (x.reset_text == reset && py_float(&x.percent_used).unwrap_or(0.0) > pct)
+        {
+            arr[i] = new;
         }
+    }
+    if arr != stored {
         let at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -172,7 +192,6 @@ pub fn main(args: &[String]) {
                         .mode(0o600)
                         .open(&tmp)?;
                     f.write_all(text.as_bytes())?;
-                    f.sync_all()?;
                 }
                 #[cfg(not(unix))]
                 {
@@ -181,7 +200,6 @@ pub fn main(args: &[String]) {
                         .create_new(true)
                         .open(&tmp)?;
                     f.write_all(text.as_bytes())?;
-                    f.sync_all()?;
                 }
                 Ok(())
             };

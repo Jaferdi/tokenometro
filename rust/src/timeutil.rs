@@ -96,6 +96,11 @@ fn windows_tz() -> Option<FixedOffset> {
     while i < b.len() && b[i].is_ascii_alphabetic() {
         i += 1;
     }
+    // an IANA name is not an offset the C rules understand: the system zone is the right one
+    let has_offset = i < b.len() && (b[i] == b'+' || b[i] == b'-' || b[i].is_ascii_digit());
+    if !has_offset && !matches!(tz.as_str(), "UTC" | "GMT") {
+        return None;
+    }
     let mut west_minutes: i32 = 0;
     if i < b.len() && (b[i] == b'+' || b[i] == b'-' || b[i].is_ascii_digit()) {
         let mut sign = 1i32;
