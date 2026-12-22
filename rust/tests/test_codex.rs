@@ -125,7 +125,7 @@ fn rows(app: &App, sql: &str) -> Value {
 }
 
 fn by_src(app: &App, days: i64, src: &str) -> Obj {
-    data_by(app, &Ctx::new(), days, ALL, &app.cut_default, src).unwrap()
+    data_by(app, &Ctx::new(), days, ALL, &app.cut_default(), src).unwrap()
 }
 
 fn card_ids(r: &Obj) -> Vec<String> {
@@ -573,7 +573,7 @@ fn a_database_from_before_codex_is_migrated() {
     ingest(&app).unwrap();
     let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
     raw.execute_batch(
-        "DROP INDEX i_msgs_src; ALTER TABLE msgs DROP COLUMN src; ALTER TABLE tools DROP COLUMN src;
+        "DROP INDEX IF EXISTS i_msgs_src; ALTER TABLE msgs DROP COLUMN src; ALTER TABLE tools DROP COLUMN src;
          ALTER TABLE prompts DROP COLUMN src; DROP TABLE codex_files;",
     )
     .unwrap();

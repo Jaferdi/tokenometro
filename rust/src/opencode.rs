@@ -91,6 +91,17 @@ fn signature(path: &str) -> Value {
             .unwrap_or((0, 0));
         out.extend([ms, size]);
     }
+    // two writes close together can leave date and size as they were; SQLite counts each one in the
+    // header (without a WAL, where the -wal file is what changes)
+    let mut header = [0u8; 28];
+    if std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok()
+    {
+        out.push(u64::from(u32::from_be_bytes([
+            header[24], header[25], header[26], header[27],
+        ])));
+    }
     json!(out)
 }
 
@@ -253,7 +264,7 @@ fn tool(con: &Connection, m: &Msg, part: &Obj) -> Result<bool, String> {
 fn compact(con: &Connection, m: &Msg) -> Result<(), String> {
     db::exec(
         con,
-        "INSERT OR IGNORE INTO compacts VALUES(?,?,?)",
+        "INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)",
         &[db::s(&m.id), db::s(&m.day), db::s(&m.session)],
     )
     .map(|_| ())

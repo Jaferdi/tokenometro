@@ -86,7 +86,53 @@ pub fn env_or(name: &str, default: &str) -> String {
 
 /// _env(name, default): reads TOKENOMETRO_<name>.
 pub fn tenv(name: &str, default: &str) -> String {
-    env_or(&format!("TOKENOMETRO_{}", name), default)
+    let full = format!("TOKENOMETRO_{}", name);
+    let env = env_or(&full, "");
+    if !env.is_empty() {
+        return env;
+    }
+    let kept = KEPT_OPTIONS
+        .contains(&name)
+        .then(|| saved_options(&base_dir()).remove(&full))
+        .flatten();
+    kept.unwrap_or_else(|| default.to_string())
+}
+
+const KEPT_OPTIONS: [&str; 5] = ["UPDATE_CHECK", "PRICE_REFRESH", "COST_WARN", "LANG", "CUT"];
+
+fn saved_options(dir: &str) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(join(dir, "options.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Keep in `dir` the options present in this environment: the hook that starts the server may not have them.
+pub fn save_options(dir: &str) -> std::io::Result<()> {
+    let mut all = saved_options(dir);
+    let before = all.clone();
+    for name in KEPT_OPTIONS {
+        let full = format!("TOKENOMETRO_{name}");
+        let value = env_or(&full, "");
+        if !value.is_empty() {
+            all.insert(full, value);
+        }
+    }
+    if all == before {
+        return Ok(());
+    }
+    std::fs::write(join(dir, "options.json"), serde_json::to_string(&all)?)
+}
+
+/// Left by install in a folder chosen with TOKENOMETRO_HOME: the program in it knows it lives there.
+pub const HOME_MARKER: &str = ".home";
+
+pub fn marked_home() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join(HOME_MARKER)
+        .is_file()
+        .then(|| dir.to_string_lossy().into_owned())
 }
 
 pub fn base_dir() -> String {
@@ -95,8 +141,17 @@ pub fn base_dir() -> String {
             return v;
         }
     }
+    if let Some(dir) = marked_home() {
+        return dir;
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(p) = exe.parent() {
+            // run from the download folder after installing: the same database and prices
+            let installed = data_dir();
+            let name = exe.file_name().unwrap_or_default();
+            if Path::new(&installed).join(name).is_file() {
+                return installed;
+            }
             return p.to_string_lossy().into_owned();
         }
     }
@@ -128,6 +183,7 @@ pub struct Paths {
     pub plan_file: String,
     pub sub_meter_glob: String,
     pub reports: String,
+    pub settings: String,
 }
 
 pub fn windows_dirs_from_wsl(home: &str, root: &str) -> Vec<String> {
@@ -200,7 +256,7 @@ pub fn opencode_agents(home: &str) -> String {
     join3(&config, "opencode", "AGENTS.md")
 }
 
-pub fn claude_dirs(home: &str) -> Vec<String> {
+fn candidate_claude_dirs(home: &str) -> Vec<String> {
     let env = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
     let explicit: Vec<String> = env
         .split(',')
@@ -208,13 +264,17 @@ pub fn claude_dirs(home: &str) -> Vec<String> {
         .filter(|p| !p.is_empty())
         .map(|p| expanduser(p, home))
         .collect();
-    let mut dirs = if !explicit.is_empty() {
-        explicit
-    } else {
-        let mut d = vec![join(home, ".config/claude"), join(home, ".claude")];
-        d.extend(windows_dirs_from_wsl(home, "/mnt"));
-        d
-    };
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    let mut d = vec![join(home, ".config/claude"), join(home, ".claude")];
+    d.extend(windows_dirs_from_wsl(home, "/mnt"));
+    d
+}
+
+/// The folders in use now: those with transcripts, or the last default when none has any yet.
+pub fn claude_dirs(home: &str) -> Vec<String> {
+    let mut dirs = candidate_claude_dirs(home);
     let with_projects: Vec<String> = dirs
         .iter()
         .filter(|d| is_dir(&join(d, "projects")))
@@ -228,6 +288,19 @@ pub fn claude_dirs(home: &str) -> Vec<String> {
     dirs
 }
 
+/// The settings.json Claude Code reads, the one we edit: CLAUDE_CONFIG_DIR or ~/.claude.
+/// ~/.config/claude is only read for transcripts.
+pub fn settings_file(home: &str) -> String {
+    let env = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+    let first = env.split(',').next().unwrap_or("").trim();
+    let base = if first.is_empty() {
+        join(home, ".claude")
+    } else {
+        expanduser(first, home)
+    };
+    join(&base, "settings.json")
+}
+
 impl Paths {
     pub fn new() -> Paths {
         let home = home_dir();
@@ -237,9 +310,17 @@ impl Paths {
             .iter()
             .find(|d| is_file(&join(d, "settings.json")))
             .cloned()
+            .or_else(|| {
+                // inside WSL its own folder wins over the Windows one, even before its first session
+                let own = join(&home, ".claude");
+                (is_dir(&own) && !windows_dirs_from_wsl(&home, "/mnt").is_empty()).then_some(own)
+            })
             .unwrap_or_else(|| cd[0].clone());
-        let projects_dirs: Vec<String> = cd.iter().map(|d| join(d, "projects")).collect();
-        let projects = projects_dirs[0].clone();
+        let projects = join(&cd[0], "projects");
+        let projects_dirs: Vec<String> = candidate_claude_dirs(&home)
+            .iter()
+            .map(|d| join(d, "projects"))
+            .collect();
         let codex = codex_homes(&home);
         let j = |f: &str| join(&base, f);
         let plan_file = j("plan.json");
@@ -253,6 +334,7 @@ impl Paths {
             update_file: j("update.json"),
             litellm_file: j("prices.litellm.json"),
             reports: join(&claude_home, "reports"),
+            settings: settings_file(&home),
             plan_file,
             sub_meter_glob,
             projects,
@@ -272,6 +354,38 @@ impl Paths {
             claude_dirs: cd,
             base,
             home,
+        }
+    }
+}
+
+impl Paths {
+    /// Transcript folders of every installation seen so far: a second CLAUDE_CONFIG_DIR is not in the
+    /// environment of the server another one started.
+    pub fn every_projects_dir(&self) -> Vec<String> {
+        let mut all = self.projects_dirs.clone();
+        let stored: Vec<String> = std::fs::read_to_string(join(&self.base, "claude_dirs.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for d in stored {
+            if !all.contains(&d) && is_dir(&d) {
+                all.push(d);
+            }
+        }
+        all
+    }
+
+    pub fn remember_projects_dirs(&self) {
+        let found: Vec<String> = self
+            .every_projects_dir()
+            .into_iter()
+            .filter(|d| is_dir(d))
+            .collect();
+        let file = join(&self.base, "claude_dirs.json");
+        let text = serde_json::to_string(&found).unwrap_or_default();
+        if !found.is_empty() && std::fs::read_to_string(&file).ok().as_deref() != Some(&text) {
+            let _ = std::fs::create_dir_all(&self.base);
+            let _ = std::fs::write(&file, text);
         }
     }
 }

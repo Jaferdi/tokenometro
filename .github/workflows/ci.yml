@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main, develop, feature/rust]
   pull_request:
@@ -21,16 +22,15 @@ jobs:
         shell: bash
         working-directory: rust
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Toolchain of rust-toolchain.toml
+        run: rustup show
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test
+        run: cargo test --locked
       - name: Dashboard script syntax
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -44,11 +44,22 @@ jobs:
           JS
           node --check "$RUNNER_TEMP/page.js"
 
+  msrv:
+    name: Builds with the declared minimum Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check
+        working-directory: rust
+        run: |
+          rustup toolchain install 1.89 --profile minimal
+          cargo +1.89 check --locked --all-targets
+
   prices:
     name: prices.json is valid
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           node - <<'JS'
           const assert = require('assert');
@@ -56,6 +67,9 @@ jobs:
           const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
           const fields = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
           assert(isObject(p) && '_default' in p && isObject(p._currency));
+          // the current models must have their own price: offline, a missing one is billed as _default
+          for (const m of ['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'])
+            assert(isObject(p[m]), `no price for ${m}`);
           for (const [name, v] of Object.entries(p)) {
             if (name.startsWith('_') && name !== '_default') continue;
             assert(isObject(v), name);
@@ -74,11 +88,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build
         working-directory: rust
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Stage the release files
         run: |
           mkdir stage
@@ -86,69 +99,4 @@ jobs:
           rm -f stage/*.d stage/*.pdb
           cp prices.json LICENSE README.md README.es.md clients.example.json stage/
       - name: Install, start, report and uninstall in a throwaway home
-        env:
-          TOKENOMETRO_PORT: "7999"
-          TOKENOMETRO_UPDATE_CHECK: "0"
-          TOKENOMETRO_PRICE_REFRESH: "0"
-        run: |
-          set -euo pipefail
-          HOME="$RUNNER_TEMP/home"
-          export HOME USERPROFILE="$HOME" LOCALAPPDATA="$HOME/AppData"
-          mkdir -p "$HOME/.claude/projects" "$LOCALAPPDATA"
-          SETTINGS="$HOME/.claude/settings.json"
-          if [ "$RUNNER_OS" = "Windows" ]; then SETTINGS="$(cygpath -u "$SETTINGS")"; fi
-          cat > "$SETTINGS" <<'JSON'
-          {"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo other"}]}]},"statusLine":{"type":"command","command":"other-status"},"theme":"dark"}
-          JSON
-          BIN="$PWD/stage/tokenometro"
-          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
-          TOKENOMETRO_NO_START=1 "$BIN" install
-          check_settings() {
-            node - "$SETTINGS" "$1" <<'JS'
-          const fs = require('fs');
-          const s = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          const cmds = [];
-          for (const e of (s.hooks && s.hooks.SessionStart) || []) for (const h of e.hooks || []) cmds.push(h.command || '');
-          const ours = cmds.filter(c => /tokenometro(\.exe)?["']?\s+start(\s|$)/.test(c));
-          if (process.argv[3] === 'installed') {
-            if (ours.length !== 1) { console.error('expected our hook once, got:', cmds); process.exit(1); }
-            if (!cmds.includes('echo other')) { console.error('foreign hook lost:', cmds); process.exit(1); }
-            if (!s.statusLine || s.statusLine.command !== 'other-status') { console.error('foreign statusLine changed'); process.exit(1); }
-          } else {
-            if (ours.length !== 0) { console.error('our hook was left behind:', cmds); process.exit(1); }
-            if (!cmds.includes('echo other')) { console.error('foreign hook lost:', cmds); process.exit(1); }
-            if (!s.statusLine || s.statusLine.command !== 'other-status') { console.error('foreign statusLine changed'); process.exit(1); }
-          }
-          JS
-          }
-          check_settings installed
-          TOKENOMETRO_NO_START=1 "$BIN" install
-          check_settings installed
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            DEST="$(cygpath -u "$LOCALAPPDATA")/tokenometro"
-          else
-            DEST="$HOME/.local/share/tokenometro"
-          fi
-          EXE="$DEST/tokenometro"
-          if [ -f "$EXE.exe" ]; then EXE="$EXE.exe"; fi
-          trap '"$EXE" uninstall >/dev/null 2>&1 || true' EXIT
-          "$EXE" start
-          code=000
-          for ((i = 0; i < 50; i++)); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7999/api/data" || true)
-            [ "$code" = "200" ] && break
-            sleep 0.2
-          done
-          if [ "$code" != "200" ]; then
-            echo "/api/data answered $code"
-            cat "$DEST/tracker.log" || true
-            exit 1
-          fi
-          "$EXE" report > /dev/null
-          "$EXE" uninstall
-          if curl -s -o /dev/null "http://127.0.0.1:7999/health"; then
-            echo "uninstall did not stop the server"
-            exit 1
-          fi
-          check_settings removed
-          trap - EXIT
+        run: bash .github/scripts/smoke.sh stage

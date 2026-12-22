@@ -4,11 +4,11 @@ use crate::obj;
 use crate::config::{short_path, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::data::{branches, fixed_cost, fmt_tok, recs_file_path};
 use crate::db::{self, s, SqlArg};
-use crate::paths::{self, join};
-use crate::prices::{cost_expr, cost_terms, currency_cfg, load_prices, unpriced_indices};
+use crate::paths::join;
+use crate::prices::{cost_expr_for, cost_terms_for, currency_cfg, load_prices, unpriced_indices};
 use crate::pyfmt::*;
 use crate::recs::{self, benchmark_text, Rec};
-use crate::timeutil::{self, iso_week, parse_date, weekday_mon0};
+use crate::timeutil::{self, iso_week, weekday_mon0};
 use chrono::{Duration, NaiveDate};
 use serde_json::Value;
 use std::path::Path;
@@ -16,11 +16,14 @@ use std::path::Path;
 /// A session title comes from a prompt: never let Excel or Sheets run it as a formula.
 pub fn _cell(v: &Value) -> Value {
     if let Value::String(x) = v {
+        // some spreadsheets split on `;` and tabs too, and the second half could be a formula
+        let x = &x.replace([';', '\t'], ",");
         if let Some(c) = x.chars().next() {
-            if ['=', '+', '-', '@', '\t', '\r'].contains(&c) {
+            if ['=', '+', '-', '@', '\r'].contains(&c) {
                 return val_s(&format!("'{}", x));
             }
         }
+        return val_s(x);
     }
     v.clone()
 }
@@ -48,6 +51,43 @@ fn csv_row(fields: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     out.push_str("\r\n");
+    out
+}
+
+/// Our CSV rewritten with `;` between fields and a decimal comma.
+pub fn csv_for_spanish_excel(text: &str) -> String {
+    let (mut out, mut field, mut quoted) = (String::new(), String::new(), false);
+    let flush = |out: &mut String, field: &mut String| {
+        let number = field
+            .split_once('.')
+            .is_some_and(|(a, b)| a.parse::<i64>().is_ok() && b.parse::<u64>().is_ok());
+        if number {
+            out.push_str(&field.replace('.', ","));
+        } else if field.contains(';') && !field.starts_with('"') {
+            out.push_str(&format!("\"{field}\""));
+        } else {
+            out.push_str(field);
+        }
+        field.clear();
+    };
+    for ch in text.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                field.push(ch);
+            }
+            ',' if !quoted => {
+                flush(&mut out, &mut field);
+                out.push(';');
+            }
+            '\r' | '\n' if !quoted => {
+                flush(&mut out, &mut field);
+                out.push(ch);
+            }
+            _ => field.push(ch),
+        }
+    }
+    flush(&mut out, &mut field);
     out
 }
 
@@ -91,7 +131,7 @@ pub fn report_by(
 ) -> Result<String, String> {
     let con = db::connect(app)?;
     let prices = load_prices(&app.paths);
-    let c_expr = cost_expr(&prices);
+    let c_expr = cost_expr_for(&prices, &db::models(&con)?);
     let mut w = "substr(m.day,1,7) = ?".to_string();
     // the first month is for the messages subquery, the second for the WHERE
     let mut args: Vec<SqlArg> = vec![s(month), s(month)];
@@ -105,8 +145,9 @@ pub fn report_by(
         args.push(s(src));
     }
     let (rows, head): (Vec<Obj>, Vec<&str>) = if by == "client" {
+        args.insert(1, s(month));
         let sql = format!(
-            "SELECT m.client, COUNT(DISTINCT m.session) sessions, (SELECT COUNT(*) FROM prompts p WHERE substr(p.day,1,7)=? AND p.client=m.client{}) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost FROM msgs m WHERE {} GROUP BY m.client ORDER BY cost DESC",
+            "SELECT m.client, COUNT(DISTINCT m.session) sessions, (SELECT COUNT(*) FROM prompts p WHERE substr(p.day,1,7)=? AND p.client=m.client AND p.session IN (SELECT session FROM msgs WHERE substr(day,1,7)=?){}) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost FROM msgs m WHERE {} GROUP BY m.client ORDER BY cost DESC",
             if one_agent { " AND p.src=m.src" } else { "" },
             c_expr,
             w
@@ -118,7 +159,24 @@ pub fn report_by(
             "SELECT m.client, MIN(m.day) date, m.session, COALESCE(t.title,'') title, MIN(m.project) project, COALESCE(MAX(m.branch),'') branch, GROUP_CONCAT(DISTINCT m.model) models, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND substr(p.day,1,7)=?) messages, SUM(m.inp) input, SUM(m.cw5+m.cw1h) cache_write, SUM(m.cr) cache_read, SUM(m.out) output, SUM({}) cost, MIN(m.src) agent FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY m.client, date",
             c_expr, w
         );
-        let rows = db::q(&con, &sql, &args)?;
+        let mut rows = db::q(&con, &sql, &args)?;
+        // the branch and folder most used that month, not the last in alphabetical order
+        for r in &mut rows {
+            let sid = str_of(r, "session");
+            for column in ["project", "branch"] {
+                let top = db::q(
+                    &con,
+                    &format!(
+                        "SELECT {column} v FROM msgs WHERE session=? AND substr(day,1,7)=? AND \
+                         COALESCE({column},'')<>'' GROUP BY {column} ORDER BY COUNT(*) DESC, v LIMIT 1"
+                    ),
+                    &[s(&sid), s(month)],
+                )?;
+                if let Some(v) = top.first().and_then(|t| t.get("v")) {
+                    r.insert(column.to_string(), v.clone());
+                }
+            }
+        }
         (
             rows,
             vec![
@@ -147,6 +205,7 @@ pub fn report_by(
                 r.insert("project".to_string(), val_s(&short_path(app, ctx, &p)));
             }
             let cost_popped = r.remove("cost");
+            let raw_cost = cost_popped.as_ref().and_then(num_f).unwrap_or(0.0);
             let cost_usd = if cost_popped.as_ref().map(py_truthy).unwrap_or(false) {
                 let c = cost_popped.as_ref().and_then(num_f).unwrap_or(0.0);
                 val_f(round_n(c, 4))
@@ -155,8 +214,7 @@ pub fn report_by(
             };
             r.insert("cost_usd".to_string(), cost_usd.clone());
             if eur {
-                let cu = num_f(&cost_usd).unwrap_or(0.0);
-                r.insert("cost_eur".to_string(), val_f(round_n(cu * rate, 4)));
+                r.insert("cost_eur".to_string(), val_f(round_n(raw_cost * rate, 4)));
             }
             for k in ["input", "cache_write", "cache_read", "output"] {
                 if let Some(v) = r.remove(k) {
@@ -257,8 +315,8 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
     let prev = monday - Duration::days(7);
     let con = db::connect(app)?;
     let prices = load_prices(&app.paths);
-    let c_expr = cost_expr(&prices);
-    let terms = cost_terms(&prices);
+    let c_expr = cost_expr_for(&prices, &db::models(&con)?);
+    let terms = cost_terms_for(&prices, &db::models(&con)?);
     let mut t = Obj::new();
     for (k, v) in terms {
         t.insert(k, val_s(&v));
@@ -298,6 +356,7 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
         &a,
     )?;
     let mut br = branches(&con, ctx, app, w, &a, &c_expr)?;
+    br.retain(|r| !r.contains_key("none"));
     br.truncate(5);
     // measured on Claude's captured requests; other agents would skew the average, as in the dashboard
     let wc = format!("{} AND src = 'claude'", w);
@@ -341,6 +400,16 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
         ),
         &a,
     )?;
+    // the id means nothing to a reader; the title is the one of the last snapshot that has it
+    let titles: std::collections::HashMap<String, String> = db::q(
+        &con,
+        "SELECT id, title FROM recs_hist WHERE title IS NOT NULL AND title <> '' ORDER BY day",
+        &[],
+    )?
+    .iter()
+    .map(|r| (str_of(r, "id"), str_of(r, "title")))
+    .collect();
+    let title_of = |id: &str| titles.get(id).cloned().unwrap_or_else(|| id.to_string());
     let changed: Vec<(String, Obj)> = st
         .iter()
         .filter(|(_, v)| {
@@ -350,12 +419,16 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
         .collect();
     let mut bench: Vec<(String, Obj)> = Vec::new();
     for (rid, rows) in &rh {
-        if rows
-            .last()
-            .map(|r| r.1 == "warn" || r.1 == "ok")
-            .unwrap_or(false)
+        // these cards measure their own unit: comparing their dollars would contradict the panel
+        if rows.last().is_some_and(|r| r.0 >= monday_iso)
+            && rid != "gaps"
+            && rid != "reads"
+            && rows
+                .last()
+                .map(|r| r.1 == "warn" || r.1 == "ok")
+                .unwrap_or(false)
         {
-            if let Some(bm) = recs::_bench_rows(rows, None) {
+            if let Some(bm) = recs::_bench_rows(rows, None, &recs::daily_turns(&con)?) {
                 bench.push((rid.clone(), bm));
             }
         }
@@ -511,6 +584,11 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
                 .unwrap_or_else(|| {
                     take_chars(&py_str_value(r.get("session").unwrap_or(&Value::Null)), 8)
                 });
+            // one line and no Markdown of its own: the title comes from a prompt
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = ["\\", "`", "*", "_", "[", "]", "<", "#", "|"]
+                .iter()
+                .fold(title, |t, c| t.replace(c, &format!("\\{c}")));
             let project = r
                 .get("project")
                 .filter(|v| py_truthy(v))
@@ -602,7 +680,7 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
             let a = v.get("after").map(py_str_value).unwrap_or_default();
             let an = names(&a);
             let a_disp = if an.is_empty() { a } else { an.to_string() };
-            l.push(format!("- {}: {} → {}", rid, b, a_disp));
+            l.push(format!("- {}: {} → {}", title_of(rid), b, a_disp));
         }
         l.push(String::new());
     }
@@ -617,7 +695,11 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
         );
         l.push(String::new());
         for (rid, bm) in &bench {
-            l.push(format!("- {}: {}", rid, benchmark_text(ctx, app, bm)));
+            l.push(format!(
+                "- {}: {}",
+                title_of(rid),
+                benchmark_text(ctx, app, bm)
+            ));
         }
         l.push(String::new());
     }
@@ -677,10 +759,29 @@ pub(crate) fn write_private(path: &str, bytes: &[u8]) -> Result<(), String> {
 
 /// Last week's summary, once: written on the first run after the week ends, never rewritten.
 pub fn write_digest(app: &App, monday: Option<NaiveDate>) -> Result<String, String> {
-    let monday = monday.unwrap_or_else(|| {
-        let today = timeutil::today_local();
-        today - Duration::days(weekday_mon0(today) + 7)
-    });
+    // with no week asked for: the last closed one that has work, so an absence does not lose it
+    let monday = match monday {
+        Some(m) => m,
+        None => {
+            let today = timeutil::today_local();
+            let this_week = today - Duration::days(weekday_mon0(today));
+            let con = db::connect(app)?;
+            let last = db::q(
+                &con,
+                "SELECT MAX(day) d FROM msgs WHERE day < ?",
+                &[s(&this_week.format("%Y-%m-%d").to_string())],
+            )?;
+            let day = last
+                .first()
+                .and_then(|r| r.get("d"))
+                .and_then(Value::as_str)
+                .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+            let Some(day) = day else {
+                return Ok(String::new());
+            };
+            day - Duration::days(weekday_mon0(day))
+        }
+    };
     let path = digest_path(app, monday);
     if Path::new(&path).exists() {
         return Ok(path);
@@ -705,6 +806,16 @@ pub fn write_recs_file(app: &App, ctx: &Ctx, recs: &[Rec], kpi: &Obj) -> Result<
             _ => ctx.tr(app, "Informational", "Informativa"),
         }
     };
+    // dismissed and still-under-study cards are not things to do
+    let recs: Vec<&Rec> = recs
+        .iter()
+        .filter(|x| {
+            !matches!(
+                x.get("stage").and_then(|v| v.as_str()),
+                Some("dismissed" | "study")
+            )
+        })
+        .collect();
     let now = timeutil::now_local();
     let today = now.format("%Y-%m-%d").to_string();
     let hm = now.format("%H:%M").to_string();
@@ -818,14 +929,37 @@ pub fn write_recs_file(app: &App, ctx: &Ctx, recs: &[Rec], kpi: &Obj) -> Result<
     let tmp = format!("{}.tmp", path);
     write_private(&tmp, text_newlines(&lines.join("\n")).as_bytes())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    prune_recs_files(&app.paths.reports, 14);
     Ok(())
+}
+
+fn prune_recs_files(dir: &str, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut ours: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let day = name
+                .strip_prefix("improvements-")
+                .or_else(|| name.strip_prefix("mejoras-"))?
+                .strip_suffix(".md")?;
+            NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+            Some((day.to_string(), e.path()))
+        })
+        .collect();
+    ours.sort();
+    for (_, old) in ours.iter().rev().skip(keep) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 /// Daily snapshot of the recommendations (7 days, all clients): what lets you see whether they improve.
 pub fn snapshot_recs(app: &App) -> Result<(), String> {
     let mut ctx = Ctx::new();
     ctx.set_lang(&app.lang_default, app);
-    let r = crate::data::data(app, &ctx, 7, ALL, &app.cut_default)?;
+    let r = crate::data::data(app, &ctx, 7, ALL, &app.cut_default())?;
     let recs_vals = r
         .get("recs")
         .and_then(|v| v.as_array())
@@ -844,13 +978,14 @@ pub fn snapshot_recs(app: &App) -> Result<(), String> {
         let metric = x.get("metric").cloned().unwrap_or(Value::Null);
         db::exec(
             &con,
-            "INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric) VALUES(?,?,?,?,?)",
+            "INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric, title) VALUES(?,?,?,?,?,?)",
             &[
                 s(&day),
                 s(&id),
                 s(&status),
                 db::from_json(&impact),
                 db::from_json(&metric),
+                s(&str_of(x, "title")),
             ],
         )?;
     }
@@ -863,10 +998,4 @@ pub fn snapshot_recs(app: &App) -> Result<(), String> {
     write_recs_file(app, &ctx, &recs, &kpi)?;
     recs::auto_apply(app, &ctx, Some(&recs))?;
     Ok(())
-}
-
-#[allow(dead_code)]
-fn _unused_imports(_: fn(&str) -> Option<NaiveDate>, _: fn() -> bool) {
-    let _ = parse_date;
-    let _ = paths::sep();
 }

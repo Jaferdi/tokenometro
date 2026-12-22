@@ -25,7 +25,7 @@ fn fullmatch(pat: &str, s: &str) -> bool {
     static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, regex::Regex>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock().unwrap();
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     let re = map
         .entry(pat.to_string())
         .or_insert_with(|| regex::Regex::new(&format!(r"\A(?:{})\z", pat)).expect("regex"));
@@ -41,6 +41,81 @@ fn opt<'a>(args: &'a [String], k: &str, default: &'a str) -> &'a str {
     default
 }
 
+// a typo must not silently give another period or an empty report
+fn report_args(cmd: &str, rest: Vec<String>) -> Result<Option<Vec<String>>, String> {
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(None);
+    }
+    let date = if cmd == "report" {
+        "[0-9]{4}-(0[1-9]|1[0-2])"
+    } else {
+        "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    };
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--json" => {}
+            "--cur" | "--agent" | "--by" | "--client" if cmd == "report" => {
+                let value = words.next().map(String::as_str).unwrap_or_default();
+                let ok = match word.as_str() {
+                    "--by" => matches!(value, "session" | "client"),
+                    "--cur" => matches!(value.to_uppercase().as_str(), "USD" | "EUR"),
+                    "--client" => {
+                        value == ALL
+                            || value == tokenometro::config::OTHERS
+                            || App::new().client_names().iter().any(|c| c == value)
+                    }
+                    _ => !value.is_empty(),
+                };
+                if !ok {
+                    return Err(format!("{word} does not take \"{value}\""));
+                }
+            }
+            w if fullmatch(date, w) => {}
+            _ => return Err(format!("unknown argument for {cmd}: {word}")),
+        }
+    }
+    Ok(Some(rest))
+}
+
+/// Checked before anything runs: None asks for the usage. The commands that change something refuse
+/// what they do not know (the hooks' `start` and `statusline` stay lenient).
+fn cli_args(cmd: &str, rest: Vec<String>) -> Result<Option<Vec<String>>, String> {
+    if cmd == "report" || cmd == "digest" {
+        return report_args(cmd, rest);
+    }
+    let allowed: &[&str] = match cmd {
+        "install" => &["--statusline"],
+        "uninstall" | "restart" | "open" => &[],
+        _ => return Ok(Some(rest)),
+    };
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut words = rest.into_iter();
+    while let Some(word) = words.next() {
+        let port = match word.split_once('=') {
+            Some(("--port", value)) => Some(value.to_string()),
+            _ if word == "--port" => Some(words.next().unwrap_or_default()),
+            _ => None,
+        };
+        match port {
+            Some(p) if tokenometro::start::valid_port(&p) => {
+                out.extend(["--port".to_string(), p]);
+            }
+            Some(p) => {
+                return Err(format!(
+                    "--port needs a number from 1 to 65535, not \"{p}\""
+                ))
+            }
+            None if allowed.contains(&word.as_str()) => out.push(word),
+            None => return Err(format!("unknown argument for {cmd}: {word}")),
+        }
+    }
+    Ok(Some(out))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
@@ -50,8 +125,11 @@ fn main() {
         let code = tokenometro::install::run(&[]);
         if code == 0 {
             hide_own_console();
-            let port = tokenometro::start::port_from(&[]);
-            open_browser(&format!("http://127.0.0.1:{}", port));
+            let port = tokenometro::start::remembered_port(&[]);
+            match tokenometro::start::dashboard_url(&port, &App::new().paths.control) {
+                Ok(url) => open_browser(&url),
+                Err(e) => println!("{e}"),
+            }
         } else {
             println!("\nPress Enter to close this window.");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -64,7 +142,21 @@ fn main() {
     } else {
         Vec::new()
     };
+    let rest = match cli_args(cmd, rest) {
+        Ok(Some(rest)) => rest,
+        Ok(None) => {
+            println!("{}", USAGE);
+            return;
+        }
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     match cmd {
+        "version" | "--version" | "-V" => {
+            println!("tokenometro {}", env!("CARGO_PKG_VERSION"));
+        }
         "help" | "-h" | "--help" => {
             println!("{}", USAGE);
         }
@@ -80,7 +172,7 @@ fn main() {
             };
             let elapsed = t0.elapsed().as_secs_f64();
             let ctx = Ctx::new();
-            let r = match tokenometro::data::data(&app, &ctx, 7, ALL, &app.cut_default) {
+            let r = match tokenometro::data::data(&app, &ctx, 7, ALL, &app.cut_default()) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("{}", e);
@@ -190,8 +282,18 @@ fn main() {
                 src,
             ) {
                 Ok(text) => {
-                    let _ = std::io::stdout().write_all(text.as_bytes());
-                    let _ = std::io::stdout().flush();
+                    // a closed pipe (| head) is a normal end; anything else lost the report
+                    let out = std::io::stdout();
+                    let written = out
+                        .lock()
+                        .write_all(text.as_bytes())
+                        .and_then(|_| out.lock().flush());
+                    if let Err(e) = written {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            eprintln!("Could not write the output: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("{}", e);
@@ -229,8 +331,18 @@ fn main() {
                 rest.iter().any(|x| x == "--json"),
             ) {
                 Ok(text) => {
-                    let _ = std::io::stdout().write_all(text.as_bytes());
-                    let _ = std::io::stdout().flush();
+                    // a closed pipe (| head) is a normal end; anything else lost the report
+                    let out = std::io::stdout();
+                    let written = out
+                        .lock()
+                        .write_all(text.as_bytes())
+                        .and_then(|_| out.lock().flush());
+                    if let Err(e) = written {
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            eprintln!("Could not write the output: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("{}", e);
@@ -263,7 +375,7 @@ fn main() {
         "restart" => {
             let mut a = vec!["--restart".to_string()];
             a.extend(rest.iter().cloned());
-            let code = tokenometro::start::run_cli(&a, Some(tokenometro::paths::data_dir()));
+            let code = tokenometro::start::run_cli(&a, Some(tokenometro::start::data_dir()));
             std::process::exit(code);
         }
         "demo" => {
@@ -279,14 +391,22 @@ fn main() {
             }
         }
         "open" => {
-            let port = tokenometro::start::port_from(&rest);
+            let port = tokenometro::start::remembered_port(&rest);
             let url = format!("http://127.0.0.1:{}", port);
             if !tokenometro::start::listening(&port) {
                 println!("Tokenometro is not running on {}. Start it with: tokenometro restart (or open Claude Code)", url);
                 std::process::exit(1);
             }
-            open_browser(&url);
-            println!("{}", url);
+            match tokenometro::start::dashboard_url(&port, &App::new().paths.control) {
+                Ok(url) => {
+                    open_browser(&url);
+                    println!("{}", url);
+                }
+                Err(e) => {
+                    println!("{e}");
+                    std::process::exit(1);
+                }
+            }
         }
         _ => {
             println!("{}", USAGE);
@@ -324,7 +444,8 @@ fn open_browser(url: &str) {
     use std::process::{Command, Stdio};
     #[cfg(windows)]
     {
-        let _ = Command::new("cmd")
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let _ = Command::new(format!(r"{system}\System32\cmd.exe"))
             .args(["/C", "start", "", url])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

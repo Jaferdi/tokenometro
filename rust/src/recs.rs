@@ -4,8 +4,8 @@ use crate::obj;
 use crate::config::{App, Ctx, OTHERS};
 use crate::data::fmt_tok;
 use crate::db::{self, f, s, seen_since, SqlArg};
-use crate::ingest::agent_meta;
-use crate::prices::{price_f, price_of};
+use crate::ingest::known_agent_meta;
+use crate::prices::{price_f, price_of, qualify};
 use crate::pyfmt::*;
 use crate::settings::{self, apply_items, in_apply};
 use crate::timeutil::{self, local, parse_date, total_seconds};
@@ -111,7 +111,36 @@ pub fn benchmark_text(ctx: &Ctx, app: &App, bm: &Obj) -> String {
     }
     let verdict = bm.get("verdict").map(py_str_value).unwrap_or_default();
     let days = bm.get("days").and_then(num_i).unwrap_or(0);
+    let weeks = bm.get("weeks").is_some_and(py_truthy);
     let word = match verdict.as_str() {
+        "better" if weeks => ctx
+            .tr(
+                app,
+                "last 7 days vs the 21 before: down",
+                "últimos 7 días frente a los 21 anteriores: baja",
+            )
+            .to_string(),
+        "same" if weeks => ctx
+            .tr(
+                app,
+                "last 7 days vs the 21 before: no clear change",
+                "últimos 7 días frente a los 21 anteriores: sin cambio claro",
+            )
+            .to_string(),
+        "worse" if weeks => ctx
+            .tr(
+                app,
+                "last 7 days vs the 21 before: up",
+                "últimos 7 días frente a los 21 anteriores: sube",
+            )
+            .to_string(),
+        "nobase" if weeks => ctx
+            .tr(
+                app,
+                "no data from the three weeks before",
+                "sin datos de las tres semanas anteriores",
+            )
+            .to_string(),
         "waiting" => {
             if es {
                 format!("midiendo: {} de {} día(s)", days, BENCH_DAYS)
@@ -142,7 +171,11 @@ pub fn benchmark_text(ctx: &Ctx, app: &App, bm: &Obj) -> String {
 }
 
 /// Benchmark of a card from its [(day, status, impact)] snapshots. None if there is nothing to compare.
-pub fn _bench_rows(rows: &[(String, String, Option<f64>)], day: Option<&str>) -> Option<Rec> {
+pub fn _bench_rows(
+    rows: &[(String, String, Option<f64>)],
+    day: Option<&str>,
+    turns: &[(String, f64)],
+) -> Option<Rec> {
     let mut day = day.filter(|d| !d.is_empty()).map(|d| d.to_string());
     if day.is_none() {
         for (d, st, _imp) in rows.iter().rev() {
@@ -154,15 +187,22 @@ pub fn _bench_rows(rows: &[(String, String, Option<f64>)], day: Option<&str>) ->
         }
     }
     let day = day?;
-    let after: Vec<f64> = rows
-        .iter()
-        .filter(|(d, _, imp)| d.as_str() >= day.as_str() && imp.is_some())
-        .map(|(_, _, imp)| imp.unwrap())
-        .collect();
-    if after.is_empty() {
-        return None;
-    }
     let day_date = parse_date(&day)?;
+    let after: Vec<(&str, f64)> = rows
+        .iter()
+        .filter(|(d, _, _)| d.as_str() >= day.as_str())
+        .filter_map(|(d, _, imp)| Some((d.as_str(), (*imp)?)))
+        .collect();
+    let last = after.last()?.0.to_string();
+    // each snapshot covers the 7 days up to it: the first ones still hold days before the change
+    let clean_from = (day_date + chrono::Duration::days(BENCH_DAYS - 1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let clean: Vec<f64> = after
+        .iter()
+        .filter(|(d, _)| *d >= clean_from.as_str())
+        .map(|(_, v)| *v)
+        .collect();
     let lo = (day_date - chrono::Duration::days(BENCH_WINDOW))
         .format("%Y-%m-%d")
         .to_string();
@@ -178,14 +218,66 @@ pub fn _bench_rows(rows: &[(String, String, Option<f64>)], day: Option<&str>) ->
     } else {
         Some(before.iter().sum::<f64>() / before.len() as f64)
     };
-    let after_mean = after.iter().sum::<f64>() / after.len() as f64;
+    let used: Vec<f64> = if clean.is_empty() {
+        after.iter().map(|(_, v)| *v).collect()
+    } else {
+        clean.clone()
+    };
+    let mut after_mean = used.iter().sum::<f64>() / used.len() as f64;
+    let mut before_mean = before_mean;
+    // using Claude less is not an improvement: compare at the same number of turns per day
+    let from = (day_date - chrono::Duration::days(BENCH_WINDOW + BENCH_DAYS - 1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let per_day = |a: &str, b: &str| -> f64 {
+        let inside: Vec<&(String, f64)> = turns
+            .iter()
+            .filter(|(d, _)| d.as_str() >= a && d.as_str() < b)
+            .collect();
+        let first = turns.first().map_or(a, |(d, _)| d.as_str()).max(a);
+        let days = match (parse_date(first), parse_date(b)) {
+            (Some(x), Some(y)) => timeutil::days_between(y, x).max(1),
+            _ => 1,
+        };
+        inside.iter().map(|(_, n)| n).sum::<f64>() / days as f64
+    };
+    let after_end = parse_date(&last).map(|d| {
+        (d + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string()
+    })?;
+    let (was, is) = (per_day(&from, &day), per_day(&day, &after_end));
+    if was > 0.0 {
+        if is > 0.0 {
+            after_mean *= was / is;
+        } else {
+            before_mean = None;
+        }
+    }
+    let mut seen = after.len() as i64;
+    if clean.is_empty() {
+        seen = seen.min(BENCH_DAYS - 1);
+    }
     Some(_benchmark(
         before_mean,
         Some(after_mean),
-        after.len() as i64,
+        seen,
         Some(&day),
         "money",
     ))
+}
+
+/// Main conversation turns of each day, oldest first.
+pub(crate) fn daily_turns(con: &rusqlite::Connection) -> Result<Vec<(String, f64)>, String> {
+    let rows = db::q(
+        con,
+        "SELECT day, COUNT(*) n FROM msgs WHERE sidechain=0 AND day<>'' GROUP BY day ORDER BY day",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| (str_of(r, "day"), f_of(r, "n")))
+        .collect())
 }
 
 type BenchHist = Vec<(String, Vec<(String, String, Option<f64>)>)>;
@@ -217,6 +309,7 @@ fn bench_hist(con: &rusqlite::Connection) -> Result<BenchHist, String> {
 /// (Python's _bench_rows; kept separate from benchmark management code.)
 pub fn attach_benchmark(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<(), String> {
     let hist = bench_hist(con)?;
+    let turns = daily_turns(con)?;
     for x in recs.iter_mut() {
         if !x.contains_key("benchmark") {
             x.insert("benchmark".to_string(), Value::Null);
@@ -236,7 +329,7 @@ pub fn attach_benchmark(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<
                 .and_then(|m| m.get("day"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let bm = _bench_rows(&h, applied_day.as_deref());
+            let bm = _bench_rows(&h, applied_day.as_deref(), &turns);
             x.insert(
                 "benchmark".to_string(),
                 bm.map(Value::Object).unwrap_or(Value::Null),
@@ -248,6 +341,21 @@ pub fn attach_benchmark(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<
 
 pub fn attach_benchmark_texts(ctx: &Ctx, app: &App, recs: &mut [Rec]) {
     for x in recs.iter_mut() {
+        // once the setting is in place the card must not keep asking for it
+        let id = str_of(x, "id");
+        if x.contains_key("applied")
+            && matches!(id.as_str(), "ttl-5m" | "ttl-1h" | "subagent-model")
+        {
+            x.insert(
+                "action".to_string(),
+                val_s(ctx.tr(
+                    app,
+                    "Nothing to do: the setting is already in place.",
+                    "Nada que hacer: el ajuste ya está puesto.",
+                )),
+            );
+            x.insert("prompt".to_string(), val_s(""));
+        }
         let text = match x.get("benchmark") {
             Some(Value::Object(bm)) if !bm.is_empty() => Some(benchmark_text(ctx, app, bm)),
             _ => None,
@@ -316,8 +424,19 @@ pub fn attach_history(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<()
         let x_pend = pend.contains(&str_of(x, "status").as_str());
         let mut since: Option<String> = None;
         for e in h.iter().rev() {
+            // a day with snapshots but none of this card: it was gone, so the wait starts after it
+            if let Some(next) = since.as_deref() {
+                let d = str_of(e, "d");
+                if rows.iter().any(|r| {
+                    let day = str_of(r, "day");
+                    day > d && day.as_str() < next
+                }) {
+                    break;
+                }
+            }
             let e_pend = pend.contains(&str_of(e, "s").as_str());
-            if e_pend != x_pend {
+            // applied and under review is not the same wait as never applied
+            if e_pend != x_pend || (x_pend && str_of(e, "s") != str_of(x, "status")) {
                 break;
             }
             since = opt_str(e, "d");
@@ -349,18 +468,36 @@ pub fn attach_history(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<()
 }
 
 /// Mark what can be applied with one click and, for what was, compare its metric before and after that day.
-pub fn attach_applied(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<(), String> {
+pub fn attach_applied(
+    con: &rusqlite::Connection,
+    app: &App,
+    recs: &mut [Rec],
+) -> Result<(), String> {
     let done_rows = db::q(con, "SELECT id, day FROM applied", &[])?;
-    let auto_rows = db::q(con, "SELECT id FROM auto_applied", &[])?;
+    let auto_rows = db::q(
+        con,
+        "SELECT id, day FROM auto_applied WHERE verdict IS NOT 'undone'",
+        &[],
+    )?;
     let done: Vec<(String, Option<String>)> = done_rows
         .iter()
         .map(|r| (str_of(r, "id"), opt_str(r, "day")))
         .collect();
-    let auto: HashSet<String> = auto_rows.iter().map(|r| str_of(r, "id")).collect();
+    let auto: HashSet<(String, Option<String>)> = auto_rows
+        .iter()
+        .map(|r| (str_of(r, "id"), opt_str(r, "day")))
+        .collect();
     for x in recs.iter_mut() {
         let id = str_of(x, "id");
-        let a = done.iter().find(|(rid, _)| *rid == id);
-        let can_apply = in_apply(&id) && a.is_none() && str_of(x, "status") == "todo";
+        let mut a = done.iter().find(|(rid, _)| *rid == id);
+        if a.is_some() && !crate::settings::in_force(app, &id) {
+            a = None;
+            x.insert("withdrawn".to_string(), Value::Bool(true));
+        }
+        let can_apply = in_apply(&id)
+            && a.is_none()
+            && str_of(x, "status") == "todo"
+            && !x.get("no_apply").map(py_truthy).unwrap_or(false);
         x.insert("can_apply".to_string(), Value::Bool(can_apply));
         if let Some(items) = apply_items(&id) {
             let change = items
@@ -379,9 +516,9 @@ pub fn attach_applied(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<()
         if let Some((_, Some(day))) = a {
             let m = db::q(
                 con,
-                "SELECT AVG(CASE WHEN day < ? THEN metric END) before, AVG(CASE WHEN day >= ? THEN metric END) after,\
-                 SUM(day >= ?) days FROM recs_hist WHERE id=? AND day >= date(?, '-14 days')",
-                &[s(day), s(day), s(day), s(&id), s(day)],
+                "SELECT AVG(CASE WHEN day < ? THEN metric END) before, AVG(CASE WHEN day >= date(?, '+6 days') AND day > ? THEN metric END) after,\
+                 SUM(day > ?) days FROM recs_hist WHERE id=? AND day >= date(?, '-14 days')",
+                &[s(day), s(day), s(day), s(day), s(&id), s(day)],
             )?;
             let m = m.first().cloned().unwrap_or_default();
             let days = match m.get("days") {
@@ -398,7 +535,7 @@ pub fn attach_applied(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<()
                 "before" => m.get("before").cloned().unwrap_or(Value::Null),
                 "after" => m.get("after").cloned().unwrap_or(Value::Null),
                 "days" => days,
-                "auto" => Value::Bool(auto.contains(&id)),
+                "auto" => Value::Bool(auto.contains(&(id.clone(), Some(day.clone())))),
             };
             x.insert("applied".to_string(), applied);
         }
@@ -411,11 +548,18 @@ pub fn attach_applied(con: &rusqlite::Connection, recs: &mut [Rec]) -> Result<()
 /// would count the same money up to 7 times.
 pub fn savings(con: &rusqlite::Connection, recs: &[Rec]) -> Result<Value, String> {
     let hist = bench_hist(con)?;
+    let turns = daily_turns(con)?;
     let today = timeutil::today_local();
     let mut items: Vec<Value> = Vec::new();
     let (mut total, mut per_day, mut waiting) = (0.0, 0.0, 0);
     let mut since = Value::Null;
     for r in &db::q(con, "SELECT id, day FROM applied ORDER BY day, id", &[])? {
+        if recs
+            .iter()
+            .any(|x| str_of(x, "id") == str_of(r, "id") && x.contains_key("withdrawn"))
+        {
+            continue;
+        }
         let id = str_of(r, "id");
         let day = str_of(r, "day");
         let Some(date) = parse_date(&day) else {
@@ -424,7 +568,7 @@ pub fn savings(con: &rusqlite::Connection, recs: &[Rec]) -> Result<Value, String
         let bm = hist
             .iter()
             .find(|(rid, _)| *rid == id)
-            .and_then(|(_, h)| _bench_rows(h, Some(&day)));
+            .and_then(|(_, h)| _bench_rows(h, Some(&day), &turns));
         // no snapshot since the change yet: it is still being measured
         let verdict = bm
             .as_ref()
@@ -455,6 +599,9 @@ pub fn savings(con: &rusqlite::Connection, recs: &[Rec]) -> Result<Value, String
             "per_day" => val_f(rate),
             "verdict" => val_s(&verdict),
         });
+    }
+    for r in &db::q(con, "SELECT SUM(total) t FROM closed_savings", &[])? {
+        total += r.get("t").and_then(num_f).unwrap_or(0.0);
     }
     Ok(obj! {
         "total" => val_f(total),
@@ -497,7 +644,7 @@ pub fn funnel(
         .collect();
     let last_rows = db::q(
         con,
-        "SELECT id, impact FROM recs_hist h WHERE day = (SELECT MAX(day) FROM recs_hist WHERE id = h.id)",
+        "SELECT id, COALESCE(impact, metric) impact FROM recs_hist h WHERE day = (SELECT MAX(day) FROM recs_hist WHERE id = h.id)",
         &[],
     )?;
     let last: Vec<(String, Option<f64>)> = last_rows
@@ -524,6 +671,8 @@ pub fn funnel(
                 .and_then(|(_, v)| *v);
             let doubling = match (was, now) {
                 (Some(w), Some(n)) if *w != 0.0 && n != 0.0 => n >= 2.0 * w,
+                // dismissed at zero: back as soon as there is something again
+                (Some(w), Some(n)) if *w == 0.0 => n > 0.0,
                 _ => false,
             };
             if !doubling {
@@ -546,7 +695,16 @@ pub fn funnel(
             )));
         }
         if let Some(impact) = x.get("impact").filter(|v| !v.is_null()).and_then(num_f) {
-            let wk = impact / span * 7.0;
+            // an amount counted only since a date is spread over those days, not over the period
+            let days = x
+                .get("impact_since")
+                .and_then(Value::as_str)
+                .and_then(|d| d.get(..10))
+                .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                .map_or(span, |d| {
+                    (((today - d).num_days() + 1) as f64).clamp(1.0, span.max(1.0))
+                });
+            let wk = impact / days * 7.0;
             if wk < floor {
                 missing.push(val_s(&ctx.trf(
                     app,
@@ -571,7 +729,8 @@ pub fn funnel(
             if let Some(sess_v) = smp.get("sessions").filter(|v| !v.is_null()) {
                 let sessions = num_f(sess_v).unwrap_or(0.0);
                 let days = smp.get("days").and_then(num_f).unwrap_or(0.0);
-                if sessions < STUDY_SESSIONS as f64 || days < 2.0 {
+                // looking at one day, asking for two would keep every card under study
+                if sessions < STUDY_SESSIONS as f64 || (days < 2.0 && span > 1.0) {
                     let sv = py_str_value(sess_v);
                     let dv = smp
                         .get("days")
@@ -616,7 +775,7 @@ pub fn dismiss_rec(app: &App, rid: &str) -> Result<(), String> {
     let con = db::connect(app)?;
     let row = db::q(
         &con,
-        "SELECT impact FROM recs_hist WHERE id=? ORDER BY day DESC LIMIT 1",
+        "SELECT COALESCE(impact, metric) impact FROM recs_hist WHERE id=? ORDER BY day DESC LIMIT 1",
         &[s(&rid)],
     )?;
     let impact = row
@@ -679,6 +838,20 @@ pub fn auto_apply_on(con: Option<&rusqlite::Connection>, app: &App) -> Result<bo
 }
 
 /// Dashboard switch for the autopilot: '1' or '0'.
+/// Undone by the user, applied by the autopilot or by hand: the autopilot leaves it alone.
+pub fn reject(app: &App, rid: &str) -> Result<(), String> {
+    let con = db::connect(app)?;
+    db::exec(
+        &con,
+        "INSERT OR REPLACE INTO auto_applied(id, day, verdict) VALUES(?,?,'undone')",
+        &[
+            s(rid),
+            s(&timeutil::today_local().format("%Y-%m-%d").to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn set_auto_apply(app: &App, v: &str) -> Result<bool, String> {
     let v = v.trim().to_lowercase();
     if !["0", "1", "true", "false", "on", "off"].contains(&v.as_str()) {
@@ -719,7 +892,7 @@ pub fn auto_apply_with<W: std::io::Write + ?Sized>(
     let recs_slice: &[Rec] = match recs {
         Some(r) => r,
         None => {
-            let d = crate::data::data(app, ctx, 7, "all", &app.cut_default)?;
+            let d = crate::data::data(app, ctx, 7, "all", &app.cut_default())?;
             owned = d
                 .get("recs")
                 .and_then(|v| v.as_array())
@@ -881,6 +1054,8 @@ pub struct ChainRow {
     pub crp: f64,
     pub miss: Option<String>,
     pub t: Option<DateTime<FixedOffset>>,
+    /// Claude summarised the conversation between the previous request and this one
+    pub compacted: bool,
 }
 
 pub type Chain = Vec<(String, Vec<ChainRow>)>;
@@ -904,6 +1079,19 @@ pub fn main_chain(
         loss, crp, w
     );
     let rows = db::q(con, &sql, a)?;
+    let compacts: Vec<(String, DateTime<FixedOffset>)> = db::q(
+        con,
+        "SELECT session, ts FROM compacts WHERE sidechain=0 AND ts IS NOT NULL",
+        &[],
+    )?
+    .iter()
+    .filter_map(|r| {
+        Some((
+            str_of(r, "session"),
+            local(r.get("ts").unwrap_or(&Value::Null))?,
+        ))
+    })
+    .collect();
     let mut by: Chain = Vec::new();
     for r in rows {
         let session = str_of(&r, "session");
@@ -921,8 +1109,15 @@ pub fn main_chain(
             crp: f_of(&r, "crp"),
             miss: opt_str(&r, "miss"),
             t: local(r.get("ts").unwrap_or(&Value::Null)),
+            compacted: false,
         };
-        if let Some(e) = by.iter_mut().find(|(s, _)| *s == session) {
+        if let Some(e) = by.last_mut().filter(|(s, _)| *s == session) {
+            let mut row = row;
+            if let (Some(from), Some(to)) = (e.1.last().and_then(|p| p.t), row.t) {
+                row.compacted = compacts
+                    .iter()
+                    .any(|(s, at)| *s == session && *at > from && *at <= to);
+            }
             e.1.push(row);
         } else {
             by.push((session, vec![row]));
@@ -937,7 +1132,6 @@ fn miss_causes_map() -> HashMap<&'static str, &'static str> {
     m.insert("system_changed", "config");
     m.insert("tools_changed", "config");
     m.insert("messages_changed", "trim");
-    m.insert("previous_message_not_found", "evicted");
     m
 }
 
@@ -953,6 +1147,10 @@ struct Cause {
 pub fn cache_miss_rec(ctx: &Ctx, app: &App, chain: &Chain) -> Option<Rec> {
     let es = ctx.is_es(app);
     let map = miss_causes_map();
+    let window = crate::data::read_config(app)
+        .get("autoCompactWindow")
+        .and_then(Value::as_f64)
+        .filter(|w| *w > 0.0);
     let mut order: Vec<String> = Vec::new();
     let mut causes: HashMap<String, Cause> = HashMap::new();
     let mut known = 0i64;
@@ -967,7 +1165,8 @@ pub fn cache_miss_rec(ctx: &Ctx, app: &App, chain: &Chain) -> Option<Rec> {
             if dt >= 300.0 {
                 continue;
             }
-            if r.cw <= 20000.0
+            if r.compacted
+                || r.cw <= 20000.0
                 || r.cw <= 0.5 * r.ctx
                 || !(0.6 * p.ctx <= r.ctx && r.ctx <= 1.5 * p.ctx)
             {
@@ -988,19 +1187,23 @@ pub fn cache_miss_rec(ctx: &Ctx, app: &App, chain: &Chain) -> Option<Rec> {
                     }
                 }
             };
+            // a rewritten history is only a trim near the limit when the conversation was near it
+            let k = if k == "trim" && p.ctx < 0.75 * window.unwrap_or(200_000.0) {
+                "history"
+            } else {
+                k
+            };
             if !causes.contains_key(k) {
                 order.push(k.to_string());
             }
             let c = causes.entry(k.to_string()).or_default();
             c.n += 1;
-            c.cost += r.loss.max(0.0);
+            // only what the previous request had cached was paid again: the rest is new
+            let again = r.cw.min((p.ctx - r.cr).max(0.0));
+            c.cost += r.loss.max(0.0) * again / r.cw;
             c.sessions.insert(r.session.clone());
             c.days.insert(r.day.clone());
         }
-    }
-    let evicted = causes.remove("evicted");
-    if let Some(pos) = order.iter().position(|k| k == "evicted") {
-        order.remove(pos);
     }
     if causes.is_empty() {
         return None;
@@ -1031,18 +1234,25 @@ pub fn cache_miss_rec(ctx: &Ctx, app: &App, chain: &Chain) -> Option<Rec> {
                     "context trimmed near the limit"
                 }
             }
+            "history" => {
+                if es {
+                    "cambió el historial de mensajes"
+                } else {
+                    "message history changed"
+                }
+            }
             "config" => {
                 if es {
-                    "cambió el prompt de sistema o las herramientas (MCP, plugins, CLAUDE.md, una actualización…)"
+                    "cambió el prompt de sistema o las herramientas (MCP, plugins, una actualización…)"
                 } else {
-                    "system prompt or tools changed (MCP, plugins, CLAUDE.md, an update…)"
+                    "system prompt or tools changed (MCP, plugins, an update…)"
                 }
             }
             _ => {
                 if es {
-                    "sin causa visible (cambio de MCP o plugins, una actualización…)"
+                    "sin causa visible (modo rápido, nivel de esfuerzo, MCP sin búsqueda de herramientas…)"
                 } else {
-                    "no visible cause (MCP or plugins changed, an update…)"
+                    "no visible cause (fast mode, effort level, MCP without tool search…)"
                 }
             }
         }
@@ -1054,7 +1264,7 @@ pub fn cache_miss_rec(ctx: &Ctx, app: &App, chain: &Chain) -> Option<Rec> {
             .partial_cmp(&causes[a].cost)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut parts = sorted_keys
+    let parts = sorted_keys
         .iter()
         .map(|k| {
             format!(
@@ -1066,36 +1276,27 @@ pub fn cache_miss_rec(ctx: &Ctx, app: &App, chain: &Chain) -> Option<Rec> {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    if let Some(ev) = &evicted {
-        parts.push_str(&ctx.trf(
-            app,
-            format!(
-                ". Not counted: {} the server had already dropped ({}), nothing to change there",
-                ev.n,
-                ctx.money(app, ev.cost, 1)
-            ),
-            format!(
-                ". Sin contar: {} que el servidor ya había descartado ({}), ahí no hay nada que cambiar",
-                ev.n,
-                ctx.money(app, ev.cost, 1)
-            ),
-        ));
-    }
-    let exact =
-        known > 0 && known as f64 >= 0.8 * (n + evicted.as_ref().map(|e| e.n).unwrap_or(0)) as f64;
+    let exact = known > 0 && known as f64 >= 0.8 * n as f64;
     let action = match main_key.as_str() {
         "model" => ctx.tr(app,
             "Pick the model when the session starts and keep it: every switch (/model, plan modes that change model) starts the cache from zero for the whole conversation. If you need another model, open a new session.",
             "Elige el modelo al empezar la sesión y mantenlo: cada cambio (/model, modos de plan que cambian de modelo) empieza la caché de cero con toda la conversación. Si necesitas otro modelo, abre una sesión nueva.").to_string(),
+        // never suggest a limit at or above the one already set
+        "trim" if window.is_some_and(|w| w <= 300_000.0) => ctx.tr(app,
+            "Don't let sessions get near the context limit: when they do, old content is cleared and the whole cache is written again. Compact or /clear before that, when switching tasks.",
+            "No dejes que las sesiones se acerquen al límite de contexto: entonces se borra contenido antiguo y la caché entera se vuelve a escribir. Compacta o haz /clear antes, al cambiar de tarea.").to_string(),
         "trim" => ctx.tr(app,
             "Don't let sessions get near the context limit: when they do, old content is cleared and the whole cache is written again, several times. Compact or /clear earlier (autoCompactWindow lower, e.g. 300000).",
             "No dejes que las sesiones se acerquen al límite de contexto: entonces se borra contenido antiguo y la caché entera se vuelve a escribir, varias veces. Compacta o haz /clear antes (autoCompactWindow más bajo, p. ej. 300000).").to_string(),
+        "history" => ctx.tr(app,
+            "Something rewrote earlier messages: a pile of screenshots or images being dropped, or going back in the conversation. /clear once the images are no longer needed, and start a new session instead of editing an old turn.",
+            "Algo reescribió mensajes anteriores: una tanda de capturas o imágenes que se descarta, o volver atrás en la conversación. Haz /clear cuando las imágenes ya no hagan falta, y abre una sesión nueva en vez de editar un turno antiguo.").to_string(),
         "config" => ctx.tr(app,
-            "Avoid changing MCP servers, plugins, CLAUDE.md or settings in the middle of a long session, and start a new one after updating Claude Code: any change in the tools or the system prompt invalidates the cache.",
-            "Evita cambiar servidores MCP, plugins, CLAUDE.md o ajustes en mitad de una sesión larga, y empieza una nueva después de actualizar Claude Code: cualquier cambio en las herramientas o el prompt de sistema invalida la caché.").to_string(),
+            "Avoid changing the model, effort, MCP servers or plugins in the middle of a long session, and start a new one after updating Claude Code: any change in the tools or the system prompt invalidates the cache.",
+            "Evita cambiar de modelo o de esfuerzo, servidores MCP o plugins en mitad de una sesión larga, y empieza una nueva después de actualizar Claude Code: cualquier cambio en las herramientas o el prompt de sistema invalida la caché.").to_string(),
         _ => ctx.tr(app,
-            "Avoid changing MCP servers, plugins or settings in the middle of a long session, and start a new one after updating Claude Code: any change in the tools or the system prompt invalidates the cache.",
-            "Evita cambiar servidores MCP, plugins o ajustes en mitad de una sesión larga, y empieza una nueva después de actualizar Claude Code: cualquier cambio en las herramientas o el prompt de sistema invalida la caché.").to_string(),
+            "Set fast mode and the effort level when the session starts, and leave MCP servers and settings alone until it ends: changing them can invalidate the cache.",
+            "Elige el modo rápido y el nivel de esfuerzo al empezar la sesión, y no toques servidores MCP ni ajustes hasta acabarla: cambiarlos puede invalidar la caché.").to_string(),
     };
     let mut sessions: HashSet<String> = HashSet::new();
     let mut days: HashSet<String> = HashSet::new();
@@ -1152,12 +1353,14 @@ pub fn tool_output_rec(
     chain: &Chain,
     cfg: &Obj,
 ) -> Result<Option<Rec>, String> {
+    let cpt = db::chars_per_token(con)?;
     let es = ctx.is_es(app);
     let mut after: HashMap<String, (f64, f64)> = HashMap::new();
     for (_, rows) in chain {
         let mut nxt = rows.len();
         for i in (0..rows.len()).rev() {
-            if i + 1 < rows.len() && rows[i + 1].ctx < 0.6 * rows[i].ctx {
+            if i + 1 < rows.len() && (rows[i + 1].compacted || rows[i + 1].ctx < 0.6 * rows[i].ctx)
+            {
                 nxt = i + 1;
             }
             after.insert(rows[i].id.clone(), ((nxt - i - 1) as f64, rows[i].crp));
@@ -1195,8 +1398,8 @@ pub fn tool_output_rec(
             tokens: 0.0,
         });
         b.n += 1;
-        b.tokens += ch / 4.0;
-        b.cost += (ch / 4.0 - 2500.0).max(0.0) * turns * price * 0.5;
+        b.tokens += ch / cpt;
+        b.cost += (ch / cpt - 2500.0).max(0.0) * turns * price * 0.5;
         b.sessions.insert(str_of(r, "session"));
         b.days.insert(str_of(r, "day"));
     }
@@ -1317,6 +1520,7 @@ pub fn reread_rec(
     a: &[SqlArg],
     chain: &Chain,
 ) -> Result<Option<Rec>, String> {
+    let cpt = db::chars_per_token(con)?;
     let mut after: HashMap<String, (f64, f64)> = HashMap::new();
     let mut seg: HashMap<String, (i64, usize)> = HashMap::new();
     for (_, rows) in chain {
@@ -1329,14 +1533,14 @@ pub fn reread_rec(
         }
         let mut part = 0i64;
         for (i, r) in rows.iter().enumerate() {
-            if i > 0 && r.ctx < 0.6 * rows[i - 1].ctx {
+            if i > 0 && (r.compacted || r.ctx < 0.6 * rows[i - 1].ctx) {
                 part += 1;
             }
             seg.insert(r.id.clone(), (part, i));
         }
     }
     let sql = format!(
-        "SELECT id, name, msg_id, session, day, input_head f, result_chars ch FROM tools WHERE sidechain=0 AND name IN ('Read', 'Edit', 'Write', 'MultiEdit') AND COALESCE(input_head, '') != '' AND {}",
+        "SELECT id, name, msg_id, session, day, COALESCE(file, input_head) f, result_chars ch FROM tools WHERE sidechain=0 AND name IN ('Read', 'Edit', 'Write', 'MultiEdit') AND COALESCE(input_head, '') != '' AND COALESCE(is_error, 0) = 0 AND {} ORDER BY rowid",
         w
     );
     let rows = db::q(con, &sql, a)?;
@@ -1349,21 +1553,31 @@ pub fn reread_rec(
             }
         })
         .collect();
-    calls.sort_by(|x, y| {
-        let kx = (
-            str_of(x, "session"),
-            seg[&str_of(x, "msg_id")].1,
-            str_of(x, "id"),
-        );
-        let ky = (
-            str_of(y, "session"),
-            seg[&str_of(y, "msg_id")].1,
-            str_of(y, "id"),
-        );
-        kx.cmp(&ky)
-    });
-    let mut seen: HashMap<(String, i64, String), f64> = HashMap::new();
-    let mut by_file: Vec<(String, i64)> = Vec::new();
+    calls.sort_by_key(|x| (str_of(x, "session"), seg[&str_of(x, "msg_id")].1));
+    // a subagent may have edited the file between two reads of the main conversation
+    let mut sub_edits: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for r in db::q(
+        con,
+        &format!(
+            "SELECT t.session, COALESCE(t.file, t.input_head) f, m.ts FROM tools t JOIN msgs m ON m.id = t.msg_id WHERE t.sidechain=1 AND t.name IN ('Edit', 'Write', 'MultiEdit') AND COALESCE(t.is_error, 0) = 0 AND t.session IN (SELECT DISTINCT session FROM msgs WHERE {w})"
+        ),
+        a,
+    )? {
+        let session = str_of(&r, "session");
+        let Some(at) = local(r.get("ts").unwrap_or(&Value::Null)) else {
+            continue;
+        };
+        if let Some((_, rows)) = chain.iter().find(|(s, _)| *s == session) {
+            let before = rows.iter().take_while(|m| m.t.is_some_and(|t| t <= at)).count();
+            sub_edits
+                .entry((session, str_of(&r, "f")))
+                .or_default()
+                .push(before.saturating_sub(1));
+        }
+    }
+    let mut seen: HashMap<(String, i64, String), (f64, usize)> = HashMap::new();
+    // per file: re-reads, and the stretches that had one (each also paid a first read)
+    let mut by_file: Vec<(String, i64, HashSet<(String, i64)>)> = Vec::new();
     let mut n = 0i64;
     let mut tokens = 0.0f64;
     let mut cost = 0.0f64;
@@ -1373,29 +1587,36 @@ pub fn reread_rec(
         let session = str_of(r, "session");
         let msg_id = str_of(r, "msg_id");
         let f = str_of(r, "f");
-        let (seg_part, _) = seg[&msg_id];
+        let (seg_part, at) = seg[&msg_id];
         let key = (session.clone(), seg_part, f.clone());
         if str_of(r, "name") != "Read" {
             seen.remove(&key);
             continue;
         }
         let ch = f_of(r, "ch");
-        let prev = seen.get(&key).copied().unwrap_or(0.0);
-        seen.insert(key, prev.max(ch));
+        let (mut prev, last) = seen.get(&key).copied().unwrap_or((0.0, at));
+        if sub_edits
+            .get(&(session.clone(), f.clone()))
+            .is_some_and(|edits| edits.iter().any(|e| *e >= last && *e < at))
+        {
+            prev = 0.0;
+        }
+        seen.insert(key, (prev.max(ch), at));
         if prev == 0.0 || ch < 4000.0 {
             continue;
         }
         let (turns, price) = after.get(&msg_id).copied().unwrap_or((0.0, 0.0));
-        let tk = ch.min(prev) / 4.0;
+        let tk = ch.min(prev) / cpt;
         n += 1;
         tokens += tk;
         cost += tk * turns * price * 0.5;
-        sessions.insert(session);
+        sessions.insert(session.clone());
         days.insert(str_of(r, "day"));
-        if let Some(e) = by_file.iter_mut().find(|(x, _)| *x == f) {
+        if let Some(e) = by_file.iter_mut().find(|(x, _, _)| *x == f) {
             e.1 += 1;
+            e.2.insert((session.clone(), seg_part));
         } else {
-            by_file.push((f, 1));
+            by_file.push((f, 1, HashSet::from([(session.clone(), seg_part)])));
         }
     }
     if n < 3 {
@@ -1406,7 +1627,7 @@ pub fn reread_rec(
     let top = sorted_files
         .iter()
         .take(3)
-        .map(|(f, k)| format!("{} ×{}", crate::paths::basename(f), k + 1))
+        .map(|(f, k, firsts)| format!("{} ×{}", crate::paths::basename(f), k + firsts.len() as i64))
         .collect::<Vec<_>>()
         .join(", ");
     let rec = match obj! {
@@ -1457,14 +1678,34 @@ pub fn ttl_rec(
         sessions: HashSet<String>,
         days: HashSet<String>,
     }
+    let done_rows = db::q(
+        con,
+        "SELECT id, day FROM applied WHERE id IN ('ttl-1h', 'ttl-5m')",
+        &[],
+    )?;
+    let done: HashMap<String, Option<String>> = done_rows
+        .iter()
+        .map(|r| (str_of(r, "id"), opt_str(r, "day")))
+        .collect();
+    // after applying, only what happened since says whether the setting works
+    let changed = |id: &str, day: &str| {
+        done.get(id)
+            .and_then(Option::as_deref)
+            .is_some_and(|d| day < d)
+    };
     let mut one = Acc::default();
     let mut five = Acc::default();
+    // the longer cache is wasted most where there are no pauses: every session that paid it counts
+    let mut paid_long = Acc::default();
     for (_, rows) in chain {
         let h1 = rows.iter().map(|r| r.cw1h).sum::<f64>() > rows.iter().map(|r| r.cw5).sum::<f64>();
-        for r in rows {
+        let applied_as = if h1 { "ttl-5m" } else { "ttl-1h" };
+        for r in rows.iter().filter(|r| !changed(applied_as, &r.day)) {
             let p = lookup.get(&r.model);
             let extra = r.cw * (price_f(p, "cache_write_1h") - price_f(p, "cache_write_5m")) / 1e6;
             if h1 {
+                paid_long.sessions.insert(r.session.clone());
+                paid_long.days.insert(r.day.clone());
                 one.extra += extra;
             } else {
                 five.extra += extra;
@@ -1477,7 +1718,7 @@ pub fn ttl_rec(
                 continue;
             };
             let dt = total_seconds(rt, pt);
-            if !(dt > 300.0 && dt <= 3600.0) {
+            if !(dt > 300.0 && dt <= 3600.0) || changed(applied_as, &r.day) {
                 continue;
             }
             let p = lookup.get(&r.model);
@@ -1498,24 +1739,15 @@ pub fn ttl_rec(
             }
         }
     }
-    let done_rows = db::q(
-        con,
-        "SELECT id, day FROM applied WHERE id IN ('ttl-1h', 'ttl-5m')",
-        &[],
-    )?;
-    let done: HashMap<String, Option<String>> = done_rows
-        .iter()
-        .map(|r| (str_of(r, "id"), opt_str(r, "day")))
-        .collect();
     let ttl_cfg = cfg.get("promptCacheTtl").cloned().unwrap_or(Value::Null);
     let ttl_is_5m = ttl_cfg == val_s("5m");
     let ttl_is_1h = ttl_cfg == val_s("1h");
-    let to5 = if one.extra > one.kept && !ttl_is_5m {
+    let to5 = if one.extra > one.kept && (!ttl_is_5m || done.contains_key("ttl-5m")) {
         one.extra - one.kept
     } else {
         0.0
     };
-    let to1 = if five.lost > five.extra && !ttl_is_1h {
+    let to1 = if five.lost > five.extra && (!ttl_is_1h || done.contains_key("ttl-1h")) {
         five.lost - five.extra
     } else {
         0.0
@@ -1533,7 +1765,7 @@ pub fn ttl_rec(
         "ttl-1h"
     };
     let save = if rid == "ttl-5m" { to5 } else { to1 };
-    let d = if rid == "ttl-5m" { &one } else { &five };
+    let d = if rid == "ttl-5m" { &paid_long } else { &five };
     let applied_day = done.get(rid).cloned().flatten().filter(|x| !x.is_empty());
     let status = if applied_day.is_none() {
         "todo"
@@ -1548,8 +1780,8 @@ pub fn ttl_rec(
             format!("Your sessions use the 1-hour cache: writing it cost {} more than a 5-minute one, and it only saved {} across {} pause(s) of 5 to 60 minutes. Net: {} lost.", ctx.money(app, one.extra, 1), ctx.money(app, one.kept, 1), one.pauses, ctx.money(app, save, 1)),
             format!("Tus sesiones usan la caché de 1 hora: escribirla costó {} más que la de 5 minutos, y solo ahorró {} en {} pausa(s) de 5 a 60 minutos. Neto: {} perdidos.", ctx.money(app, one.extra, 1), ctx.money(app, one.kept, 1), one.pauses, ctx.money(app, save, 1)));
         let act = ctx.tr(app,
-            "Set \"promptCacheTtl\": \"5m\": you rarely stop between 5 and 60 minutes, so the longer cache doesn't pay for itself.",
-            "Pon \"promptCacheTtl\": \"5m\": casi nunca paras entre 5 y 60 minutos, así que la caché larga no compensa.").to_string();
+            "Set \"promptCacheTtl\": \"5m\": what the longer cache saves on your pauses of 5 to 60 minutes doesn't cover what writing it costs.",
+            "Pon \"promptCacheTtl\": \"5m\": lo que la caché larga ahorra en tus pausas de 5 a 60 minutos no cubre lo que cuesta escribirla.").to_string();
         (ev, act)
     } else {
         let ev = ctx.trf(app,
@@ -1568,6 +1800,11 @@ pub fn ttl_rec(
         );
         evidence = prefix
             + if save != 0.0 {
+                evidence.push_str(ctx.tr(
+                    app,
+                    " The other duration keeps being written, so the setting is not taking effect.",
+                    " Se sigue escribiendo la otra duración, así que el ajuste no está surtiendo efecto.",
+                ));
                 &evidence
             } else {
                 ctx.tr(app, "The sessions in this period no longer lose money on the cache duration.", "Las sesiones de este periodo ya no pierden dinero por la duración de la caché.")
@@ -2143,6 +2380,23 @@ pub fn opencode_recs(
 }
 
 /// A tool that fails three or more times in a row in the same conversation: each retry is a full request.
+// failures minutes apart, or of another command, are not one stubborn retry
+fn same_attempt(before: &Obj, now: &Obj) -> bool {
+    let at = |r: &Obj| local(r.get("ts").unwrap_or(&Value::Null));
+    if let (Some(a), Some(b)) = (at(before), at(now)) {
+        if total_seconds(b, a) > 600.0 {
+            return false;
+        }
+    }
+    let program = |r: &Obj| {
+        str_of(r, "head")
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+    };
+    str_of(now, "name") != "Bash" || program(before) == program(now)
+}
+
 pub fn error_loops_rec(
     con: &rusqlite::Connection,
     ctx: &Ctx,
@@ -2152,8 +2406,9 @@ pub fn error_loops_rec(
     c_expr: &str,
 ) -> Result<Option<Rec>, String> {
     let sql = format!(
-        "SELECT t.session, t.name, t.is_error, t.day, {} cost FROM tools t JOIN msgs m ON m.id = t.msg_id WHERE t.sidechain=0 AND {} ORDER BY t.session, m.ts",
-        c_expr.replace("model", "m.model"),
+        // parallel calls of one request are one attempt, and its cost counts once
+        "SELECT t.session, t.name, MAX(COALESCE(t.is_error,0)) is_error, t.day, m.ts ts, MAX(t.input_head) head, {} cost FROM tools t JOIN msgs m ON m.id = t.msg_id WHERE t.sidechain=0 AND {} GROUP BY t.session, t.msg_id, t.name ORDER BY t.session, m.ts",
+        qualify(c_expr, "m.model"),
         w.replace("day", "t.day").replace("client", "t.client").replace("src", "t.src")
     );
     let rows = db::q(con, &sql, a)?;
@@ -2187,7 +2442,8 @@ pub fn error_loops_rec(
         if !run.is_empty()
             && (str_of(r, "session") != str_of(&run[run.len() - 1], "session")
                 || str_of(r, "name") != str_of(&run[run.len() - 1], "name")
-                || !is_err)
+                || !is_err
+                || !same_attempt(&run[run.len() - 1], r))
         {
             close(&run, &mut order, &mut loops);
             run.clear();
@@ -2321,15 +2577,26 @@ pub fn mcp_rec(
     w: &str,
     a: &[SqlArg],
     fx: &Obj,
-) -> Result<Option<Rec>, String> {
+) -> Result<Vec<Rec>, String> {
     let servers = match fx.get("servers") {
         Some(Value::Object(m)) => m.clone(),
-        _ => return Ok(None),
+        _ => return Ok(Vec::new()),
     };
     if servers.is_empty() || f_of(fx, "base") == 0.0 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let mut worst: Option<(String, f64, i64, i64, f64)> = None;
+    // the use is counted in every session, so it is compared with every session, not only
+    // with the few that logged which tools they had
+    let total = db::q(
+        con,
+        &format!("SELECT COUNT(DISTINCT session) n FROM msgs WHERE {w}"),
+        a,
+    )?
+    .first()
+    .map(|r| i_of(r, "n"))
+    .unwrap_or(0);
+    // one card per server: saying no to one must not hide the others
+    let mut out = Vec::new();
     for (srv, srv_val) in &servers {
         let Some(s_obj) = srv_val.as_object() else {
             continue;
@@ -2351,51 +2618,47 @@ pub fn mcp_rec(
             &args,
         )?;
         let used = rows.first().map(|r| i_of(r, "n")).unwrap_or(0);
-        if used * 5 >= sessions {
+        if used * 5 >= total.max(sessions) {
             continue;
         }
         let cost = f_of(fx, "cost") * tokens / f_of(fx, "base") * sessions as f64
             / i_of(fx, "measured").max(1) as f64;
-        if worst.as_ref().map(|x| cost > x.4).unwrap_or(true) {
-            worst = Some((srv.clone(), tokens, sessions, used, cost));
-        }
+        let total = total.max(sessions);
+        let rec = match obj! {
+            "id" => val_s(&format!("mcp-{:08x}", crc32(srv.as_bytes()))),
+            "title" => val_s(&ctx.trf(app,
+                format!("The MCP server {} is loaded in {} of {} sessions and almost never used", srv, sessions, total),
+                format!("El servidor MCP {} se carga en {} de {} sesiones y casi no se usa", srv, sessions, total))),
+            "status" => val_s("todo"),
+            "impact" => val_f(cost),
+            "impact_note" => val_s(ctx.tr(app, "its share of the fixed cost of every session", "su parte del coste fijo de cada sesión")),
+            "confidence" => val_s(ctx.tr(app, "medium", "media")),
+            "evidence" => val_s(&ctx.trf(app,
+                format!("Its tool definitions take ~{} tokens in each request of {} session(s); its tools were used in {} of {}. Every reply reads them again: ~{} in the period.", fmt_tok(ctx, app, tokens), sessions, used, total, ctx.money(app, cost, 2)),
+                format!("Sus definiciones ocupan ~{} tokens en cada petición de {} sesión(es); sus herramientas se usaron en {} de {}. Cada respuesta las vuelve a leer: ~{} en el periodo.", fmt_tok(ctx, app, tokens), sessions, used, total, ctx.money(app, cost, 2)))),
+            "action" => val_s(&ctx.trf(app,
+                format!("Disable {} where you don't need it (/mcp, or enable it per project), or turn on tool search so its tools load only when needed.", srv),
+                format!("Desactiva {} donde no lo necesites (/mcp, o actívalo solo en su proyecto), o activa la búsqueda de herramientas para que se carguen solo al usarlas.", srv))),
+            "verify" => val_s(ctx.tr(app, "The fixed cost card shows that server smaller or gone.", "La tarjeta de coste fijo lo muestra más pequeño o ya no sale.")),
+            "tradeoff" => val_s(ctx.tr(app, "When you do need it, you enable it again.", "Cuando lo necesites, hay que volver a activarlo.")),
+            "metric" => val_i(round_int(tokens)),
+            "metric_label" => val_s(ctx.tr(app, "tokens per request", "tokens por petición")),
+            "tools" => Value::Array(vec![obj! {
+                "n" => val_s("/mcp"),
+                "k" => val_s(ctx.tr(app, "command", "comando")),
+                "why" => val_s(ctx.tr(app, "enable or disable servers", "activar o desactivar servidores")),
+                "cost" => val_s(ctx.tr(app, "free", "gratis")),
+            }]),
+            "prompt" => val_s(&ctx.trf(app,
+                format!("Check where the MCP server {} is configured (~/.claude.json, .mcp.json or a plugin) and propose how to enable it only in the projects that use it. Show me the diff before saving.", srv),
+                format!("Mira dónde está configurado el servidor MCP {} (~/.claude.json, .mcp.json o un plugin) y propón cómo activarlo solo en los proyectos que lo usan. Enséñame el diff antes de guardar.", srv))),
+        } {
+            Value::Object(m) => m,
+            _ => Obj::new(),
+        };
+        out.push(rec);
     }
-    let Some((srv, tokens, sessions, used, cost)) = worst else {
-        return Ok(None);
-    };
-    let rec = match obj! {
-        "id" => val_s("mcp"),
-        "title" => val_s(&ctx.trf(app,
-            format!("The MCP server {} is loaded in every session and almost never used", srv),
-            format!("El servidor MCP {} se carga en cada sesión y casi no se usa", srv))),
-        "status" => val_s("todo"),
-        "impact" => val_f(cost),
-        "impact_note" => val_s(ctx.tr(app, "its share of the fixed cost of every session", "su parte del coste fijo de cada sesión")),
-        "confidence" => val_s(ctx.tr(app, "medium", "media")),
-        "evidence" => val_s(&ctx.trf(app,
-            format!("Its tool definitions take ~{} tokens in each request of {} session(s); its tools were used in {}. Every reply reads them again: ~{} in the period.", fmt_tok(ctx, app, tokens), sessions, used, ctx.money(app, cost, 2)),
-            format!("Sus definiciones ocupan ~{} tokens en cada petición de {} sesión(es); sus herramientas se usaron en {}. Cada respuesta las vuelve a leer: ~{} en el periodo.", fmt_tok(ctx, app, tokens), sessions, used, ctx.money(app, cost, 2)))),
-        "action" => val_s(&ctx.trf(app,
-            format!("Disable {} where you don't need it (/mcp, or enable it per project), or turn on tool search so its tools load only when needed.", srv),
-            format!("Desactiva {} donde no lo necesites (/mcp, o actívalo solo en su proyecto), o activa la búsqueda de herramientas para que se carguen solo al usarlas.", srv))),
-        "verify" => val_s(ctx.tr(app, "The fixed cost card shows that server smaller or gone.", "La tarjeta de coste fijo lo muestra más pequeño o ya no sale.")),
-        "tradeoff" => val_s(ctx.tr(app, "When you do need it, you enable it again.", "Cuando lo necesites, hay que volver a activarlo.")),
-        "metric" => val_i(round_int(tokens)),
-        "metric_label" => val_s(ctx.tr(app, "tokens per request", "tokens por petición")),
-        "tools" => Value::Array(vec![obj! {
-            "n" => val_s("/mcp"),
-            "k" => val_s(ctx.tr(app, "command", "comando")),
-            "why" => val_s(ctx.tr(app, "enable or disable servers", "activar o desactivar servidores")),
-            "cost" => val_s(ctx.tr(app, "free", "gratis")),
-        }]),
-        "prompt" => val_s(&ctx.trf(app,
-            format!("Check where the MCP server {} is configured (~/.claude.json, .mcp.json or a plugin) and propose how to enable it only in the projects that use it. Show me the diff before saving.", srv),
-            format!("Mira dónde está configurado el servidor MCP {} (~/.claude.json, .mcp.json o un plugin) y propón cómo activarlo solo en los proyectos que lo usan. Enséñame el diff antes de guardar.", srv))),
-    } {
-        Value::Object(m) => m,
-        _ => Obj::new(),
-    };
-    Ok(Some(rec))
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- dynamic findings
@@ -2418,6 +2681,20 @@ struct DynCand {
     excess: f64,
     comp: &'static str,
     comp_excess: f64,
+}
+
+// the same slice under another name, or a branch that is most of its project
+fn same_messages(a: &DynCand, b: &DynCand) -> bool {
+    if a.turns == b.turns && (a.excess - b.excess).abs() <= 0.02 * a.excess {
+        return true;
+    }
+    let inside = |branch: &DynCand, project: &DynCand| {
+        branch.dim == "branch"
+            && project.dim == "project"
+            && branch.raw_str.split('\u{1f}').next() == Some(&project.raw_str)
+            && branch.turns > 0.5 * project.turns
+    };
+    inside(a, b) || inside(b, a)
 }
 
 /// Dynamic findings: slices (project, branch, client) whose cost per main turn stands out against the rest.
@@ -2444,9 +2721,24 @@ pub fn dynamic_recs(
     if total_turns == 0.0 || total_cost == 0.0 {
         return Ok(Vec::new());
     }
-    let dims: [(&'static str, &'static str, &'static str, &'static str); 3] = [
-        ("project", "project", "project", "el proyecto"),
-        ("branch", "COALESCE(branch, '')", "branch", "la rama"),
+    // a session belongs to the folder it started in, however it moved around afterwards
+    // worked out once: asking on every row sorted each session thousands of times
+    con.execute_batch(
+        "DROP TABLE IF EXISTS temp.started_in;
+         CREATE TEMP TABLE started_in(session TEXT PRIMARY KEY, project TEXT, ts TEXT);
+         INSERT OR IGNORE INTO started_in SELECT session, project, MIN(ts) FROM msgs WHERE sidechain=0 AND session IS NOT NULL GROUP BY session;",
+    )
+    .map_err(|e| e.to_string())?;
+    let project = "(SELECT s.project FROM started_in s WHERE s.session = msgs.session)";
+    // Windows paths differ only in case for the same folder
+    let fold = if cfg!(windows) { " COLLATE NOCASE" } else { "" };
+    // two repositories both have a main branch
+    let branch = format!(
+        "CASE WHEN COALESCE(branch, '') = '' THEN '' ELSE {project} || char(31) || branch END"
+    );
+    let dims: [(&'static str, &str, &'static str, &'static str); 3] = [
+        ("project", project, "project", "el proyecto"),
+        ("branch", branch.as_str(), "branch", "la rama"),
         ("client", "client", "client", "el cliente"),
     ];
     let mut cand: Vec<DynCand> = Vec::new();
@@ -2455,14 +2747,15 @@ pub fn dynamic_recs(
         let rows = db::q(
             con,
             &format!(
-                "SELECT {} seg, COUNT(*) turns, SUM({}) cost, SUM({}) inp, SUM({}) cw, SUM({}) cr, SUM({}) out, COUNT(DISTINCT session) sessions, COUNT(DISTINCT day) days FROM msgs WHERE sidechain=0 AND {} GROUP BY 1",
+                "SELECT {} seg, COUNT(*) turns, SUM({}) cost, SUM({}) inp, SUM({}) cw, SUM({}) cr, SUM({}) out, COUNT(DISTINCT session) sessions, COUNT(DISTINCT day) days FROM msgs WHERE sidechain=0 AND {} GROUP BY 1{fold}",
                 expr, c_expr, t_str(t, "inp"), t_str(t, "cw"), t_str(t, "cr"), t_str(t, "out"), w
             ),
             a,
         )?;
         for r in rows {
             let raw = r.get("seg").cloned().unwrap_or(Value::Null);
-            if (dim == "branch" && (!py_truthy(&raw) || raw == val_s("HEAD")))
+            if !py_truthy(&raw)
+                || (dim == "branch" && py_str_value(&raw).ends_with("\u{1f}HEAD"))
                 || (dim == "client" && raw == val_s(OTHERS))
             {
                 continue;
@@ -2528,10 +2821,7 @@ pub fn dynamic_recs(
         if picked.len() >= DYN_MAX {
             break;
         }
-        if picked
-            .iter()
-            .any(|p| p.turns == c.turns && (p.excess - c.excess).abs() <= 0.02 * p.excess)
-        {
+        if picked.iter().any(|p| same_messages(p, c)) {
             continue;
         }
         picked.push(c);
@@ -2559,8 +2849,8 @@ pub fn dynamic_recs(
     let actions = |k: &str| -> String {
         match k {
             "cw" => ctx.tr(app,
-                "Shorter sessions and fewer changes mid-session there: /clear between tasks and keep the model, MCP servers and CLAUDE.md stable so the cache is not rewritten.",
-                "Sesiones más cortas y menos cambios a mitad de sesión ahí: /clear entre tareas y mantén estables el modelo, los servidores MCP y CLAUDE.md para que no se reescriba la caché.").to_string(),
+                "Shorter sessions and fewer changes mid-session there: /clear between tasks and keep the model, effort and MCP servers stable so the cache is not rewritten.",
+                "Sesiones más cortas y menos cambios a mitad de sesión ahí: /clear entre tareas y mantén estables el modelo, el esfuerzo y los servidores MCP para que no se reescriba la caché.").to_string(),
             "cr" => ctx.tr(app,
                 "The conversations there get big: /compact or /clear earlier, and read files by ranges.",
                 "Ahí las conversaciones se hacen grandes: /compact o /clear antes y lee los ficheros por rangos.").to_string(),
@@ -2577,17 +2867,28 @@ pub fn dynamic_recs(
         let r = &c.r;
         let name = if c.dim == "project" {
             crate::config::short_path(app, ctx, &c.raw_str)
+        } else if let Some((repo, branch)) = c.raw_str.split_once('\u{1f}') {
+            format!("{branch} ({})", crate::config::short_path(app, ctx, repo))
         } else {
             c.raw_str.clone()
         };
         let ratio = c.cpt / c.rest_cpt;
+        let mut br_args = vec![
+            s(&week_ago),
+            s(&month_ago),
+            s(&today_iso),
+            db::from_json(&c.raw),
+        ];
+        br_args.extend(a[1..].iter().cloned());
         let br_rows = db::q(
             con,
             &format!(
-                "SELECT CASE WHEN day >= ? THEN 1 ELSE 0 END af, COUNT(*), SUM({}) FROM msgs WHERE sidechain=0 AND src='claude' AND day >= ? AND day <= ? AND {} = ? GROUP BY 1",
-                c_expr, c.expr
+                "SELECT CASE WHEN day >= ? THEN 1 ELSE 0 END af, COUNT(*), SUM({}) FROM msgs WHERE sidechain=0 AND src='claude' AND day >= ? AND day <= ? AND {} = ?{fold} AND {} GROUP BY 1",
+                c_expr,
+                c.expr,
+                w.replacen("day >= ?", "1=1", 1)
             ),
-            &[s(&week_ago), s(&month_ago), s(&today_iso), db::from_json(&c.raw)],
+            &br_args,
         )?;
         let mut br0: Option<(f64, f64)> = None;
         let mut br1: Option<(f64, f64)> = None;
@@ -2605,7 +2906,8 @@ pub fn dynamic_recs(
         let mean = |x: Option<(f64, f64)>| {
             x.and_then(|(n, co)| if n != 0.0 { Some(co / n) } else { None })
         };
-        let bm = _benchmark(mean(br0), mean(br1), BENCH_DAYS, Some(&week_ago), "money");
+        let mut bm = _benchmark(mean(br0), mean(br1), BENCH_DAYS, Some(&week_ago), "money");
+        bm.insert("weeks".to_string(), Value::Bool(true));
         let share = 100.0 * c.excess / total_cost;
         let id = format!(
             "dyn-{:08x}",
@@ -2626,9 +2928,9 @@ pub fn dynamic_recs(
             "impact_note" => val_s(ctx.tr(app, "excess over the cost per turn of the rest, in the period", "exceso sobre el coste por turno del resto, en el periodo")),
             "confidence" => val_s(ctx.tr(app, "medium: automatic scan of your data", "media: escaneo automático de tus datos")),
             "evidence" => val_s(&ctx.trf(app,
-                format!("{} main turn(s) in {} cost {} ({} per turn); the rest cost {} per turn. Most of the gap is {}: {} more in the period. Excess in total: ≈{} ({}% of the period's cost).",
+                format!("{} main turn(s) in {} cost {} ({} per turn); the rest cost {} per turn. Most of the gap is {}: {} more in the period. Excess in total: ≈{} ({}% of the main conversation's cost).",
                     turns_txt, name, ctx.money(app, f_of(r, "cost"), 2), ctx.money(app, c.cpt, 2), ctx.money(app, c.rest_cpt, 2), comp_name, ctx.money(app, c.comp_excess, 2), ctx.money(app, c.excess, 2), ctx.fnum(app, share, 0)),
-                format!("{} turno(s) principal(es) en {} costaron {} ({} por turno); el resto costó {} por turno. La mayor parte de la diferencia es {}: {} más en el periodo. Exceso total: ≈{} ({}% del coste del periodo).",
+                format!("{} turno(s) principal(es) en {} costaron {} ({} por turno); el resto costó {} por turno. La mayor parte de la diferencia es {}: {} más en el periodo. Exceso total: ≈{} ({}% del coste de la conversación principal).",
                     turns_txt, name, ctx.money(app, f_of(r, "cost"), 2), ctx.money(app, c.cpt, 2), ctx.money(app, c.rest_cpt, 2), comp_name, ctx.money(app, c.comp_excess, 2), ctx.money(app, c.excess, 2), ctx.fnum(app, share, 0)))),
             "action" => val_s(&actions(c.comp)),
             "verify" => val_s(ctx.tr(app, "Its cost per turn gets close to the rest and this card disappears.", "Su coste por turno se acerca al del resto y esta tarjeta desaparece.")),
@@ -2692,6 +2994,28 @@ pub fn recommendations(
     .map(|r| i_of(r, "n"))
     .unwrap_or(0);
     let applied = py_truthy(&acw);
+    // sessions from before the change cannot count against it
+    let since_change = db::q(con, "SELECT day FROM applied WHERE id='ctx'", &[])?
+        .first()
+        .map(|r| str_of(r, "day"))
+        .filter(|d| d.as_str() > cut);
+    let after_big = match &since_change {
+        Some(day) => {
+            let mut args = p1.clone();
+            args[0] = s(day);
+            db::q(
+                con,
+                &format!(
+                    "SELECT COUNT(DISTINCT session) n FROM msgs WHERE sidechain=0 AND day > ? AND {ctx_expr} > ? AND {w}"
+                ),
+                &args,
+            )?
+            .first()
+            .map(|r| i_of(r, "n"))
+            .unwrap_or(0)
+        }
+        None => after_big,
+    };
     let mut seen: Vec<String> = Vec::new();
     if cfg.get("statusline").map(py_truthy).unwrap_or(false) {
         seen.push("statusLine".to_string());
@@ -2701,17 +3025,19 @@ pub fn recommendations(
             seen.push(py_str_value(x));
         }
     }
-    let ss = format!(
+    // before and after the cut do not depend on the period on screen
+    let all_time = w.replacen("day >= ?", "1=1", 1);
+    let ss_all = format!(
         " AND session IN (SELECT DISTINCT session FROM msgs WHERE {})",
-        w
+        all_time
     );
     let mut pc: Vec<SqlArg> = vec![s(cut), s(cut)];
-    pc.extend(a.iter().cloned());
+    pc.extend(a[1..].iter().cloned());
     let cmp_ = db::q(
         con,
         &format!(
-            "SELECT SUM(day >= ?) af, SUM(day < ?) bf FROM compacts WHERE 1=1 {}",
-            ss
+            "SELECT SUM(day >= ?) af, SUM(day < ?) bf FROM compacts WHERE sidechain=0 {}",
+            ss_all
         ),
         &pc,
     )?
@@ -2722,7 +3048,7 @@ pub fn recommendations(
         con,
         &format!(
             "SELECT COUNT(DISTINCT CASE WHEN day >= ? THEN day END) af, COUNT(DISTINCT CASE WHEN day < ? THEN day END) bf FROM msgs WHERE {}",
-            w
+            all_time
         ),
         &pc,
     )?
@@ -2737,7 +3063,8 @@ pub fn recommendations(
             "-".to_string()
         }
     };
-    let limit_str = fmt_tok(ctx, app, limit);
+    // the count and the excess of the period are measured against the fixed reference
+    let over_str = fmt_tok(ctx, app, crate::data::CTX_LIMIT as f64);
     let limit11_str = fmt_tok(ctx, app, limit * 1.1);
     let big_sessions = py_str_value(k.get("big_sessions").unwrap_or(&Value::Null));
     let over = f_of(k, "over");
@@ -2746,11 +3073,20 @@ pub fn recommendations(
     } else {
         0.0
     };
+    // only a configured limit explains where sessions stop growing
+    let (why_en, why_es) = if py_truthy(&acw) && f_of(&dd, "af") > 0.0 {
+        (
+            ", because autocompact only steps in there",
+            ", porque el autocompact solo actúa ahí",
+        )
+    } else {
+        ("", "")
+    };
     let mut ev_ctx = ctx.trf(app,
-        format!("{} session(s) grew past {} tokens. Every reply resends the whole conversation, so the excess cost ~{} ({}% of the period). Since {}: {} session(s) still went above {}, because autocompact only steps in there. Compactions (Claude summarising the chat): {} before the cut → {} after; each one costs a summary and a cache rewrite.",
-            big_sessions, limit_str, ctx.money(app, over, 0), pf(pct_over, 0), cut, after_big, limit11_str, rate(f_of(&cmp_, "bf"), f_of(&dd, "bf")), rate(f_of(&cmp_, "af"), n_af)),
-        format!("{} sesión(es) pasaron de {} tokens. Cada respuesta reenvía toda la conversación, así que el exceso costó ~{} ({}% del periodo). Desde el {}: {} sesión(es) aún pasaron de {}, porque el autocompact solo actúa ahí. Compactaciones (Claude resume la charla): {} antes del corte → {} después; cada una cuesta un resumen y reescribir la caché.",
-            big_sessions, limit_str, ctx.money(app, over, 0), pf(pct_over, 0), cut, after_big, limit11_str, rate(f_of(&cmp_, "bf"), f_of(&dd, "bf")), rate(f_of(&cmp_, "af"), n_af)));
+        format!("{} session(s) grew past {} tokens. Every reply resends the whole conversation, so the excess cost ~{} ({}% of the period). Since {}: {} session(s) still went above {}{}. Compactions (Claude summarising the chat): {} before the cut → {} after; each one costs a summary and a cache rewrite.",
+            big_sessions, over_str, ctx.money(app, over, 0), pf(pct_over, 0), cut, after_big, limit11_str, why_en, rate(f_of(&cmp_, "bf"), f_of(&dd, "bf")), rate(f_of(&cmp_, "af"), n_af)),
+        format!("{} sesión(es) pasaron de {} tokens. Cada respuesta reenvía toda la conversación, así que el exceso costó ~{} ({}% del periodo). Desde el {}: {} sesión(es) aún pasaron de {}{}. Compactaciones (Claude resume la charla): {} antes del corte → {} después; cada una cuesta un resumen y reescribir la caché.",
+            big_sessions, over_str, ctx.money(app, over, 0), pf(pct_over, 0), cut, after_big, limit11_str, why_es, rate(f_of(&cmp_, "bf"), f_of(&dd, "bf")), rate(f_of(&cmp_, "af"), n_af)));
     if !seen.is_empty() {
         let joined = seen.join(", ");
         ev_ctx.push_str(&ctx.trf(
@@ -2800,19 +3136,21 @@ pub fn recommendations(
             "With the update-config skill, add \"autoCompactWindow\": 300000 to ~/.claude/settings.json without touching any other key. Show me the diff before saving.",
             "Con la skill update-config, añade \"autoCompactWindow\": 300000 a ~/.claude/settings.json sin tocar ninguna otra clave. Enséñame el diff antes de guardar.").to_string()
     };
-    recs.push(match obj! {
+    // nothing over the limit and nothing applied to follow: there is nothing to say
+    if applied || f_of(k, "big_sessions") > 0.0 {
+        recs.push(match obj! {
         "id" => val_s("ctx"),
-        "title" => val_s(&ctx.trf(app, format!("Long conversations cost extra (context above {})", limit_str), format!("Las conversaciones largas cuestan de más (contexto sobre {})", limit_str))),
+        "title" => val_s(&ctx.trf(app, format!("Long conversations cost extra (context above {})", over_str), format!("Las conversaciones largas cuestan de más (contexto sobre {})", over_str))),
         "status" => val_s(if applied { if after_big != 0 { "warn" } else { "ok" } } else { "todo" }),
         "impact" => k.get("over").cloned().unwrap_or(Value::Null),
         "impact_note" => val_s(ctx.tr(app, "upper bound: cost of the resent excess; compacting costs a summary and rewriting the cache", "techo: coste del exceso reenviado; compactar cuesta un resumen y reescribir la caché")),
         "confidence" => val_s(ctx.tr(app, "medium", "media")),
         "evidence" => val_s(&ev_ctx),
         "action" => val_s(&ctx_action),
-        "verify" => val_s(ctx.tr(app, "Compactions per day go down: every timely /clear is one compaction fewer.", "Las compactaciones por día bajan: cada /clear a tiempo es una compactación menos.")),
+        "verify" => val_s(ctx.tr(app, "Fewer sessions go over the limit. A lower autocompact limit means more compactions, not fewer.", "Menos sesiones pasan del límite. Un límite de autocompact más bajo trae más compactaciones, no menos.")),
         "tradeoff" => val_s(ctx.tr(app, "Every compaction loses conversation detail: it may force re-reading files.", "Cada compactación pierde detalle de la conversación: puede obligar a releer ficheros.")),
-        "metric" => k.get("compacts").cloned().unwrap_or(Value::Null),
-        "metric_label" => val_s(ctx.tr(app, "compactions in the period", "compactaciones en el periodo")),
+        "metric" => val_i(if applied { after_big } else { round_int(f_of(k, "big_sessions")) }),
+        "metric_label" => val_s(ctx.tr(app, "sessions over the limit", "sesiones por encima del límite")),
         "sample_days" => val_i(n_af as i64),
         "tools" => Value::Array(vec![obj! {
             "n" => val_s("/context"),
@@ -2821,17 +3159,20 @@ pub fn recommendations(
             "cost" => val_s(ctx.tr(app, "free", "gratis")),
         }]),
         "prompt" => val_s(&ctx_prompt),
+        "no_apply" => Value::Bool(cfg_truthy("acw_override")),
     } {
         Value::Object(m) => m,
         _ => Obj::new(),
     });
+    }
 
     // 2) Long pauses: the cache expires and is rewritten in full
     let pauses = |where_sql: &str, args: &[SqlArg]| -> Result<(i64, f64), String> {
+        // the previous message is looked up before filtering: an overnight pause starts outside the period
         let rows = db::q(
             con,
             &format!(
-                "SELECT session, ts, {} FROM msgs WHERE sidechain=0 AND src='claude' AND {} ORDER BY session, ts",
+                "SELECT session, ts, {}, prev_ts FROM (SELECT *, LAG(ts) OVER (PARTITION BY session ORDER BY ts) prev_ts FROM msgs WHERE sidechain=0 AND src='claude') AS msgs WHERE {} ORDER BY session, ts",
                 t_str(t, "cw"),
                 where_sql
             ),
@@ -2839,29 +3180,25 @@ pub fn recommendations(
         )?;
         let mut n = 0i64;
         let mut cost = 0.0f64;
-        let mut prev: Option<(String, Option<DateTime<FixedOffset>>)> = None;
         for r in &rows {
-            let sid = str_of(r, "session");
-            let tval = r.get("ts").cloned().unwrap_or(Value::Null);
-            let tt = local(&tval);
-            let cwc = r.values().nth(2).and_then(num_f).unwrap_or(0.0);
-            if let Some((psid, pt)) = &prev {
-                if *psid == sid
-                    && tt.is_some()
-                    && pt.is_some()
-                    && total_seconds(tt.unwrap(), pt.unwrap()) > 3600.0
-                {
+            let tt = r.get("ts").and_then(local);
+            let before = r.get("prev_ts").and_then(local);
+            if let (Some(tt), Some(before)) = (tt, before) {
+                if total_seconds(tt, before) > 3600.0 {
                     n += 1;
-                    cost += cwc;
+                    cost += r.values().nth(2).and_then(num_f).unwrap_or(0.0);
                 }
             }
-            prev = Some((sid, tt));
         }
         Ok((n, cost))
     };
     let (gaps, gcost) = pauses(w, a)?;
     let gap_hook = cfg_truthy("gap_hook");
-    let hook_ts = seen_since(con, "gap_hook", gap_hook)?;
+    let hook_ts = if cfg_truthy("unreadable") {
+        None
+    } else {
+        seen_since(con, "gap_hook", gap_hook)?
+    };
     let gaps_status: &str;
     let gaps_metric: Value;
     let gaps_label: String;
@@ -2879,7 +3216,7 @@ pub fn recommendations(
             .unwrap_or(0) as f64
             / 1e6
             / 86400.0;
-        let (n_after, c_after) = pauses("ts >= ?", &[s(hts)])?;
+        let (_, c_after) = pauses("ts >= ? AND prev_ts >= ?", &[s(hts), s(hts)])?;
         let tot_after = db::q(
             con,
             &format!(
@@ -2913,7 +3250,10 @@ pub fn recommendations(
             .format("%Y-%m-%dT%H:%M:%S.000Z")
             .to_string();
         let (_, c_before) = if span >= 1.0 {
-            pauses("ts >= ? AND ts < ?", &[s(&frm), s(hts)])?
+            pauses(
+                "ts >= ? AND ts < ? AND prev_ts >= ?",
+                &[s(&frm), s(hts), s(&frm)],
+            )?
         } else {
             (0, 0.0)
         };
@@ -2944,6 +3284,12 @@ pub fn recommendations(
             )
         };
         let good = share_after <= (share_before * 0.5).max(0.01);
+        // the verdict looks at all your use; the figures on the card obey period and client
+        let mut shown_args = a.to_vec();
+        shown_args.extend([s(hts), s(hts)]);
+        let (n_shown, c_shown) = pauses(&format!("{w} AND ts >= ? AND prev_ts >= ?"), &shown_args)?;
+        // passed only by being negligible: it cannot also read as "not improving"
+        let negligible = good && share_after > share_before * 0.5;
         let ready = (on + chrono::Duration::days(7))
             .format("%Y-%m-%d")
             .to_string();
@@ -2952,6 +3298,13 @@ pub fn recommendations(
             ctx.trf(app,
                 format!("It will count as working on {} if pauses weigh less than half of what they weighed in your spend before (or under 1 %).", ready),
                 format!("Se dará por funcionando el {} si las pausas pesan menos de la mitad que antes en tu gasto (o por debajo del 1 %).", ready))
+        } else if negligible {
+            ctx.tr(
+                app,
+                "Working: pauses weigh under 1 % of your spend.",
+                "Funciona: las pausas pesan menos del 1 % de tu gasto.",
+            )
+            .to_string()
         } else if good {
             ctx.tr(
                 app,
@@ -2963,15 +3316,15 @@ pub fn recommendations(
             ctx.tr(app, "Still high: when the warning shows, save the state and /clear instead of resending.", "Sigue alto: cuando salte el aviso, guarda el estado y haz /clear en vez de reenviar.").to_string()
         };
         gaps_evidence = ctx.trf(app,
-            format!("Hook on since {}. Since then, {} pause(s) over 1 h cost {}, {} of your spend; before the hook they were {}. {}", hook_day, n_after, ctx.money(app, c_after, 1), pct(share_after), pct(share_before), verdict),
-            format!("Hook puesto desde el {}. Desde entonces, {} pausa(s) de más de 1 h costaron {}, el {} de tu gasto; antes del hook eran el {}. {}", hook_day, n_after, ctx.money(app, c_after, 1), pct(share_after), pct(share_before), verdict));
+            format!("Hook on since {}. In this view, {} pause(s) over 1 h since then cost {}. Over all your use they are {} of the spend; before the hook they were {}. {}", hook_day, n_shown, ctx.money(app, c_shown, 1), pct(share_after), pct(share_before), verdict),
+            format!("Hook puesto desde el {}. En esta vista, {} pausa(s) de más de 1 h desde entonces costaron {}. En todo tu uso son el {} del gasto; antes del hook eran el {}. {}", hook_day, n_shown, ctx.money(app, c_shown, 1), pct(share_after), pct(share_before), verdict));
         gaps_status = status;
-        gaps_metric = val_i(n_after);
+        gaps_metric = val_i(n_shown);
         gaps_label = ctx
             .tr(app, "pauses since the hook", "pausas desde el hook")
             .to_string();
-        gaps_impact = c_after;
-        let bench_before = if tot_before != 0.0 && span >= 1.0 {
+        gaps_impact = c_shown;
+        let bench_before = if tot_before != 0.0 && span >= 1.0 && !negligible {
             Some(100.0 * share_before)
         } else {
             None
@@ -3010,8 +3363,8 @@ pub fn recommendations(
             String::new()
         } else {
             ctx.tr(app,
-                "With the update-config skill, create a UserPromptSubmit hook in ~/.claude/settings.json (script in ~/.claude/hooks/, only bash or standard-library python3). It must read transcript_path from the input JSON, check the timestamp of the last assistant reply (the current prompt may already be written) and, if more than 60 minutes have passed and the transcript is over 1 MB, block the message ONCE per session (exit 2, marker in a temp file) with: \"The cache has expired. Save the state and /clear, or resend the message to continue\". On any error, exit 0 with no output. Test it with a sample JSON before enabling it and show me the diff.",
-                "Con la skill update-config, crea un hook UserPromptSubmit en ~/.claude/settings.json (script en ~/.claude/hooks/, solo bash o python3 de la biblioteca estándar). Debe leer transcript_path del JSON de entrada, mirar la marca de tiempo de la última respuesta del asistente (el prompt actual puede estar ya escrito) y, si han pasado más de 60 minutos y el transcript pesa más de 1 MB, bloquear el mensaje UNA sola vez por sesión (exit 2, marca en un fichero temporal) con: «La caché ha caducado. Guarda el estado y haz /clear, o reenvía el mensaje para seguir». En cualquier error, exit 0 sin salida. Pruébalo con un JSON de ejemplo antes de activarlo y enséñame el diff.").to_string()
+                "With the update-config skill, create a UserPromptSubmit hook in ~/.claude/settings.json (script ~/.claude/hooks/tokenometro-cache-gap.py, keep that name; only bash or standard-library python3). It must read transcript_path from the input JSON, check the timestamp of the last assistant reply (the current prompt may already be written) and, if more than 60 minutes have passed and the transcript is over 1 MB, block the message ONCE per session (exit 2, marker in a temp file) with: \"The cache has expired. Save the state and /clear, or resend the message to continue\". On any error, exit 0 with no output. Test it with a sample JSON before enabling it and show me the diff.",
+                "Con la skill update-config, crea un hook UserPromptSubmit en ~/.claude/settings.json (script ~/.claude/hooks/tokenometro-cache-gap.py, respeta ese nombre; solo bash o python3 de la biblioteca estándar). Debe leer transcript_path del JSON de entrada, mirar la marca de tiempo de la última respuesta del asistente (el prompt actual puede estar ya escrito) y, si han pasado más de 60 minutos y el transcript pesa más de 1 MB, bloquear el mensaje UNA sola vez por sesión (exit 2, marca en un fichero temporal) con: «La caché ha caducado. Guarda el estado y haz /clear, o reenvía el mensaje para seguir». En cualquier error, exit 0 sin salida. Pruébalo con un JSON de ejemplo antes de activarlo y enséñame el diff.").to_string()
         };
         recs.push(match obj! {
             "id" => val_s("gaps"),
@@ -3036,25 +3389,62 @@ pub fn recommendations(
     }
 
     // 3) Subagents on Opus despite CLAUDE_CODE_SUBAGENT_MODEL
+    // "dear" is whatever costs more than Sonnet today, not one model name
+    let prices = crate::prices::load_prices(&app.paths);
+    let lookup = crate::prices::price_of(&prices);
+    let sonnet = lookup.get("claude-sonnet-5-6").clone();
+    // the share of a row's cost that the same tokens at Sonnet's price would not have cost
+    let cheaper = |x: &Obj| {
+        let at_sonnet: f64 = [
+            ("inp", "input"),
+            ("out", "output"),
+            ("cr", "cache_read"),
+            ("cw5", "cache_write_5m"),
+            ("cw1h", "cache_write_1h"),
+        ]
+        .iter()
+        .map(|(tokens, price)| f_of(x, tokens) * price_f(&sonnet, price) / 1e6)
+        .sum();
+        1.0 - at_sonnet / f_of(x, "cost").max(1e-9)
+    };
+    const TOKENS: &str = "SUM(inp) inp, SUM(out) out, SUM(cr) cr, SUM(cw5) cw5, SUM(cw1h) cw1h";
+    // since the cut, whatever period is on screen
+    let scope = w.replacen("day >= ?", "1=1", 1);
     let mut p_opus: Vec<SqlArg> = vec![s(cut)];
-    p_opus.extend(a.iter().cloned());
+    p_opus.extend(a[1..].iter().cloned());
     let opus = db::q(
         con,
         &format!(
-            "SELECT agent, session, SUM({}) cost FROM msgs WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {} GROUP BY agent",
-            c_expr, w
+            "SELECT agent, session, model, {TOKENS}, SUM({}) cost FROM msgs WHERE sidechain=1 AND day >= ? AND {} GROUP BY agent, model",
+            c_expr, scope
         ),
         &p_opus,
     )?;
     let mut by_type: Vec<(String, f64)> = Vec::new();
+    let mut saved: HashMap<String, f64> = HashMap::new();
+    let mut dear: Vec<String> = Vec::new();
+    let mut extra_cheap: Vec<(String, f64)> = Vec::new();
     for x in &opus {
-        let meta = agent_meta(&app.paths, x.get("session"), x.get("agent"));
+        let model = str_of(x, "model");
+        let ratio = cheaper(x);
+        let meta = known_agent_meta(con, &app.paths, x.get("session"), x.get("agent"));
         let t = meta
             .get("agentType")
             .filter(|v| py_truthy(v))
             .map(py_str_value)
             .unwrap_or_else(|| "?".to_string());
         let c = f_of(x, "cost");
+        if ratio <= 0.01 {
+            if ratio < -0.01 {
+                // moving these to Sonnet would cost more
+                extra_cheap.push((t, c * (1.0 / (1.0 - ratio) - 1.0)));
+            }
+            continue;
+        }
+        *saved.entry(t.clone()).or_default() += c * ratio;
+        if !dear.contains(&model) {
+            dear.push(model);
+        }
         if let Some(e) = by_type.iter_mut().find(|(name, _)| *name == t) {
             e.1 += c;
         } else {
@@ -3067,7 +3457,40 @@ pub fn recommendations(
         Some(Value::Array(arr)) => arr.iter().map(py_str_value).collect(),
         _ => Vec::new(),
     };
-    if subagent_model_truthy && (!by_type.is_empty() || !plugin_agents.is_empty()) {
+    let listed = |key: &str| -> HashSet<String> {
+        match cfg.get(key) {
+            Some(Value::Array(arr)) => arr.iter().map(py_str_value).collect(),
+            _ => HashSet::new(),
+        }
+    };
+    let own_model = listed("own_model_agents");
+    // the variable does not reach these: an agent's own model, and the built-in Explore and Plan
+    let follows = |t: &str| !own_model.contains(t) && t != "Explore" && t != "Plan";
+    let declared_opus: Vec<(String, f64)> = by_type
+        .iter()
+        .filter(|(t, _)| listed("own_opus_agents").contains(t))
+        .cloned()
+        .collect();
+    dear.sort();
+    let dear = dear.join(", ");
+    // a variable that itself names a dear model is the cause, and a forced one beats definitions
+    let variable = subagent_model_truthy.then(|| py_str_value(&subagent_model_val));
+    let variable_is_dear = variable
+        .as_deref()
+        .is_some_and(|m| ["opus", "fable", "mythos"].iter().any(|x| m.contains(x)));
+    let forced = cfg_truthy("subagent_force") && subagent_model_truthy;
+    let plugin_agents = if variable_is_dear || forced {
+        Vec::new()
+    } else {
+        plugin_agents
+    };
+    let opus_types = if subagent_model_truthy {
+        by_type.clone()
+    } else {
+        declared_opus
+    };
+    if !opus_types.is_empty() || (subagent_model_truthy && !plugin_agents.is_empty()) {
+        let by_type = opus_types;
         let tot: f64 = by_type.iter().map(|(_, c)| *c).sum();
         let pending: Vec<String> = plugin_agents.iter().take(6).cloned().collect();
         let listing = pending.join(", ");
@@ -3091,8 +3514,17 @@ pub fn recommendations(
         } else {
             String::new()
         };
-        let sm_s = py_str_value(&subagent_model_val);
+        let sm_s = if subagent_model_truthy {
+            py_str_value(&subagent_model_val)
+        } else {
+            "…".to_string()
+        };
         let mut ev = cost_line;
+        if variable_is_dear {
+            ev.push_str(&ctx.trf(app,
+                format!("CLAUDE_CODE_SUBAGENT_MODEL={sm_s} is what sends them to that model: set it to sonnet. "),
+                format!("Lo que los manda a ese modelo es CLAUDE_CODE_SUBAGENT_MODEL={sm_s}: ponla en sonnet. ")));
+        }
         if !pending.is_empty() {
             ev.push_str(&ctx.trf(app,
                 format!("These agents set model: opus in their own definition, which overrides CLAUDE_CODE_SUBAGENT_MODEL={}: ", sm_s),
@@ -3113,17 +3545,45 @@ pub fn recommendations(
                 format!("Estos subagentes gastaron Opus desde el {}: {}. Busca la definición de cada uno (caché de plugins o ~/.claude/agents/). Sin tocar la caché del plugin, copia a ~/.claude/agents/ los que fijan model: opus con model: sonnet y el sufijo -sonnet en el name (salta los que ya tengan copia -sonnet) y después añade una línea a ~/.claude/CLAUDE.md para que se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas.", cut, names_joined))
         };
         let sym = ctx.sym(app);
+        let title = if by_type.is_empty() {
+            ctx.tr(
+                app,
+                "Some agents set a model dearer than Sonnet in their definition",
+                "Hay agentes con un modelo más caro que Sonnet en su definición",
+            )
+        } else {
+            ctx.tr(
+                app,
+                "Helper agents still run on models dearer than Sonnet",
+                "Hay subagentes que siguen usando modelos más caros que Sonnet",
+            )
+        };
+        let reviews = by_type
+            .iter()
+            .map(|(t, _)| t)
+            .chain(&pending)
+            .any(|t| t.contains("review"));
+        let tradeoff = if reviews {
+            ctx.tr(app, "Some are code reviews: Sonnet may find fewer issues. Keep Opus only on the final reviewer if you value it more.", "Algunos son revisiones de código: Sonnet puede encontrar menos. Dejar Opus solo en el revisor final si se valora más.")
+        } else {
+            ctx.tr(
+                app,
+                "Sonnet may do these tasks worse. Keep Opus on the ones where you value it more.",
+                "Sonnet puede hacer peor estas tareas. Dejar Opus en las que se valore más.",
+            )
+        };
         recs.push(match obj! {
             "id" => val_s("opus-agents"),
-            "title" => val_s(ctx.tr(app, "Helper agents still use Opus, the priciest model", "Hay subagentes que siguen usando Opus, el modelo más caro")),
+            "title" => val_s(title),
+            "impact_since" => val_s(cut),
             "status" => val_s(if !by_type.is_empty() { "todo" } else { "info" }),
-            "impact" => val_f(tot * 0.5),
-            "impact_note" => val_s(ctx.tr(app, "Sonnet costs half of Opus (prices.json)", "Sonnet cuesta la mitad que Opus (prices.json)")),
+            "impact" => val_f(by_type.iter().filter_map(|(t, _)| saved.get(t)).sum()),
+            "impact_note" => val_s(ctx.tr(app, "the same tokens at Sonnet's price", "los mismos tokens a precio de Sonnet")),
             "confidence" => val_s(ctx.tr(app, "medium", "media")),
-            "evidence" => val_s(&ev),
+            "evidence" => val_s(&if dear.is_empty() { ev.clone() } else { format!("{ev} ({dear})") }),
             "action" => val_s(ctx.tr(app, "Do not edit the plugin cache (it is overwritten on update). Either ask in the global CLAUDE.md to pass model: sonnet when launching those agents, or copy the agent to ~/.claude/agents/ with model: sonnet and use the copy.", "No editar la caché del plugin (se pisa al actualizar). O bien pedir en el CLAUDE.md global que al lanzar esos agentes se pase model: sonnet, o copiar el agente a ~/.claude/agents/ con model: sonnet y usar la copia.")),
             "verify" => val_s(ctx.tr(app, "This card's amount drops to 0 and «Costliest subagents» shows them on Sonnet.", "El importe de esta tarjeta baja a 0 y «Subagentes más caros» los muestra con Sonnet.")),
-            "tradeoff" => val_s(ctx.tr(app, "These are code reviews: Sonnet may find fewer issues. Keep Opus only on the final reviewer if you value it more.", "Son revisiones de código: Sonnet puede encontrar menos. Dejar Opus solo en el revisor final si se valora más.")),
+            "tradeoff" => val_s(tradeoff),
             "metric" => val_f(round_n(tot, 2)),
             "metric_label" => val_s(&ctx.trf(app, format!("{} of subagents on Opus since the cut", sym), format!("{} de subagentes con Opus desde el corte", sym))),
             "metric_money" => Value::Bool(true),
@@ -3131,7 +3591,7 @@ pub fn recommendations(
                 "n" => val_s("~/.claude/agents/"),
                 "k" => val_s(ctx.tr(app, "own agent", "agente propio")),
                 "why" => val_s(ctx.tr(app, "a copy with model: sonnet is not overwritten when the plugin updates", "una copia con model: sonnet no se pisa al actualizar el plugin")),
-                "cost" => val_s(ctx.tr(app, "half per call", "la mitad por llamada")),
+                "cost" => val_s(ctx.tr(app, "cheaper per call", "más barato por llamada")),
             }]),
             "prompt" => val_s(&prompt),
         } {
@@ -3147,24 +3607,47 @@ pub fn recommendations(
         &[],
     )?;
     let mine = mine_rows.first().and_then(|r| opt_str(r, "day"));
-    if (!subagent_model_truthy && !by_type.is_empty()) || mine.is_some() {
+    let net: f64 = by_type
+        .iter()
+        .filter(|(t, _)| follows(t))
+        .filter_map(|(t, _)| saved.get(t))
+        .sum::<f64>()
+        - extra_cheap
+            .iter()
+            .filter(|(t, _)| follows(t))
+            .map(|(_, c)| *c)
+            .sum::<f64>();
+    if (!subagent_model_truthy && net > 0.0) || mine.is_some() {
         let since = mine.clone().unwrap_or_else(|| cut.to_string());
-        let after: f64 = if mine.is_some() {
+        // what they cost, and how much of it Sonnet would have saved
+        let (after, avoidable): (f64, f64) = if mine.is_some() {
             let mut pa: Vec<SqlArg> = vec![s(&since)];
-            pa.extend(a.iter().cloned());
-            db::q(
+            pa.extend(a[1..].iter().cloned());
+            let rows = db::q(
                 con,
                 &format!(
-                    "SELECT COALESCE(SUM({}),0) c FROM msgs WHERE sidechain=1 AND model LIKE '%opus%' AND day >= ? AND {}",
-                    c_expr, w
+                    "SELECT agent, session, {TOKENS}, SUM({}) cost FROM msgs WHERE sidechain=1 AND (model LIKE '%opus%' OR model LIKE '%fable%' OR model LIKE '%mythos%') AND day >= ? AND {} GROUP BY agent, model",
+                    c_expr, scope
                 ),
                 &pa,
-            )?
-            .first()
-            .map(|r| f_of(r, "c"))
-            .unwrap_or(0.0)
+            )?;
+            rows.iter()
+                .filter(|x| {
+                    let meta = known_agent_meta(con, &app.paths, x.get("session"), x.get("agent"));
+                    let t = meta.get("agentType").map(py_str_value).unwrap_or_default();
+                    follows(&t)
+                })
+                .fold((0.0, 0.0), |(cost, save), r| {
+                    let c = f_of(r, "cost");
+                    (cost + c, save + c * cheaper(r).max(0.0))
+                })
         } else {
-            by_type.iter().map(|(_, c)| *c).sum()
+            let cost = by_type
+                .iter()
+                .filter(|(t, _)| follows(t))
+                .map(|(_, c)| *c)
+                .sum();
+            (cost, net)
         };
         let status = if mine.is_some() {
             if after < 0.5 {
@@ -3178,17 +3661,18 @@ pub fn recommendations(
         let sym = ctx.sym(app);
         recs.push(match obj! {
             "id" => val_s("subagent-model"),
+            "impact_since" => val_s(&since),
             "title" => val_s(ctx.tr(app, "Subagents run on the main model (Opus) by default", "Los subagentes usan por defecto el modelo principal (Opus)")),
             "status" => val_s(status),
-            "impact" => val_f(after * 0.5),
-            "impact_note" => val_s(ctx.tr(app, "Sonnet costs half of Opus (prices.json)", "Sonnet cuesta la mitad que Opus (prices.json)")),
+            "impact" => val_f(avoidable),
+            "impact_note" => val_s(ctx.tr(app, "the same tokens at Sonnet's price", "los mismos tokens a precio de Sonnet")),
             "confidence" => val_s(ctx.tr(app, "medium", "media")),
             "evidence" => val_s(&ctx.trf(app,
                 format!("Since {}, subagents on Opus cost {}. Without CLAUDE_CODE_SUBAGENT_MODEL each subagent uses the model of the session that launched it, even for searching or reading files.", since, ctx.money(app, after, 2)),
                 format!("Desde el {}, los subagentes con Opus costaron {}. Sin CLAUDE_CODE_SUBAGENT_MODEL cada subagente usa el modelo de la sesión que lo lanza, aunque solo sea para buscar o leer ficheros.", since, ctx.money(app, after, 2)))),
             "action" => val_s(ctx.tr(app, "Set \"env\": {\"CLAUDE_CODE_SUBAGENT_MODEL\": \"sonnet\"} in ~/.claude/settings.json; an agent that needs Opus can still ask for it.", "Pon \"env\": {\"CLAUDE_CODE_SUBAGENT_MODEL\": \"sonnet\"} en ~/.claude/settings.json; un agente que necesite Opus puede seguir pidiéndolo.")),
             "verify" => val_s(ctx.tr(app, "«Costliest subagents» shows Sonnet and this card's amount drops.", "«Subagentes más caros» muestra Sonnet y el importe de esta tarjeta baja.")),
-            "tradeoff" => val_s(ctx.tr(app, "Subagents doing reviews or hard research may do a bit worse.", "Los subagentes que revisan código o investigan algo difícil pueden hacerlo algo peor.")),
+            "tradeoff" => val_s(ctx.tr(app, "Subagents doing reviews or hard research may do a bit worse, and those of Haiku sessions would cost more.", "Los subagentes que revisan código o investigan algo difícil pueden hacerlo algo peor, y los de sesiones en Haiku costarían más.")),
             "metric" => val_f(round_n(after, 2)),
             "metric_money" => Value::Bool(true),
             "metric_label" => val_s(&ctx.trf(app, format!("{} of subagents on Opus", sym), format!("{} de subagentes con Opus", sym))),
@@ -3204,7 +3688,7 @@ pub fn recommendations(
     let rr = db::q(
         con,
         &format!(
-            "SELECT session, input_head f, COUNT(*) n, SUM(result_chars) ch FROM tools WHERE name='Read' AND result_chars > 20000 AND input_head IS NOT NULL AND {} GROUP BY session, input_head HAVING n > 1 ORDER BY ch DESC",
+            "SELECT session, COALESCE(file, input_head) f, COUNT(*) n, SUM(result_chars) ch FROM tools WHERE sidechain=0 AND name='Read' AND result_chars > 20000 AND input_head IS NOT NULL AND {} GROUP BY session, f HAVING n > 1 ORDER BY ch DESC",
             w
         ),
         a,
@@ -3212,7 +3696,7 @@ pub fn recommendations(
     let big = db::q(
         con,
         &format!(
-            "SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch FROM tools WHERE name='Read' AND result_chars > 40000 AND {}",
+            "SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch FROM tools WHERE sidechain=0 AND name='Read' AND result_chars > 40000 AND {}",
             w
         ),
         a,
@@ -3223,15 +3707,21 @@ pub fn recommendations(
     let big_n = i_of(&big, "n");
     let big_ch = f_of(&big, "ch");
     // With the hook on, what counts is whether big reads still get through after it, not the ones before.
-    let guard_ts = seen_since(con, "read_guard", cfg_truthy("read_guard"))?;
+    let guard_ts = if cfg_truthy("unreadable") {
+        None
+    } else {
+        seen_since(con, "read_guard", cfg_truthy("read_guard"))?
+    };
+    // before and after the hook have their own dates: only the client and agent filters apply
+    let scope = w.replacen("day >= ?", "1=1", 1);
     let big_after: i64 = if let Some(g) = &guard_ts {
-        let mut args: Vec<SqlArg> = a.to_vec();
+        let mut args: Vec<SqlArg> = a[1..].to_vec();
         args.push(s(g));
         db::q(
             con,
             &format!(
-                "SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {} AND msg_id IN (SELECT id FROM msgs WHERE ts >= ?)",
-                w
+                "SELECT COUNT(*) n FROM tools WHERE sidechain=0 AND name='Read' AND result_chars > 40000 AND {} AND msg_id IN (SELECT id FROM msgs WHERE ts >= ?)",
+                scope
             ),
             &args,
         )?
@@ -3241,8 +3731,9 @@ pub fn recommendations(
     } else {
         0
     };
+    let cpt = db::chars_per_token(con)?;
     if !rr.is_empty() || big_n != 0 || guard_ts.is_some() {
-        let rep_tok: f64 = rr.iter().map(|x| f_of(x, "ch")).sum::<f64>() / 4.0;
+        let rep_tok: f64 = rr.iter().map(|x| f_of(x, "ch")).sum::<f64>() / cpt;
         let ex = rr.first();
         let guard_day: Option<String> = guard_ts
             .as_ref()
@@ -3298,11 +3789,11 @@ pub fn recommendations(
             ctx.trf(app,
                 format!("{}{} read(s) of over ~10K tokens (~{} in total); each one stays in the conversation and is resent on every reply. {} large file(s) were read several times in the same session (~{}){}.{}",
                     if guard_ts.is_some() { format!("Read hook on since {}: {} read(s) of over ~10K tokens since then. ", gd, big_after) } else { String::new() },
-                    big_n, fmt_tok(ctx, app, big_ch / 4.0), rr.len(), fmt_tok(ctx, app, rep_tok), ex_part_en,
+                    big_n, fmt_tok(ctx, app, big_ch / cpt), rr.len(), fmt_tok(ctx, app, rep_tok), ex_part_en,
                     if rule_suffix { " The read-by-range rule is already in your global CLAUDE.md and it still happens." } else { "" }),
                 format!("{}{} lectura(s) de más de ~10K tokens (~{} en total); cada una se queda en la conversación y se reenvía en cada respuesta. {} fichero(s) grandes se leyeron varias veces en la misma sesión (~{}){}.{}",
                     if guard_ts.is_some() { format!("Hook sobre Read puesto desde el {}: desde entonces, {} lectura(s) de más de ~10K tokens. ", gd, big_after) } else { String::new() },
-                    big_n, fmt_tok(ctx, app, big_ch / 4.0), rr.len(), fmt_tok(ctx, app, rep_tok), ex_part_es,
+                    big_n, fmt_tok(ctx, app, big_ch / cpt), rr.len(), fmt_tok(ctx, app, rep_tok), ex_part_es,
                     if rule_suffix { " La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." } else { "" }))
         };
         let bench = if let Some(g) = &guard_ts {
@@ -3324,14 +3815,14 @@ pub fn recommendations(
                         .to_string()
                 })
                 .unwrap_or_default();
-            let mut args: Vec<SqlArg> = a.to_vec();
+            let mut args: Vec<SqlArg> = a[1..].to_vec();
             args.push(s(&lo));
             args.push(s(&gd));
             let n_before = db::q(
                 con,
                 &format!(
-                    "SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {} AND day >= ? AND day < ?",
-                    w
+                    "SELECT COUNT(*) n FROM tools WHERE sidechain=0 AND name='Read' AND result_chars > 40000 AND {} AND day >= ? AND day < ?",
+                    scope
                 ),
                 &args,
             )?
@@ -3365,26 +3856,33 @@ pub fn recommendations(
                 "cost" => val_s(ctx.tr(app, "fewer tokens per query", "menos tokens por consulta")),
             });
         }
-        let sm = cfg
+        // the variable only reaches Explore when it is forced: otherwise it uses the conversation's model
+        let forced_model = cfg
             .get("subagent_model")
-            .filter(|v| py_truthy(v))
-            .map(py_str_value);
-        let sm_es = sm
-            .clone()
-            .unwrap_or_else(|| "el modelo por defecto".to_string());
-        let sm_en = sm.unwrap_or_else(|| "the default model".to_string());
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty() && cfg.get("subagent_force").is_some_and(py_truthy));
+        let runs_on = match forced_model {
+            Some(m) => ctx.trf(app, format!("runs on {m}"), format!("va con {m}")),
+            None => ctx
+                .tr(
+                    app,
+                    "uses the conversation's model",
+                    "usa el modelo de la conversación",
+                )
+                .to_string(),
+        };
         tools.push(obj! {
             "n" => val_s("Explore"),
             "k" => val_s(ctx.tr(app, "subagent", "subagente")),
             "why" => val_s(ctx.tr(app, "«where is X used» sweeps stay in its context and only the conclusion reaches you", "los barridos «dónde se usa X» se quedan en su contexto y a ti solo llega la conclusión")),
-            "cost" => val_s(&ctx.trf(app, format!("runs on {}", sm_en), format!("va con {}", sm_es))),
+            "cost" => val_s(&runs_on),
         });
         let prompt = if cfg_truthy("read_guard") {
             String::new()
         } else {
             ctx.tr(app,
-                "With the update-config skill, create a PreToolUse hook with matcher Read in ~/.claude/settings.json (script in ~/.claude/hooks/, only standard bash or python3). If the call has no limit and the file has more than 400 lines, exit with code 2 and the message \"File of N lines: locate with Grep and read with offset/limit\". It must not affect images, PDFs or files under 400 lines, and on any error it must exit 0. Test it with two sample JSONs (short and long file) and show me the diff before enabling it.",
-                "Con la skill update-config, crea un hook PreToolUse con matcher Read en ~/.claude/settings.json (script en ~/.claude/hooks/, solo bash o python3 estándar). Si la llamada no trae limit y el fichero tiene más de 400 líneas, que salga con exit 2 y el mensaje «Fichero de N líneas: localiza con Grep y lee con offset/limit». Que no afecte a imágenes, PDF ni ficheros de menos de 400 líneas, y que ante cualquier error salga con exit 0. Pruébalo con dos JSON de ejemplo (fichero corto y largo) y enséñame el diff antes de activarlo.").to_string()
+                "With the update-config skill, create a PreToolUse hook with matcher Read in ~/.claude/settings.json (script ~/.claude/hooks/tokenometro-read-guard.py, keep that name; only standard bash or python3). If the call has no limit and the file has more than 400 lines, exit with code 2 and the message \"File of N lines: locate with Grep and read with offset/limit\". It must not affect images, PDFs or files under 400 lines, and on any error it must exit 0. Test it with two sample JSONs (short and long file) and show me the diff before enabling it.",
+                "Con la skill update-config, crea un hook PreToolUse con matcher Read en ~/.claude/settings.json (script ~/.claude/hooks/tokenometro-read-guard.py, respeta ese nombre; solo bash o python3 estándar). Si la llamada no trae limit y el fichero tiene más de 400 líneas, que salga con exit 2 y el mensaje «Fichero de N líneas: localiza con Grep y lee con offset/limit». Que no afecte a imágenes, PDF ni ficheros de menos de 400 líneas, y que ante cualquier error salga con exit 0. Pruébalo con dos JSON de ejemplo (fichero corto y largo) y enséñame el diff antes de activarlo.").to_string()
         };
         let metric = if guard_ts.is_some() {
             val_i(big_after)
@@ -3414,7 +3912,7 @@ pub fn recommendations(
             "confidence" => val_s(ctx.tr(app, "high", "alta")),
             "evidence" => val_s(&evidence),
             "action" => val_s(&action),
-            "verify" => val_s(ctx.tr(app, "«Calls that returned the most text» no longer has Reads of over 10K tokens.", "«Llamadas que más texto devolvieron» deja de tener Read de más de 10K tokens.")),
+            "verify" => val_s(ctx.tr(app, "Open a session in «Costliest sessions»: «Biggest calls» no longer has Reads of over 10K tokens.", "Abre una sesión en «Sesiones más caras»: «Llamadas más gordas» deja de tener Read de más de 10K tokens.")),
             "tradeoff" => val_s(ctx.tr(app, "The occasional legitimate whole-file read will have to be done in chunks.", "Algún caso legítimo de leer el fichero entero tendrá que hacerse por tramos.")),
             "metric" => metric,
             "metric_label" => val_s(metric_label),
@@ -3438,8 +3936,8 @@ pub fn recommendations(
             "impact_note" => val_s(ctx.tr(app, "does not save by itself: it makes it visible when to /clear", "no ahorra por sí sola: hace visible cuándo hacer /clear")),
             "confidence" => val_s(ctx.tr(app, "medium", "media")),
             "evidence" => val_s(&ctx.trf(app,
-                format!("You have no statusLine (the bar at the bottom of Claude Code) and {} session(s) went over {} tokens in the period. Today you only find out with /context or on this dashboard, after the cost is paid.", py_str_value(k.get("big_sessions").unwrap_or(&Value::Null)), limit_str),
-                format!("No tienes statusLine (la barra inferior de Claude Code) y {} sesión(es) pasaron de {} tokens en el periodo. Hoy solo lo notas con /context o en este panel, cuando el coste ya está pagado.", py_str_value(k.get("big_sessions").unwrap_or(&Value::Null)), limit_str))),
+                format!("You have no statusLine (the bar at the bottom of Claude Code) and {} session(s) went over {} tokens in the period. Today you only find out with /context or on this dashboard, after the cost is paid.", py_str_value(k.get("big_sessions").unwrap_or(&Value::Null)), over_str),
+                format!("No tienes statusLine (la barra inferior de Claude Code) y {} sesión(es) pasaron de {} tokens en el periodo. Hoy solo lo notas con /context o en este panel, cuando el coste ya está pagado.", py_str_value(k.get("big_sessions").unwrap_or(&Value::Null)), over_str))),
             "action" => val_s(ctx.tr(app, "A statusLine with the context % of the limit and the session cost.", "Una statusLine con el % de contexto sobre el límite y el coste de la sesión.")),
             "verify" => val_s(ctx.tr(app, "New sessions stop showing up in «Over 300K».", "Las sesiones nuevas dejan de aparecer en «Sobre 300K».")),
             "tradeoff" => val_s(ctx.tr(app, "None: it is a local command, it does not spend model tokens.", "Ninguna: es un comando local, no gasta tokens del modelo.")),
@@ -3483,7 +3981,7 @@ pub fn recommendations(
                 format!("Output (what the model writes, including its reasoning) is {}% of the period's cost. It is the most expensive kind of token.", pf(100.0 * c_out / cost, 0)),
                 format!("La salida (lo que escribe el modelo, con su razonamiento) es el {}% del coste del periodo. Es el tipo de token más caro.", pf(100.0 * c_out / cost, 0)))),
             "action" => val_s(ctx.tr(app, "Ask for shorter answers in the global CLAUDE.md or enable a compressed-reply mode.", "Pedir respuestas más cortas en el CLAUDE.md global o activar un modo de respuesta comprimida.")),
-            "verify" => val_s(ctx.tr(app, "The output % in the daily chart drops below 25 %.", "El % de salida del gráfico diario baja de 25 %.")),
+            "verify" => val_s(ctx.tr(app, "This card's share of cost in output drops below 25 %.", "El % del coste en salida de esta tarjeta baja de 25 %.")),
             "tradeoff" => val_s(ctx.tr(app, "Less explained answers.", "Respuestas menos explicadas.")),
             "metric" => val_f(round_n(100.0 * c_out / cost, 1)),
             "metric_label" => val_s(ctx.tr(app, "% of cost on output", "% del coste en salida")),

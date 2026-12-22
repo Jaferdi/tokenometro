@@ -2,8 +2,6 @@
 use crate::obj;
 
 use crate::config::{compare_digest, App, Ctx, ALL, OTHERS};
-use crate::db;
-use crate::paths::tenv;
 use crate::pyfmt::*;
 use crate::recs;
 use crate::reports;
@@ -71,6 +69,10 @@ impl Outcome {
         for (k, v) in &self.extra {
             headers.push(hdr(k, v));
         }
+        // no other site may frame the dashboard and get a click on its buttons
+        headers.push(hdr("X-Frame-Options", "DENY"));
+        headers.push(hdr("Content-Security-Policy", "frame-ancestors 'none'"));
+        headers.push(hdr("X-Content-Type-Options", "nosniff"));
         let len = self.body.len();
         if self.status == 204 && len == 0 && self.ctype.is_none() {
             let data: Box<dyn Read + Send> = Box::new(std::io::empty());
@@ -397,6 +399,50 @@ fn re_fullmatch(pat: &str, s: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn session_cookie(app: &App) -> String {
+    format!("tokenometro_{}", app.port)
+}
+
+/// Other accounts of this computer reach 127.0.0.1 too: data is only for who can read our files.
+fn authorized(app: &App, req: &Request) -> bool {
+    let tokens = app.tokens.lock().unwrap();
+    if let (Some(control), Some(sent)) =
+        (&tokens.control, request_header(req, "X-Tokenometro-Token"))
+    {
+        if compare_digest(sent.as_bytes(), control.as_bytes()) {
+            return true;
+        }
+    }
+    let name = session_cookie(app);
+    !tokens.session.is_empty()
+        && request_header(req, "Cookie")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|c| c.trim().split_once('='))
+            .any(|(k, v)| k == name && compare_digest(v.as_bytes(), tokens.session.as_bytes()))
+}
+
+/// A page of another site can reach us with a plain GET, which carries no Origin.
+fn same_site(req: &Request) -> bool {
+    let fetch_ok = matches!(
+        request_header(req, "Sec-Fetch-Site").as_deref(),
+        None | Some("same-origin") | Some("none")
+    );
+    let origin_ok = match request_header(req, "Origin") {
+        Some(o) if !o.is_empty() => origin_local(&o),
+        _ => true,
+    };
+    fetch_ok && origin_ok
+}
+
+fn locked_out() -> Outcome {
+    error_outcome(
+        403,
+        Some("Run \"tokenometro open\" to open this dashboard"),
+        Some("Abre el panel con \"tokenometro open\". This browser does not have the key yet"),
+    )
+}
+
 fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
     if !local_ok(req) {
         return error_outcome(
@@ -420,6 +466,49 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
         let mut o = Outcome::ok("text/plain; charset=utf-8", b"bye".to_vec());
         o.extra.push(("__stop__", String::new()));
         return o;
+    }
+    if path.starts_with("/api/") && !same_site(req) {
+        return error_outcome(403, None, None);
+    }
+    if path == "/login" {
+        let code = qs_get(&parse_qs(query), "code", "");
+        let mut tokens = app.tokens.lock().unwrap();
+        let Some(i) = tokens.logins.iter().position(|c| *c == code) else {
+            drop(tokens);
+            return locked_out();
+        };
+        tokens.logins.remove(i);
+        let cookie = format!(
+            "{}={}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict",
+            session_cookie(app),
+            tokens.session
+        );
+        let mut o = outcome(303, None, Vec::new(), None, true, Vec::new());
+        o.extra.push(("Set-Cookie", cookie));
+        o.extra.push(("Location", "/".to_string()));
+        return o;
+    }
+    if path == "/api/login-code" {
+        let header = request_header(req, "X-Tokenometro-Token").unwrap_or_default();
+        let mut tokens = app.tokens.lock().unwrap();
+        let ok = tokens
+            .control
+            .as_deref()
+            .is_some_and(|t| compare_digest(header.as_bytes(), t.as_bytes()));
+        if !ok {
+            drop(tokens);
+            return error_outcome(403, None, None);
+        }
+        let code = crate::config::token_hex16();
+        tokens.logins.push(code.clone());
+        if tokens.logins.len() > 5 {
+            tokens.logins.remove(0);
+        }
+        return Outcome::ok("text/plain; charset=utf-8", code.into_bytes());
+    }
+    let open = path == "/health" || path == "/favicon.ico";
+    if !open && !authorized(app, req) {
+        return locked_out();
     }
     let result: Result<Outcome, Outcome> = {
         let f = || -> Result<Outcome, Outcome> {
@@ -445,17 +534,24 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                 if !app.client_names().contains(&client) && client != OTHERS {
                     client = ALL.to_string();
                 }
-                let mut cut = qs_get(&qs, "cut", &app.cut_default);
+                let mut cut = qs_get(&qs, "cut", &app.cut_default());
                 if !re_fullmatch(r"\d{4}-\d{2}-\d{2}", &cut) {
-                    cut = app.cut_default.clone();
+                    cut = app.cut_default();
                 }
                 let mut ctx = Ctx::new();
                 ctx.set_currency(&qs_get(&qs, "cur", "").to_uppercase(), app);
                 ctx.set_lang(&qs_get(&qs, "lang", "").to_lowercase(), app);
-                let data =
-                    crate::data::data_by(app, &ctx, days, &client, &cut, &qs_get(&qs, "src", ALL))
-                        .map_err(fail)?;
-                let body = dumps_ascii(&Value::Object(data));
+                let src = qs_get(&qs, "src", ALL);
+                let key = format!(
+                    "{days}|{client}|{cut}|{src}|{}|{}",
+                    qs_get(&qs, "cur", ""),
+                    qs_get(&qs, "lang", "")
+                );
+                let body = crate::data::cached(app, &key, || {
+                    let data = crate::data::data_by(app, &ctx, days, &client, &cut, &src)?;
+                    Ok(dumps_ascii(&Value::Object(data)))
+                })
+                .map_err(fail)?;
                 return Ok(Outcome::ok("application/json", body.into_bytes()));
             }
             if path == "/api/year" {
@@ -488,7 +584,7 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
             if path == "/api/session" {
                 let qs = parse_qs(query);
                 let sid = qs_get(&qs, "id", "");
-                if !re_fullmatch(r"[0-9a-f-]{36}|ses_[0-9A-Za-z]+", &sid) {
+                if !re_fullmatch(r"[0-9a-fA-F-]{36}|ses_[0-9A-Za-z]+", &sid) {
                     return Err(error_outcome(400, None, None));
                 }
                 let detail = crate::data::session_detail(app, &sid).map_err(fail)?;
@@ -527,9 +623,30 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                     &qs_get(&qs, "src", ALL),
                 )
                 .map_err(fail)?;
+                let text = if qs_get(&qs, "lang", "").eq_ignore_ascii_case("es") {
+                    reports::csv_for_spanish_excel(&text)
+                } else {
+                    text
+                };
                 let body = format!("\u{feff}{}", text).into_bytes();
+                let client: String = qs_get(&qs, "client", ALL)
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .take(40)
+                    .collect();
+                let client = if qs_get(&qs, "client", ALL) == ALL {
+                    String::new()
+                } else {
+                    format!("{client}-")
+                };
                 let fname = format!(
-                    "tokenometro-{}-{}.csv",
+                    "tokenometro-{}-{client}{}.csv",
                     month,
                     if by == "client" {
                         "clients"
@@ -573,16 +690,9 @@ fn classify(msg: String) -> (u16, String) {
         || msg == "nothing to undo"
         || msg == "unknown recommendation"
         || msg == "auto_apply must be 1 or 0"
-        || msg == "settings.json is not a JSON object"
-        || msg.contains("os error")
-        || msg.starts_with("expected ")
-        || msg.starts_with("invalid type")
-        || msg.starts_with("trailing characters")
-        || msg.starts_with("EOF while parsing")
-        || msg.starts_with("key must be a string")
-        || msg.starts_with("control character")
-        || msg.starts_with("number out of range")
-        || msg.starts_with("missing field");
+        // whatever is wrong with the file itself is for its owner to fix
+        || msg.starts_with("settings.json")
+        || msg.contains("os error");
     (if four_hundred { 400 } else { 500 }, msg)
 }
 
@@ -604,7 +714,7 @@ fn handle_post(app: &Arc<App>, req: &mut Request) -> Outcome {
         Some(o) if !o.is_empty() => origin_local(o),
         _ => true,
     };
-    if !ok || !origin_ok {
+    if !ok || !origin_ok || !authorized(app, req) {
         return error_outcome(403, None, None);
     }
     let routes = [
@@ -656,7 +766,9 @@ fn handle_post(app: &Arc<App>, req: &mut Request) -> Outcome {
         let rid = py_str_value(&rid_val);
         match path {
             "/api/apply" => settings::apply_rec(app, &rid).map_err(classify),
-            "/api/undo" => settings::undo_rec(app, &rid).map_err(classify),
+            "/api/undo" => settings::undo_rec(app, &rid)
+                .and_then(|_| recs::reject(app, &rid))
+                .map_err(classify),
             "/api/dismiss" => recs::dismiss_rec(app, &rid).map_err(classify),
             "/api/restore" => recs::restore_rec(app, &rid).map_err(classify),
             _ => recs::set_auto_apply(app, &rid)
@@ -677,7 +789,11 @@ fn handle_request(app: &Arc<App>, mut req: Request) {
     let method = req.method().as_str().to_string();
     let out = match method.as_str() {
         "GET" => handle_get(app, &req),
-        "POST" => handle_post(app, &mut req),
+        // a panic must answer and keep the thread, not leave the browser waiting
+        "POST" => {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_post(app, &mut req)))
+                .unwrap_or_else(|_| error_outcome(500, None, None))
+        }
         _ => error_outcome(501, None, None),
     };
     let stop = out.extra.iter().any(|(k, _)| *k == "__stop__");
@@ -690,6 +806,20 @@ fn handle_request(app: &Arc<App>, mut req: Request) {
     }
 }
 
+/// Kept across restarts, so that an open tab or a bookmark keeps working.
+fn session_key(app: &App) -> Result<String, String> {
+    let file = std::path::Path::new(&app.paths.control).with_file_name(".session");
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        let key = text.trim();
+        if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(key.to_string());
+        }
+    }
+    let key = crate::config::token_hex16();
+    reports::write_private(&file.to_string_lossy(), key.as_bytes())?;
+    Ok(key)
+}
+
 pub fn write_control(app: &App) -> Result<(), String> {
     let token = crate::config::token_hex16();
     app.tokens.lock().unwrap().control = Some(token.clone());
@@ -698,6 +828,7 @@ pub fn write_control(app: &App) -> Result<(), String> {
         "port" => val_i(app.port as i64),
         "pid" => val_i(std::process::id() as i64),
         "token" => val_s(&token),
+        "host" => val_s(&crate::start::host_name()),
     };
     let text = dumps_ascii(&payload);
     reports::write_private(&tmp, text.as_bytes())?;
@@ -717,6 +848,8 @@ fn remove_control_if_mine(app: &App) {
 /// Bind first (a second copy fails here and leaves .control alone), then write .control and serve.
 pub fn run_server(app: Arc<App>) -> Result<(), String> {
     let server = tiny_http::Server::http(("127.0.0.1", app.port)).map_err(|e| e.to_string())?;
+    let key = session_key(&app)?;
+    app.tokens.lock().unwrap().session = key;
     write_control(&app)?;
     {
         let a = app.clone();
@@ -733,15 +866,10 @@ pub fn run_server(app: Arc<App>) -> Result<(), String> {
                     .spawn(move || handle_request(&a, req));
             }
             Ok(None) => {}
-            Err(_) => break,
+            // the accept thread is gone: say why and fail, so that the next start brings it back
+            Err(e) => return Err(format!("the server stopped accepting connections: {e}")),
         }
     }
     remove_control_if_mine(&app);
     Ok(())
-}
-
-#[allow(dead_code)]
-fn _unused(_: fn(&str) -> bool, _: &str) {
-    let _ = tenv("PORT", "7878");
-    let _ = db::connect;
 }

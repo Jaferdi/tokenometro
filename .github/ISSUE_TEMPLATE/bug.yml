@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: Version or commit
-      placeholder: v0.1.0, or the output of git rev-parse --short HEAD
+      placeholder: the output of tokenometro --version, and the downloaded file
   - type: dropdown
     id: os
     attributes:
@@ -23,5 +23,5 @@ body:
     id: log
     attributes:
       label: Last lines of tracker.log, or the browser console error
-      description: ~/.local/share/tokenometro/tracker.log. Check it for paths or names you don't want to share.
+      description: "~/.local/share/tokenometro/tracker.log (Windows: %LOCALAPPDATA%\\tokenometro\\tracker.log). Check it for paths or names you don't want to share."
       render: text

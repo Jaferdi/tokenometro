@@ -44,7 +44,7 @@ fn run_bench(app: &App, mut rec: Obj, rows: &[(i64, &str, f64)]) -> Obj {
     let ctx = Ctx::new();
     let slice = std::slice::from_mut(&mut rec);
     recs::attach_history(&con, slice).unwrap();
-    recs::attach_applied(&con, slice).unwrap();
+    recs::attach_applied(&con, app, slice).unwrap();
     recs::attach_benchmark(&con, slice).unwrap();
     recs::attach_benchmark_texts(&ctx, app, slice);
     rec
@@ -287,7 +287,7 @@ fn test_savings_stay_in_dollars_whatever_the_currency_period_or_client() {
     for (currency, days, client) in [("USD", 30, ALL), ("EUR", 7, "nobody")] {
         let mut ctx = Ctx::new();
         ctx.set_currency(currency, &app);
-        let r = data(&app, &ctx, days, client, &app.cut_default).unwrap();
+        let r = data(&app, &ctx, days, client, &app.cut_default()).unwrap();
         assert!(near(&r["savings"]["total"], 10.0), "{}", r["savings"]);
     }
 }
@@ -334,12 +334,12 @@ fn test_pauses_benchmark_is_the_share_of_the_spend() {
     env.write("a.jsonl", &lines);
     write_hooks(
         &env,
-        json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 x.py"}]}]}),
+        json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 tokenometro-x.py"}]}]}),
     );
     let app = App::new();
     ingest(&app).unwrap();
     seen(&app, "gap_hook", 10);
-    let r = data(&app, &Ctx::new(), 90, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 90, ALL, &app.cut_default()).unwrap();
     let c = r["recs"]
         .as_array()
         .unwrap()
@@ -371,13 +371,13 @@ fn test_reads_benchmark_is_big_reads_per_day_before_and_after_the_hook() {
     let env = Env::new();
     write_hooks(
         &env,
-        json!({"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "python3 x.py"}]}]}),
+        json!({"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "python3 tokenometro-x.py"}]}]}),
     );
     env.write("a.jsonl", &big_read("s1", 15));
     let app = App::new();
     ingest(&app).unwrap();
     seen(&app, "read_guard", 10);
-    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 30, ALL, &app.cut_default()).unwrap();
     let c = r["recs"]
         .as_array()
         .unwrap()
@@ -470,4 +470,28 @@ fn test_the_weekly_digest_has_a_benchmark_section() {
         serde_json::from_str(&reports::digest(&app, &Ctx::new(), monday, true).unwrap()).unwrap();
     assert_eq!(js["improvements_benchmark"][0]["verdict"], "better");
     assert_eq!(js["improvements_benchmark"][0]["days"], 7);
+}
+
+#[test]
+fn test_switching_cache_cards_keeps_what_the_first_one_saved() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut rows = photos(11..=24, 14.0);
+    rows.extend(photos(1..=10, 7.0));
+    let con = db::connect(&app).unwrap();
+    for (days_ago, impact) in &rows {
+        db::exec(
+            &con,
+            "INSERT INTO recs_hist(day, id, status, impact, metric) VALUES(?,'ttl-5m','ok',?,1)",
+            &[db::s(&d(*days_ago)), impact.map_or(db::SqlArg::Null, db::f)],
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(env.tmp.path().join("home").join(".claude")).unwrap();
+    tokenometro::settings::apply_rec(&app, "ttl-5m").unwrap();
+    db::exec(&con, "UPDATE applied SET day=?", &[db::s(&d(10))]).unwrap();
+    tokenometro::settings::apply_rec(&app, "ttl-1h").unwrap();
+    let r = recs::savings(&con, &[]).unwrap();
+    assert!(near(&r["total"], 10.0), "{}", r);
 }

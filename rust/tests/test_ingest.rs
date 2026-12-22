@@ -190,18 +190,23 @@ fn test_rewritten_file_is_read_again() {
     let _g = lock();
     let env = Env::new();
     let ts = "2026-11-25T09:00:00.000Z";
-    env.write("a.jsonl", &[rec("aaaa", ts, "a1"), rec("aaaa", ts, "a2")]);
+    let lines = |sid: &str, n: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| rec(sid, ts, &format!("{}{}", sid, i)))
+            .collect()
+    };
+    env.write("a.jsonl", &lines("a", 3));
     let app = App::new();
     ingest(&app).unwrap();
-    let lines: Vec<String> = (0..4)
-        .map(|i| rec("bbbb", ts, &format!("b{}", i)))
-        .collect();
-    env.write("s.jsonl", &lines);
-    std::fs::remove_file(std::path::Path::new(&env.proj()).join("a.jsonl")).ok();
+    // the same file, shorter
+    env.write("a.jsonl", &lines("b", 2));
+    ingest(&app).unwrap();
+    // and then longer than what was read, with another beginning
+    env.write("a.jsonl", &lines("c", 5));
     ingest(&app).unwrap();
     let got = ids(&app);
-    for i in 0..4 {
-        assert!(got.contains(&format!("b{}", i)));
+    for id in ["b0", "b1", "c0", "c4"] {
+        assert!(got.iter().any(|g| g == id), "{id}: {got:?}");
     }
 }
 
@@ -246,7 +251,7 @@ fn test_a_database_error_is_reported_once_and_shown_in_the_panel() {
     assert_eq!(err_text.matches("ingest error").count(), 1, "{}", err_text);
     assert!(err_text.contains("s.jsonl"), "{}", err_text);
     assert!(err_text.contains("boom"), "{}", err_text);
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     assert_eq!(
         (
             i_of(r["ingest_errors"].as_object().unwrap(), "n"),
@@ -260,7 +265,7 @@ fn test_a_database_error_is_reported_once_and_shown_in_the_panel() {
     drop(con);
     ingest(&app).unwrap();
     assert_eq!(count_msgs(&app), 1);
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     assert_eq!(i_of(r["ingest_errors"].as_object().unwrap(), "n"), 0);
 }
 
@@ -271,6 +276,7 @@ fn test_maybe_ingest_skips_when_recent_and_concurrent_callers_scan_once() {
     let ts = "2026-11-25T09:00:00.000Z";
     env.write("s.jsonl", &[rec("s1", ts, "m1")]);
     let app = Arc::new(App::new());
+    tokenometro::ingest::SCANS.store(0, Ordering::SeqCst);
     let handles: Vec<_> = (0..3)
         .map(|_| {
             let a = app.clone();
@@ -278,7 +284,9 @@ fn test_maybe_ingest_skips_when_recent_and_concurrent_callers_scan_once() {
         })
         .collect();
     let scanned: i64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-    assert_eq!(scanned, 1); // one scan for all three callers
+    assert_eq!(scanned, 1);
+    // one scan for all three callers: a second one would add nothing and go unnoticed above
+    assert_eq!(tokenometro::ingest::SCANS.load(Ordering::SeqCst), 1);
     assert_eq!(count_msgs(&app), 1);
     assert_eq!(maybe_ingest(&app, 20.0).unwrap(), 0);
     env.write("s.jsonl", &[rec("s1", ts, "m1"), rec("s1", ts, "m2")]);
@@ -470,10 +478,47 @@ fn test_masks() {
             "curl -H 'Authorization: Bearer eyJhbGciOi.payload.sig'",
             "eyJhbGciOi",
         ),
+        // M-51, M-52, B-182
+        (
+            r#"curl -d '{"user":"bob","password":"hunter2"}' x"#,
+            "hunter2",
+        ),
+        (
+            "export AWS_SECRET_ACCESS_KEY=wJalrXUt/K7MDENG/bPxRfi",
+            "K7MDENG",
+        ),
+        ("DB_PASS=hunter2 ./run", "hunter2"),
+        (
+            "git clone https://ghp_abcdefghij1234567890@github.com/x/y",
+            "ghp_abc",
+        ),
+        ("redis-cli -u redis://:hunter2@localhost:6379", "hunter2"),
+        (
+            "curl https://hooks.slack.com/services/T000/B000/abcdef",
+            "abcdef",
+        ),
+        ("sshpass -p hunter2 ssh a@b", "hunter2"),
+        ("docker login -u bob -p hunter2", "hunter2"),
+        ("curl --user=admin:hunter2 https://x", "hunter2"),
+        ("curl -H 'Authorization: token abc123def' x", "abc123def"),
+        ("tool --password \"my secret words\"", "secret words"),
     ];
     for (cmd, secret) in cases {
         let got = input_head(&json!("Bash"), &json!({"command": cmd}));
         assert!(!got.contains(secret), "{} -> {}", cmd, got);
+    }
+    // B-183
+    let got = input_head(&json!("mcp__x__login"), &json!({"password": "hunter2"}));
+    assert!(!got.contains("hunter2"), "{got}");
+    // what only looks like one stays: B-039, B-040 and plain words
+    for cmd in [
+        "pwd && git status",
+        "git switch -c feature/x",
+        "git checkout 123-add-the-new-login-page-for-admins",
+        "tokenometro report --by client",
+        "curl http://localhost:8080/a@b",
+    ] {
+        assert_eq!(input_head(&json!("Bash"), &json!({"command": cmd})), cmd);
     }
     assert_eq!(
         input_head(&json!("Bash"), &json!({"command": "ls -la"})),
@@ -515,12 +560,13 @@ fn ts_now_z() -> String {
 }
 
 fn branches_map(app: &App) -> std::collections::HashMap<String, Obj> {
-    let r = data(app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     r["branches"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|x| x.as_object())
+        .filter(|x| !x.contains_key("none"))
         .map(|x| {
             let t = x
                 .get("task")
@@ -757,11 +803,12 @@ fn test_a_session_with_a_logged_branch_is_not_counted_twice() {
     );
     let app = App::new();
     ingest(&app).unwrap();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     let tasks: Vec<Value> = r["branches"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|x| x.get("none").is_none())
         .map(|x| x["task"].clone())
         .collect();
     assert_eq!(tasks, vec![json!("600")]);
@@ -807,7 +854,7 @@ fn test_fixed_cost_parts_ignore_subagents_and_deferred_tools() {
     .unwrap();
     let app = App::new();
     ingest(&app).unwrap();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     let fx = r["fixed"].as_object().unwrap();
     let parts: std::collections::HashMap<String, i64> = fx["parts"]
         .as_array()
@@ -816,7 +863,7 @@ fn test_fixed_cost_parts_ignore_subagents_and_deferred_tools() {
         .filter_map(|p| p.as_object())
         .map(|p| (str_of(p, "k"), i_of(p, "tokens")))
         .collect();
-    assert_eq!(parts["system"], 2_000);
+    assert_eq!(parts["system"], 3_200);
     assert!(parts.contains_key("mcp:docs"));
     assert!(!parts.contains_key("mcp:later"));
     assert_eq!(fx["deferred"], 3);
@@ -827,12 +874,22 @@ fn test_fixed_cost_parts_ignore_subagents_and_deferred_tools() {
 fn test_fixed_cost_is_the_smallest_context_read_on_every_turn() {
     let _g = lock();
     let env = Env::new();
+    // the first reply writes the whole context to the cache, the later ones read it
+    let cached = |mid: &str, ctx: i64, minutes: i64, field: &str| {
+        let mut d: Value =
+            serde_json::from_str(&turn_n("s1", mid, "/work/front", None, ctx, minutes, &[]))
+                .unwrap();
+        let usage = d["message"]["usage"].as_object_mut().unwrap();
+        usage.insert("input_tokens".into(), json!(0));
+        usage.insert(field.into(), json!(ctx));
+        d.to_string()
+    };
     env.write(
         "s1.jsonl",
         &[
-            turn_n("s1", "m1", "/work/front", None, 50_000, 3, &[]),
-            turn_n("s1", "m2", "/work/front", None, 30_000, 2, &[]),
-            turn_n("s1", "m3", "/work/front", None, 90_000, 1, &[]),
+            cached("m1", 50_000, 3, "cache_creation_input_tokens"),
+            cached("m2", 30_000, 2, "cache_read_input_tokens"),
+            cached("m3", 90_000, 1, "cache_read_input_tokens"),
         ],
     );
     let app = App::new();
@@ -841,18 +898,19 @@ fn test_fixed_cost_is_the_smallest_context_read_on_every_turn() {
         .as_object()
         .unwrap()
         .clone();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     let fx = r["fixed"].as_object().unwrap();
     assert_eq!(i_of(fx, "base"), 30_000);
-    let expect = 30_000.0 * (3.0 * f_of(&p, "cache_read") + f_of(&p, "cache_write_5m")) / 1e6;
-    assert!((f_of(fx, "cost") - expect).abs() < 1e-6);
+    // M-39: one write and two reads, not one write and three reads
+    let expect = 30_000.0 * (2.0 * f_of(&p, "cache_read") + f_of(&p, "cache_write_5m")) / 1e6;
+    assert!((f_of(fx, "cost") - expect).abs() < 1e-6, "{fx:?}");
 }
 
 #[test]
 fn test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order() {
     let _g = lock();
     let env = Env::new();
-    // t3-code: 59 bytes / 4 = 14.75 -> 15 tokens; terminal: 61 bytes / 4 = 15.25 -> 15 tokens.
+    // t3-code: 59 bytes / 2.5 = 23.6 -> 24 tokens; terminal: 61 bytes / 2.5 = 24.4 -> 24 tokens.
     // Python sorts by the rounded token count with a stable sort, so t3-code stays first even though its raw value is smaller.
     let shape = json!({
         "type": "api-request-shape", "sessionId": "s1", "timestamp": now_ts(0),
@@ -871,7 +929,7 @@ fn test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order() {
     );
     let app = App::new();
     ingest(&app).unwrap();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     let parts = r["fixed"]["parts"].as_array().unwrap();
     let names: Vec<String> = parts
         .iter()
@@ -883,7 +941,7 @@ fn test_fixed_cost_parts_sort_by_rounded_tokens_keeping_insertion_order() {
     for p in parts {
         let p = p.as_object().unwrap();
         if ["mcp:t3-code", "mcp:terminal"].contains(&str_of(p, "k").as_str()) {
-            assert_eq!(i_of(p, "tokens"), 15);
+            assert_eq!(i_of(p, "tokens"), 24);
         }
     }
 }
@@ -908,12 +966,12 @@ fn test_heavy_unused_mcp_server_is_recommended() {
     env.write("a.jsonl", &lines);
     let app = App::new();
     ingest(&app).unwrap();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     assert!(r["recs"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|x| x["id"] == "mcp"));
+        .any(|x| x["id"].as_str().is_some_and(|i| i.starts_with("mcp-"))));
     env.write(
         "b.jsonl",
         &(0..2)
@@ -931,12 +989,12 @@ fn test_heavy_unused_mcp_server_is_recommended() {
             .collect::<Vec<_>>(),
     );
     ingest(&app).unwrap();
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     assert!(!r["recs"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|x| x["id"] == "mcp"));
+        .any(|x| x["id"].as_str().is_some_and(|i| i.starts_with("mcp-"))));
 }
 
 #[test]

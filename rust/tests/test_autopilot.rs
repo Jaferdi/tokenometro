@@ -102,7 +102,7 @@ fn test_off_by_default_and_the_switch_saves_the_choice() {
     assert!(settings(&env).get("autoCompactWindow").is_none());
     assert!(recs::set_auto_apply(&app, "1").unwrap());
     assert!(recs::auto_apply_on(None, &app).unwrap());
-    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default).unwrap();
+    let r = data(&app, &Ctx::new(), 7, ALL, &app.cut_default()).unwrap();
     assert_eq!(r["auto_apply"], true);
     assert!(!recs::set_auto_apply(&app, "0").unwrap());
     assert!(!recs::auto_apply_on(None, &app).unwrap());
@@ -143,7 +143,7 @@ fn test_applies_one_card_that_passed_the_study_and_waits_for_its_benchmark() {
     assert_eq!(auto_rows(&app), vec![("subagent-model".to_string(), None)]);
     let mut rec = with(&card("subagent-model"), "status", val_s("warn"));
     let con = db::connect(&app).unwrap();
-    recs::attach_applied(&con, std::slice::from_mut(&mut rec)).unwrap();
+    recs::attach_applied(&con, &app, std::slice::from_mut(&mut rec)).unwrap();
     assert_eq!(rec["applied"]["auto"], true);
     // one at a time: nothing new while something was applied in the last week
     let actions = recs::auto_apply(
@@ -163,7 +163,7 @@ fn test_a_manual_apply_is_not_marked_as_autopilot() {
     settings::apply_rec(&app, "ctx").unwrap();
     let mut rec = with(&card("ctx"), "status", val_s("warn"));
     let con = db::connect(&app).unwrap();
-    recs::attach_applied(&con, std::slice::from_mut(&mut rec)).unwrap();
+    recs::attach_applied(&con, &app, std::slice::from_mut(&mut rec)).unwrap();
     assert_eq!(rec["applied"]["auto"], false);
 }
 
