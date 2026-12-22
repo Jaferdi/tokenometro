@@ -1018,9 +1018,13 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
             Some(v) if py_truthy(v) => db::from_json(v),
             _ => db::s(""),
         };
+        // what a session starts with is in its first request: the next ones add what a tool search finds
         db::exec(
             con,
-            "INSERT OR REPLACE INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) VALUES(?,?,?,?,?,?) \
+             ON CONFLICT(session) DO UPDATE SET ts=excluded.ts, system_chars=excluded.system_chars, \
+             tools_chars=excluded.tools_chars, deferred=excluded.deferred, parts=excluded.parts \
+             WHERE excluded.ts < shapes.ts",
             &[
                 db::from_json(dobj.get("sessionId").unwrap_or(&Value::Null)),
                 ts,

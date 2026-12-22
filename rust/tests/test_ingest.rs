@@ -1090,6 +1090,38 @@ fn test_startup_records_after_the_first_answer_do_not_count() {
 }
 
 #[test]
+fn test_tools_loaded_later_are_not_part_of_the_start() {
+    let _g = lock();
+    let env = Env::new();
+    let mut first: Value = serde_json::from_str(&shape("s1", None, 0, 1_000)).unwrap();
+    first["timestamp"] = json!(now_ts(5));
+    env.write(
+        "s1.jsonl",
+        &[
+            first.to_string(),
+            turn_n("s1", "m1", "/work/demo", None, 40_000, 4, &[]),
+            // a tool search adds the definitions of what it finds
+            shape("s1", Some("docs"), 0, 1_000),
+        ],
+    );
+    let app = App::new();
+    ingest(&app).unwrap();
+    let kept = || rows(&app, "SELECT ts, parts LIKE '%docs%' FROM shapes");
+    let start = json!([[first["timestamp"], 0]]);
+    assert_eq!(kept(), start);
+    // before, the last one was the one that stayed
+    db::connect(&app)
+        .unwrap()
+        .execute_batch(&format!(
+            r#"UPDATE shapes SET ts='{}', parts='{{"mcp:docs":1}}'; UPDATE files SET offset=0;"#,
+            now_ts(0)
+        ))
+        .unwrap();
+    ingest(&app).unwrap();
+    assert_eq!(kept(), start);
+}
+
+#[test]
 fn test_every_use_of_a_skill_or_an_agent_is_remembered() {
     let _g = lock();
     let env = Env::new();
