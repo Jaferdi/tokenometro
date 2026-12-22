@@ -1,0 +1,606 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Tokenometro</title>
+<meta name="color-scheme" content="light dark">
+<script>try{const t=localStorage.getItem('tk-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<style>
+:root{color-scheme:light;
+ --bg:#EDF0F6;--card:#FFFFFF;--sunk:#E3E8F1;--fg:#18213A;--mut:#545E78;--line:#CDD4E2;
+ --a:#8A5C00;--b:#0A7A67;--c:#3B55CF;--d:#AD2F72;--e:#6D49D6;--f:#C0372A;--g:#136F9E;--h:#A9530F;
+ --reel:#1B2338;--reel-fg:#F4F1E6;--dec:#B4352C;
+ --fd:"Bahnschrift","DIN Alternate","Barlow Semi Condensed","Roboto Condensed",system-ui,sans-serif;
+ --fb:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+ --ease:cubic-bezier(.2,.8,.2,1);
+ --y0:color-mix(in srgb,var(--mut) 14%,var(--card));--y1:color-mix(in srgb,var(--a) 32%,var(--card));--y2:color-mix(in srgb,var(--a) 54%,var(--card));--y3:color-mix(in srgb,var(--a) 77%,var(--card));--y4:var(--a)}
+/* Light by default; dark follows the system unless the user forced light, or when forced dark. */
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
+ --bg:#151C2E;--card:#1C2539;--sunk:#121828;--fg:#E7EBF5;--mut:#8D97B0;--line:#2B3550;
+ --a:#F2B33D;--b:#3CC6B0;--c:#7B93FF;--d:#E86BA8;--e:#B79CFF;--f:#FF7A6B;--g:#5BC8F5;--h:#F59E5B;
+ --reel:#0D1220;--reel-fg:#F4F1E6;--dec:#C9423A}}
+:root[data-theme=dark]{color-scheme:dark;
+ --bg:#151C2E;--card:#1C2539;--sunk:#121828;--fg:#E7EBF5;--mut:#8D97B0;--line:#2B3550;
+ --a:#F2B33D;--b:#3CC6B0;--c:#7B93FF;--d:#E86BA8;--e:#B79CFF;--f:#FF7A6B;--g:#5BC8F5;--h:#F59E5B;
+ --reel:#0D1220;--reel-fg:#F4F1E6;--dec:#C9423A}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 var(--fb);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+:focus-visible{outline:2px solid var(--a);outline-offset:2px;border-radius:4px}
+header.top{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:flex-end;justify-content:space-between;padding:22px 28px 6px;max-width:1680px;margin:0 auto}
+h1{font:600 26px/1.1 var(--fd);margin:0;letter-spacing:.01em}
+#gen{margin:4px 0 0;color:var(--mut);font-size:12px}
+header.top>div:first-child{flex:1 1 320px;min-width:0}
+.topbar{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border-bottom:1px solid transparent;transition:border-color .2s}
+.topbar.stuck{border-bottom-color:var(--line)}
+.topbar-in{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;justify-content:space-between;padding:10px 28px;max-width:1680px;margin:0 auto}
+.nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1 1 420px}.nav::-webkit-scrollbar{display:none}
+.nav a{flex:none;color:var(--mut);text-decoration:none;font-weight:600;font-size:13px;padding:6px 10px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;transition:color .15s,background .15s}
+.nav a[hidden]{display:none}
+.nav a:hover{color:var(--fg);background:var(--sunk)}
+.nav a[aria-current]{color:var(--fg);background:var(--card);box-shadow:inset 0 -2px 0 var(--a)}
+.nav .n{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--a);color:var(--card)}
+main>section{scroll-margin-top:calc(var(--barh,56px) + 12px)}
+@media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+.ctl{display:flex;gap:8px;flex-wrap:wrap}
+select,button,input[type=date]{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font:inherit;font-size:13px}
+button{cursor:pointer;font-weight:600;transition:border-color .15s,background .15s}button:hover{border-color:var(--a)}
+button.busy{opacity:.6;pointer-events:none}
+main{padding:16px 28px 40px;display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(min(100%,470px),1fr));max-width:1680px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;overflow:auto;min-width:0}
+.wide{grid-column:1/-1}
+@media (min-width:900px){main{grid-template-columns:repeat(2,minmax(0,1fr))}}  /* two fixed columns: the half-width pair never leaves a hole */
+h2{font:600 16px/1.25 var(--fd);margin:0 0 12px;letter-spacing:.01em;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.chip.odd{--k:var(--f)}.chips:empty{display:none}.chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}
+.chip{--k:var(--c);display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:999px;font-size:12px;color:var(--fg);text-decoration:none;
+ background:color-mix(in srgb,var(--k) 12%,transparent);border:1px solid color-mix(in srgb,var(--k) 35%,transparent);transition:background .15s}
+.chip:hover{background:color-mix(in srgb,var(--k) 20%,transparent)}.chip:focus-visible{outline:2px solid var(--k);outline-offset:2px}
+.csv{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px}
+.csvc{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#s-summary h2 button{margin-left:auto}
+dialog{width:min(860px,calc(100vw - 32px));border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:18px}dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{margin-top:0}dialog canvas{display:block;width:100%;height:auto;border-radius:8px}dialog .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}dialog .row label{margin-right:auto}
+.btn{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:8px;color:var(--fg);text-decoration:none;font-weight:600;font-size:12px}
+.btn:hover{border-color:var(--c)}.btn:focus-visible,#month:focus-visible{outline:2px solid var(--c);outline-offset:2px}
+.mut{color:var(--mut)}.note{font-size:12px;margin:10px 0 0;color:var(--mut)}
+
+/* header: counter + gauges */
+.hero{grid-column:1/-1;display:grid;grid-template-columns:minmax(300px,.9fr) minmax(0,1.5fr);gap:18px}
+.meter{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 24px;display:flex;flex-direction:column;justify-content:center;gap:10px}
+.meter .lbl{margin:0;color:var(--mut);font-size:13px}
+.odo{display:flex;align-items:flex-end;gap:5px;font:600 84px/1 var(--fd);font-stretch:87.5%}
+.odo .dg{position:relative;display:inline-block;width:.62em;height:1.15em;overflow:hidden;background:var(--reel);color:var(--reel-fg);border-radius:6px;
+ box-shadow:inset 0 10px 12px -8px rgba(0,0,0,.65),inset 0 -10px 12px -8px rgba(0,0,0,.65)}
+.odo .dg.dec{background:var(--dec)}
+.odo .reel{display:flex;flex-direction:column;align-items:center;transition:transform 1.4s var(--ease)}
+.odo .reel span{height:1.15em;line-height:1.15em}
+.odo .sep{width:.22em;text-align:center;color:var(--mut)}.odo .cur{margin-left:.15em;font-size:.55em;color:var(--mut);align-self:center}
+.spark{display:grid;grid-template-columns:repeat(24,1fr);gap:3px;align-items:end;height:64px;margin-top:8px}
+.spark i{display:block;background:color-mix(in srgb,var(--a) 75%,transparent);border-radius:3px 3px 1px 1px;min-height:2px;transform-origin:50% 100%}
+.spark i.now{background:var(--b)}.spark i.z{background:var(--sunk)}.spark.grow i{animation:grow .7s var(--ease) both}
+.spark-x{display:flex;justify-content:space-between;font-size:10px;color:var(--mut)}
+.meter .sub{margin:0;color:var(--mut);font-size:13px}.meter .sub b{color:var(--fg);font-weight:600}
+.now{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 22px;min-width:0}
+.now h2{margin-bottom:2px}.now #livehint{margin:0 0 12px;font-size:12px}
+.pulse{width:9px;height:9px;border-radius:50%;background:var(--b);display:none}
+.pulse.on{display:inline-block;animation:pulse 2s ease-out infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--b) 60%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
+.gauge{padding:10px 0;border-top:1px solid var(--line)}.gauge:first-child{border-top:0;padding-top:2px}
+.gh{display:flex;align-items:baseline;gap:10px;min-width:0}.gh b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gh .p{color:var(--mut);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+.gh .v{font:600 20px/1 var(--fd);white-space:nowrap}
+.track{position:relative;height:10px;margin:8px 0 6px;background:var(--sunk);border-radius:6px;overflow:visible}
+.track .fill{position:absolute;inset:0 auto 0 0;border-radius:6px;background:linear-gradient(90deg,var(--b),var(--a));width:var(--w,0%);transition:width 1.2s var(--ease)}
+.gauge.over .track .fill{background:linear-gradient(90deg,var(--a),var(--f))}
+.track .mark{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--fg);opacity:.55;border-radius:1px}
+.track .mark::after{content:attr(data-l);position:absolute;top:-16px;left:50%;transform:translateX(-50%);font-size:10px;color:var(--mut);white-space:nowrap}
+.gm{font-size:12px;color:var(--mut)}.gm .w{color:var(--f);font-weight:600}
+.empty{color:var(--mut);margin:6px 0}
+.fxbar{display:flex;height:12px;border-radius:6px;overflow:hidden;margin:10px 0 12px;background:var(--line)}
+.fxbar i{display:block;height:100%}
+.fxl{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;font-size:13px;align-items:center}
+.fxl i{width:10px;height:10px;border-radius:3px;display:inline-block}.fxl .n{text-align:right;font-variant-numeric:tabular-nums}
+.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:8px;border:1px solid var(--line);color:var(--mut);margin-left:4px}
+
+/* KPI strip */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0}
+.k{padding:4px 16px 6px;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:2px}
+.k b{font:600 24px/1.15 var(--fd)}.k span{color:var(--mut);font-size:12px}.k span:first-child{color:var(--fg);font-size:13px}
+
+/* tables */
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+tr:last-child>td{border-bottom:0}
+th{color:var(--mut);font-weight:600;font-size:12px;border-bottom-color:color-mix(in srgb,var(--fg) 25%,transparent)}
+td:first-child,th:first-child{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:110px}
+th.s{cursor:pointer;user-select:none}th.s:hover{color:var(--fg)}
+th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-offset:-2px}tr.click{cursor:pointer}tr.click>td{transition:background .15s}tr.click:hover>td{background:color-mix(in srgb,var(--a) 9%,transparent)}
+.bar{height:6px;background:var(--a);border-radius:3px}
+.sbar{display:flex;width:84px;height:8px;border-radius:4px;overflow:hidden;background:var(--sunk)}.sbar i{display:block;height:100%}
+.code{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:12px;text-align:left;white-space:normal;word-break:break-all;max-width:560px}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font:500 11px/1.4 var(--fb);background:var(--sunk);color:var(--mut)}
+.warn{color:var(--f);font-weight:600}
+.det>td{padding:0;background:color-mix(in srgb,var(--a) 4%,transparent);text-align:left;white-space:normal}
+.detin{display:grid;grid-template-rows:0fr;transition:grid-template-rows .45s var(--ease)}
+.detin.open{grid-template-rows:1fr}.detin>div{overflow:hidden;min-height:0}
+.det .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;padding:14px 10px}
+.det h3{font:600 13px/1.3 var(--fd);margin:0 0 6px}
+
+/* recommendations */
+.recs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:12px}
+.rec{background:var(--bg);border-radius:12px;padding:12px 14px 10px;font-size:13px;min-width:0;overflow-wrap:anywhere;position:relative;border:1px solid var(--line)}
+.rec::before{content:"";position:absolute;left:0;top:12px;bottom:12px;width:3px;border-radius:0 3px 3px 0;background:var(--mut)}
+.rec.st-todo::before{background:var(--f)}.rec.st-warn::before{background:var(--a)}.rec.st-ok::before{background:var(--b)}.rec.st-info::before{background:var(--c)}
+.rec h3{margin:0 0 6px;font:600 15px/1.3 var(--fd);display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.rec h3>span:first-child{min-width:0}.rec h3 .badge{margin-left:6px;vertical-align:2px}
+.rec .imp{font:600 18px/1.2 var(--fd);white-space:nowrap;color:var(--f)}.rec .imp.mut{color:var(--mut);font-size:14px}
+.rec.st-todo .badge{background:color-mix(in srgb,var(--f) 13%,transparent);color:color-mix(in srgb,var(--f) 70%,var(--fg))}
+.rec.st-warn .badge{background:color-mix(in srgb,var(--a) 13%,transparent);color:color-mix(in srgb,var(--a) 70%,var(--fg))}
+.rec.st-ok .badge{background:color-mix(in srgb,var(--b) 13%,transparent);color:color-mix(in srgb,var(--b) 70%,var(--fg))}
+.rec.st-info .badge{background:color-mix(in srgb,var(--c) 13%,transparent);color:color-mix(in srgb,var(--c) 70%,var(--fg))}
+.rec dl{margin:6px 0 0;display:grid;grid-template-columns:84px minmax(0,1fr);gap:4px 10px}.rec dt{color:var(--mut);font-size:12px}.rec dd{margin:0}
+.rec .hist{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 8px;font-size:12px;color:var(--mut)}
+.rec .hist .sq{display:inline-flex;gap:3px;flex:none}.rec .hist>span:last-child{flex:1;min-width:0}.rec .hist i{width:9px;height:9px;border-radius:2px;background:var(--line)}
+.rec .hist i.h-todo{background:var(--f)}.rec .hist i.h-warn{background:var(--a)}.rec .hist i.h-ok{background:var(--b)}.rec .hist i.h-info{background:var(--c)}
+.rec .bench{margin:0 0 8px;font-size:12px;color:var(--mut)}.rec .bench b{font-weight:600;color:var(--fg)}
+.rec .bench.b-better{color:color-mix(in srgb,var(--b) 72%,var(--fg))}.rec .bench.b-worse{color:color-mix(in srgb,var(--f) 72%,var(--fg))}
+#s-recs h2 label.auto{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font:500 12px var(--fb);color:var(--mut);cursor:pointer;white-space:nowrap}
+#s-recs h2 label.auto input{accent-color:var(--a);margin:0}
+.rec dd.tools{display:flex;flex-direction:column;gap:3px}.rec dd.tools b{font-weight:600}.rec dd.tools em{font-style:normal;color:var(--mut);font-size:12px}
+.rec div.pr{margin-top:10px;border:1px solid var(--line);border-radius:10px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--mut)}
+.rec div.pr code{font-size:11.5px;color:var(--fg,inherit);overflow-wrap:anywhere}.rec div.pr .cp,.rec div.pr .ap{flex:none}
+.rec div.ap-row{border-color:var(--a);color:var(--fg,inherit)}
+.pager{display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-top:8px;font-size:12px;color:var(--mut)}
+.pager button{font:600 14px/1 var(--fb);width:28px;height:26px;border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;cursor:pointer}
+.pager button:disabled{opacity:.35;cursor:default}.pager button:not(:disabled):hover{border-color:var(--a)}
+.fit{font-weight:600}.fit-sonnet{color:var(--b)}.fit-haiku{color:var(--g)}.fit-opusplan{color:var(--a)}.fit-opus{color:var(--mut)}
+.plan{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:6px 28px}.plan .pl{padding:6px 0}
+.plan .gh .p{color:var(--mut);font-size:12px}.plan .gh .v{margin-left:auto;padding-left:14px;flex:none;font:600 20px/1 var(--fd)}
+.plan .pl.amb .fill{background:linear-gradient(90deg,var(--a),var(--h))}.plan .pl.red .fill{background:linear-gradient(90deg,var(--h),var(--f))}
+.plan .gm .w{color:var(--f)}
+.rec details.pr{margin-top:10px;border:1px solid var(--line);border-radius:10px;padding:6px 10px}
+.rec details.pr summary{margin:0;display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--fg,inherit)}
+.rec details.pr pre{white-space:pre-wrap;font:12px/1.55 var(--fb);margin:8px 0 2px;color:var(--mut)}
+.rec .cp,.rec .ap{font:600 12px var(--fb);border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;padding:3px 10px;cursor:pointer}
+.rec .cp:hover,.rec .ap:hover{border-color:var(--a)}.rec .ap:not([data-u]){background:var(--a);border-color:var(--a);color:var(--card)}.rec .ap:disabled{opacity:.5;cursor:wait}.rec .cp.ok{border-color:var(--b);color:var(--b)}
+.rec.chg{animation:chg 2.4s var(--ease)}@keyframes chg{0%,30%{box-shadow:0 0 0 2px var(--a)}100%{box-shadow:0 0 0 0 transparent}}
+.rec .dm{position:absolute;right:14px;bottom:9px;font:12px var(--fb);background:none;border:0;color:var(--mut);cursor:pointer;padding:2px 4px;border-radius:6px}
+.rec .dm:hover{color:var(--f)}.rec .dm:disabled,#recs_more .rs:disabled{opacity:.5;cursor:wait}
+#recs_more details.more,#saved details.more{margin-top:12px;border:1px solid var(--line);border-radius:12px;padding:5px 14px;font-size:13px}
+#recs_more summary,#saved summary{cursor:pointer;font-weight:600;padding:3px 0}#recs_more p,#saved p{margin:6px 0;font-size:12px}
+#saved{margin:14px 16px 0;font-size:13px}#saved>b{font:600 17px/1.3 var(--fd);color:color-mix(in srgb,var(--b) 72%,var(--fg));margin-right:6px}
+#recs_more ul,#saved ul{margin:4px 0 2px;padding-left:18px;display:flex;flex-direction:column;gap:6px}
+#recs_more .rs{font:600 12px var(--fb);border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;padding:2px 9px;cursor:pointer;margin-left:6px}
+#recs_more .rs:hover{border-color:var(--a)}
+.rec details summary{cursor:pointer;color:var(--mut);font-size:12px;margin-top:8px;padding:4px 0}.rec details[open] dl{animation:fade .3s var(--ease)}
+@keyframes fade{from{opacity:0;transform:translateY(-3px)}}
+
+/* charts and legends */
+.leg{display:flex;flex-wrap:wrap;gap:6px 14px;margin:0 0 8px}
+#leg,#sleg{gap:6px}.leg .lg{display:inline-flex;align-items:center;gap:6px;font:500 12px var(--fb);color:var(--mut);background:none;border:1px solid transparent;border-radius:999px;padding:3px 10px;cursor:pointer;transition:opacity .15s,border-color .15s,color .15s}
+.leg .lg:hover{border-color:var(--line);color:var(--fg)}.leg .lg[aria-pressed=true]{border-color:var(--line);background:var(--card);color:var(--fg);font-weight:600}
+.leg .lg.off{opacity:.45}.leg .lg.all{color:var(--fg);border-color:var(--line)}.leg .lg i{width:10px;height:10px;border-radius:3px;display:inline-block}
+.leg span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut)}.leg i{width:10px;height:10px;border-radius:3px;display:inline-block}
+svg text{fill:var(--mut);font-size:10px;font-family:var(--fb)}
+#heat{overflow-x:auto;padding:2px 0}#heat svg{display:block}#heat rect:focus{outline:none;stroke:var(--fg);stroke-width:2}
+.y0{fill:var(--y0);background:var(--y0)}.y1{fill:var(--y1);background:var(--y1)}.y2{fill:var(--y2);background:var(--y2)}.y3{fill:var(--y3);background:var(--y3)}.y4{fill:var(--y4);background:var(--y4)}
+.yn{fill:transparent;stroke:var(--mut);stroke-opacity:.5;stroke-dasharray:2 2}.leg i.yn{border:1px dashed var(--mut)}
+svg.grow rect{transform-box:fill-box;transform-origin:50% 100%;animation:grow .8s var(--ease) both}
+@keyframes grow{from{transform:scaleY(0)}}
+.cmp td:nth-child(4){font-weight:600}
+ul{margin:0;padding-left:18px}li{margin:4px 0}
+
+@media (max-width:820px){.hero{grid-template-columns:1fr}.odo{font-size:48px}header.top,main,.topbar-in{padding-left:16px;padding-right:16px}.topbar .ctl{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;flex:1 1 100%}.topbar .ctl>*{flex:none}.nav,.topbar .ctl{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);padding-right:28px}}
+@media (max-width:520px){.mark::after{display:none}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+<header class="top"><div><h1 data-i18n="title">Tokenometro</h1><p id="gen"></p><div id="alerts" class="chips" role="status" aria-live="polite"></div></div></header>
+<div class="topbar" id="topbar"><div class="topbar-in"><nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections">
+<a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-year" id="nav_y" data-i18n="nav_year" hidden>Year</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
+<div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
+<select id="client" data-i18n-aria="client" aria-label="Client"><option value="all" data-i18n="allclients">All clients</option></select>
+<select id="cur" data-i18n-aria="currency" aria-label="Currency"><option value="EUR">€</option><option value="USD">$</option></select>
+<select id="lang" data-i18n-aria="language" aria-label="Language"><option value="en">EN</option><option value="es">ES</option></select>
+<select id="theme" data-i18n-aria="theme" aria-label="Theme"><option value="system" data-i18n="th_system">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select>
+<button id="re" data-i18n="refresh">Refresh</button></div></div></div>
+<main>
+<section class="hero" id="s-now">
+ <div class="meter"><p class="lbl" data-i18n="spent_today">Spent today, at API rates</p><div class="odo" id="odo" role="img"></div><p class="sub" id="todaysub"></p><p class="sub" id="pace"></p>
+  <div class="spark" id="spark" data-i18n-aria="spark_aria" aria-label="Spend today by hour"></div><div class="spark-x"><span>0 h</span><span>6 h</span><span>12 h</span><span>18 h</span><span>23 h</span></div></div>
+ <div class="now"><h2><span data-i18n="right_now">Right now</span> <span class="pulse" id="pulse" data-i18n-title="active_title" title="There are active sessions"></span></h2><p class="mut" id="livehint"></p><div id="live"></div></div>
+</section>
+<section class="card wide" id="plancard" hidden><h2><span data-i18n="your_plan">Your plan</span> <span class="badge" id="planage"></span></h2><div class="plan" id="plan"></div>
+<p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="plan_note"></p></section>
+<section class="card wide" id="s-summary"><h2><span data-i18n="summary">Period summary</span><button id="card_open" data-i18n="card_open" hidden>Create my card</button></h2><div class="kpis" id="kpis"></div><div id="saved"></div>
+<p class="note"><span id="eqn"></span> <span data-i18n="eq_rest"></span></p></section>
+<section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span><label class="auto" data-i18n-title="auto_apply_tip"><input type="checkbox" id="autoap"><span data-i18n="auto_apply">Autopilot</span></label></h2><div class="recs" id="recs"></div><div id="recs_more"></div>
+<p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="recs_legend"></p></section>
+<section class="card wide" id="s-daily"><h2 data-i18n="daily_title"></h2><div class="leg" id="leg"></div><div id="daily"></div>
+<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="daily_note"></p></section>
+<section class="card wide" id="s-year" hidden><h2 data-i18n="year_title"></h2><div id="heat"></div>
+<p id="heat_info" style="margin:8px 0 0"></p><div class="leg" id="heat_leg" style="margin:6px 0 0"></div>
+<p class="mut" id="heat_note" style="font-size:12px;margin:6px 0 0"></p></section>
+<section class="card wide" id="s-ba"><h2><span data-i18n="before_after"></span> <input type="date" id="cut" data-i18n-aria="cut_label"></h2><div id="cmp"></div>
+<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="ba_note"></p></section>
+<section class="card" id="s-breakdown"><h2 data-i18n="by_model"></h2><div id="models"></div></section>
+<section class="card"><h2 data-i18n="by_client"></h2><div id="clients"></div>
+<div class="csv"><span class="mut" data-i18n="csv_hint"></span><span class="csvc"><input type="month" id="month" data-i18n-aria="month_label"><a class="btn" id="csv_s" data-i18n="csv_sessions"></a><a class="btn" id="csv_c" data-i18n="csv_clients"></a></span></div></section>
+<section class="card"><h2><span data-i18n="by_branch"></span> <span class="badge" data-i18n="branch_badge"></span></h2><div id="branches"></div>
+<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="branch_note"></p></section>
+<section class="card"><h2 data-i18n="fixed_title"></h2><div id="fixed"></div>
+<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="fixed_note"></p></section>
+<section class="card wide" id="s-sessions"><h2><span data-i18n="costliest_sessions"></span> <span class="badge" data-i18n="sess_badge"></span></h2><div class="leg" id="sleg"></div><div id="sessions"></div></section>
+<section class="card wide"><h2 data-i18n="costliest_agents"></h2><div id="agents"></div></section>
+</main>
+<dialog id="card_dlg" aria-labelledby="card_h"><h2 id="card_h" data-i18n="card_dlg">Your card to share</h2><canvas id="card_cv" width="1200" height="630" role="img"></canvas>
+<div class="row"><label><input type="checkbox" id="card_hide"> <span data-i18n="card_hide">Hide amounts</span></label><span id="card_msg" class="mut" role="status"></span><button id="card_copy" data-i18n="card_copy">Copy image</button><button id="card_png" data-i18n="card_png">Download PNG</button><button id="card_close" data-i18n="card_close">Close</button></div>
+<p class="note" data-i18n="card_note">It is drawn in your browser and nothing is uploaded.</p></dialog>
+<script>
+const I18N={
+en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_now:'Now',nav_plan:'Plan',nav_summary:'Summary',nav_recs:'Improvements',nav_daily:'By day',nav_ba:'Before/after',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
+ refresh:'Refresh',refreshing:'Refreshing…',spent_today:'Spent today, at API prices (equivalent cost)',spark_aria:'Spend today by hour',right_now:'Right now',active_title:'There are active sessions',
+ your_plan:'Your plan',plan_note:'The % is calculated by Claude Code and includes what you use in claude.ai. The ceiling is an estimate: what you have spent here divided by the % used.',
+ summary:'Period summary',eq_rest:'With a subscription (Pro, Max, Team…) you do not pay this amount, but it lets you compare periods and habits; with the API it is roughly your real bill.',
+ eq_usd:'"$ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json).',eq_eur:'"€ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json, in dollars), converted to euros at {rate} €/$',
+ recs_title:'Recommended improvements',recs_badge:'based on your data and your settings.json',recs_legend:'Orange: pending · yellow: applied but no clear effect · green: applied and noticeable · blue: informational. The impact is for the selected period.',
+ card_open:'Create my card',card_dlg:'Your card to share',card_title:'My year with Claude Code',card_title_n:'My last {n} days with Claude Code',card_title_1:'My first day with Claude Code',card_tokens:'tokens',card_cost:'{c} API equivalent',card_model:'Most used model',card_busy:'Busiest day',card_streak:'Longest streak',card_active:'Active days',card_saved:'Estimated savings',card_day:'1 day',card_days:'{n} days',card_hide:'Hide amounts',card_png:'Download PNG',card_copy:'Copy image',card_copied:'Copied',card_copy_err:'Could not copy the image: download it instead.',card_close:'Close',card_note:'It is drawn in your browser and nothing is uploaded. It adds up all clients and never shows projects, clients, branches or session titles.',
+ nav_year:'Year',year_title:'Equivalent cost over the last year',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: no spending',year_none:'{d}: no records yet',year_sum:'{n} days with spending · {c} in total',year_aria:'Calendar of daily spending from {a} to {b}. Move between days with the arrow keys.',year_less:'Less',year_more:'More',year_norec:'No records yet',year_note:'Each color covers a quarter of the days with spending, from the cheapest to the most expensive.',year_since:'Records start on {d}: what was spent before that day is unknown.',
+ daily_title:'Equivalent cost per day and token type',before_after:'Before / after',ba_note:'Same number of days on each side of the date. It follows the client filter, not the period one. Use it to see whether a change you made (e.g. a new setting) moved the numbers.',
+ by_branch:'By branch / task',branch_badge:'from git',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions opened outside a git repo (say, a folder holding several repos) take the branch from the git commands they ran (switch, checkout, push); with none, they are not listed.',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_mcp:'MCP server {n}',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and the request shape Claude Code logs. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
+ no_data:'No data',sort:'Sort',prev:'Previous',next:'Next',of:'of',last5:'in the last 5 h',of_plan:'of the plan',w5:'5 h',wk:'week',
+ live_empty:'No session has activity right now. As soon as Claude answers, it shows up here.',ctx_aria:'Context',accumulated:'spent in this session',messages:'messages',compactions:'compactions',compaction:'compaction',subagents_lc:'subagents',
+ over_compact:'over {n} tokens: good time to /compact (summarise) or /clear',plan_nolecture:'no plan reading: only what was spent',last5h:'Last 5 hours',last7d:'Last 7 days',
+ plan_nopct:'{n} tokens. The plan % only exists with a subscription (with the API there is no 5 h or weekly limit) and Claude Code only gives it to the statusLine and plugins: enable statusline.py (see README) or the sub-meter plugin and the % and the estimated cap will show up here.',
+ plan_src:'Your plan usage (from {src}, read at {at})',plan_ago:', {t} ago',five_h:'5 hours',week:'Week',
+ eta:'At the current pace you reach 100 % on {eta}, before it resets.',noeta:'At the current pace you will not run out before it resets ({reset}).',resets:'resets in {t} ({at})',
+ copied:'Copied',al_demo:'Sample data',al_demo_tip:'These sessions are made up. Nothing here comes from your computer and nothing is kept.',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',bm:'Benchmark',bm_tip:'Automatic: average of what the card says you are wasting in the 14 days before the change (the day it was applied or stopped being pending) against the days since, from the daily snapshots. Judged after 7 days; a change of 25 % or more counts as better or worse.',
+ auto_apply:'Autopilot',auto_apply_tip:'Applies by itself the improvements with a one-click fix once they pass the study filter, one at a time. After 7 days, the ones whose benchmark does not improve are undone and not tried again.',applied_auto:'Applied automatically by the autopilot on {d} ({c}).',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
+ al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.local.json to fix it yourself.',
+ al_ingest:'{n} file(s) could not be ingested',al_ingest_tip:'The database rejected the data read from your transcripts (first file: {f}): {e}. Those files are retried on every refresh and their usage is missing from the dashboard until it works.',
+ al_unpriced:'Estimated prices for <code>{m}</code>: not in prices.json, so they are valued at the <code>_default</code> price. Add them to prices.local.json for exact figures.',
+ csv_hint:'Monthly report to share or bill: tokens and cost per session or per client.',csv_sessions:'CSV by session',csv_clients:'CSV by client',month_label:'Month of the CSV report',
+ load_err:'Could not refresh: is Tokenometro still running? Showing the last data received.',sess_err:'Could not load this session.',retry:'Retry',cut_label:'Cut-off date for before / after',
+ tools:'Tools',tool:'Tool',tok_h:'~Tokens',calls:'Calls',errors:'Errors',subagents:'Subagents',subagent:'Subagent',biggest_calls:'Biggest calls',what:'What',tokens:'Tokens',sessions:'Sessions',
+ updated:'Updated at {t} · refreshes every minute',live_hint:'Sessions with activity in the last {n} min. The bar is the size of the conversation (context) that is resent on every reply; the mark is the autocompact limit, where Claude summarises it.',
+ today_sub:'<b>{tok}</b> tokens and <b>{n}</b> messages today · in the period, <b>{c}</b>',saved_h:'You have saved about {x}',saved_since:'Estimated savings since {d} · about {r} a day',saved_wait:'Measuring {n} change(s): it takes 7 days.',saved_none:'No change applied from here has lowered the spend so far.',saved_first:'Apply your first recommendation and the estimated savings will show up here.',saved_list:'Where the savings come from',saved_hint:'Estimated savings: how much less each card says you waste since you applied it, times the days gone by. It covers everything since then, whatever period or client you pick above. Changes that made things worse are listed but not subtracted.',saved_day:'{r} a day since {d}',saved_v_waiting:'measuring, it takes 7 days',saved_v_same:'no clear change',saved_v_worse:'not improving',saved_v_nobase:'no data from before the change',period_k:'Period',per_msg:'Per message of yours',turns_plus:'Each message triggers {a} model replies ("turns") plus {b} from subagents',of_cost:'of the cost goes to subagents, helper agents Claude launches for side tasks',
+ cache_write:'Cache write',pct_cost_comp:'Saving new context to the cache costs more than reading it. {p}% of cost; rises after each compaction ({n} in the period).',over_k:'Over {n}',over_sub:'What it cost to resend context above {n} tokens on every reply ({p}% of cost). Shorter sessions or an earlier /compact save it.',
+ cache_read:'Cache read',input_nc:'Uncached input',output_think:'Output (incl. thinking)',output:'Output',thinking:'Thinking',
+ session:'Session',best_model:'Cost-effective model',went_on:'Went on',top_tool:'Top tool',messages_h:'Messages',compact_h:'Compact.',
+ st_todo:'Pending',st_warn:'Applied · review',st_ok:'Applied · working',st_info:'Informational',pending_since:'pending since {d}',fine_since:'fine since {d}',current_since:'current since {d}',
+ same_as:'same as {d}',trend:'{a} → {b} since {d}',short_sample:'short sample: {n} day(s) since the cut, 7 needed',hist_start:'history starts today',observing:'Under observation',before_approx:'before ≈',
+ evidence:'Evidence',what_to_do:'What to do',with_:'With',check:'Check',tradeoff_h:'Trade-off, calculation and confidence',tradeoff:'Trade-off',calc:'Calculation',confidence:'Confidence',nothing:'Nothing to recommend in this period.',nothing_yet:'Nothing proven yet: {n} under study, below.',study_h:'Under study ({n})',study_hint:'Found in your data but not proven yet. They move up on their own once they repeat on 3 days and save enough for you.',dismissed_h:'Dismissed ({n})',dismissed_hint:'Hidden by you. The ones with an amount come back on their own if it doubles.',dismiss:'Not for me',dismiss_tip:'Hide this card; it comes back if its cost doubles',restore:'Restore',
+ cost_day:'Cost per day',cost_msg:'Cost per message',turns_msg:'Turns per message',avg_ctx:'Average context',change:'Change',short_warn:'Short sample: {n} day(s) per side. Inconclusive (it depends a lot on the type of task).',
+ win_cap:'You have used <b>{c}</b> eq. ({tok} tokens) of the ≈<b>{cap}</b> this window seems to allow; ≈<b>{left}</b> left{now}.',win_now:' (≈{n} % if counted up to this minute)',win_nocap:'You have used <b>{c}</b> eq. ({tok} tokens) in this window. The allowance is only estimated once you pass 10 % of the plan.',period_sub:'{n} tokens in total',help_period:'Total equivalent cost of the selected period, and the tokens (pieces of text) processed.',help_msg:'Average cost of each message you send. A turn is one reply of the model; a message can trigger several.',help_sub:'Subagents are helper agents Claude launches on its own (searching, reviewing…). Their cost is part of the total.',help_cw:'Cache write: saving the conversation so it is cheap to resend. It is paid on a new session, after a compaction, when switching model and after a long pause.',help_over:'Context over {n}: when a conversation grows past that size, every reply resends the excess. A compaction is Claude summarising the chat to shrink it.',help_best:'Cheapest model that would have been enough given what the session did; the figure is the estimated saving.',help_went:'What most of the cost of this session went to.',help_compact:'Times Claude summarised the conversation because it was too long.',help_msgs:'Messages you sent in the session.',daily_note:'Cache read: resending the conversation from the cache (cheap per token). Cache write: saving new context (pricier). Uncached input: new text sent without caching. Output: what the model writes, including its reasoning (thinking).',odo_eur:'euros today',odo_usd:'dollars today',h_title:'{h} h: {v}'},
+es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos',leg_all:'Ver todos',pace:'Este mes <b>{m}</b> · al ritmo de los últimos 7 días acabará en unos <b>{p}</b>',pace_last:' (el mes pasado, {l})',odd:'Día fuera de lo normal: {d}',odd_tip:'El {d} costó {c}, {x} veces tu día normal ({m}). Sobre todo: «{s}» ({sc}). Míralo en Sesiones.',nav_label:'Secciones',nav_now:'Ahora',nav_plan:'Plan',nav_summary:'Resumen',nav_recs:'Mejoras',nav_daily:'Por día',nav_ba:'Antes/después',nav_breakdown:'Desglose',nav_sessions:'Sesiones',period:'Periodo',today:'Hoy',d7:'7 días',d30:'30 días',d90:'90 días',client:'Cliente',allclients:'Todos los clientes',others:'Otros',currency:'Moneda',language:'Idioma',theme:'Tema',th_system:'◐ Auto (sistema)',th_light:'☀ Claro',th_dark:'☾ Oscuro',
+ refresh:'Actualizar',refreshing:'Actualizando…',spent_today:'Gastado hoy, a precios de API (coste equivalente)',spark_aria:'Gasto de hoy por horas',right_now:'Ahora mismo',active_title:'Hay sesiones activas',
+ your_plan:'Tu plan',plan_note:'El % lo calcula Claude Code e incluye lo que uses en claude.ai. El techo es una estimación: lo que llevas gastado dividido entre el % usado.',
+ summary:'Resumen del periodo',eq_rest:'Con suscripción (Pro, Max, Team…) no pagas esta cantidad, pero sirve para comparar periodos y hábitos; con la API es, aproximadamente, tu factura real.',
+ eq_usd:'«$ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json).',eq_eur:'«€ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json, en dólares), pasado a euros a {rate} €/$',
+ recs_title:'Mejoras recomendadas',recs_badge:'según tus datos y tu settings.json',recs_legend:'Naranja: pendiente · amarillo: aplicada pero sin efecto claro · verde: aplicada y se nota · azul: informativa. El impacto es del periodo elegido.',
+ card_open:'Crear mi tarjeta',card_dlg:'Tu tarjeta para compartir',card_title:'Mi año con Claude Code',card_title_n:'Mis últimos {n} días con Claude Code',card_title_1:'Mi primer día con Claude Code',card_tokens:'tokens',card_cost:'{c} equivalente en API',card_model:'Modelo más usado',card_busy:'Día más intenso',card_streak:'Racha más larga',card_active:'Días activos',card_saved:'Ahorro estimado',card_day:'1 día',card_days:'{n} días',card_hide:'Ocultar importes',card_png:'Descargar PNG',card_copy:'Copiar imagen',card_copied:'Copiada',card_copy_err:'No se pudo copiar la imagen: descárgala.',card_close:'Cerrar',card_note:'Se dibuja en tu navegador y no se sube nada. Suma todos los clientes y nunca muestra proyectos, clientes, ramas ni títulos de sesión.',
+ nav_year:'Año',year_title:'Coste equivalente del último año',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: sin gasto',year_none:'{d}: aún sin registros',year_sum:'{n} días con gasto · {c} en total',year_aria:'Calendario del gasto diario del {a} al {b}. Muévete entre los días con las flechas.',year_less:'Menos',year_more:'Más',year_norec:'Aún sin registros',year_note:'Cada color abarca una cuarta parte de los días con gasto, de los más baratos a los más caros.',year_since:'Los registros empiezan el {d}: lo que se gastó antes de ese día no se sabe.',
+ daily_title:'Coste equivalente por día y tipo de token',before_after:'Antes / después del',ba_note:'Mismo número de días a cada lado de la fecha. Respeta el filtro de cliente, no el de periodo. Sirve para ver si un cambio que hiciste (p. ej. un ajuste nuevo) movió las cifras.',
+ by_branch:'Por rama / tarea',branch_badge:'de git',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones abiertas fuera de un repo git (por ejemplo, una carpeta con varios repos) toman la rama de los comandos git que lanzaron (switch, checkout, push); si no hay ninguno, no aparecen.',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_mcp:'Servidor MCP {n}',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y la forma de la petición que registra Claude Code. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
+ no_data:'Sin datos',sort:'Ordenar',prev:'Anterior',next:'Siguiente',of:'de',last5:'en las últimas 5 h',of_plan:'del plan',w5:'5 h',wk:'semana',
+ live_empty:'No hay ninguna sesión con actividad ahora. En cuanto Claude responda, aparece aquí.',ctx_aria:'Contexto',accumulated:'gastado en esta sesión',messages:'mensajes',compactions:'compactaciones',compaction:'compactación',subagents_lc:'subagentes',
+ over_compact:'pasa de {n} tokens: buen momento para /compact (resumir) o /clear',plan_nolecture:'sin lectura del plan: solo lo gastado',last5h:'Últimas 5 horas',last7d:'Últimos 7 días',
+ plan_nopct:'{n} tokens. El % del plan solo existe con suscripción (con API no hay límite de 5 h ni semanal) y Claude Code solo se lo da a la statusLine y a los plugins: activa statusline.py (ver README) o el plugin sub-meter y aquí saldrá el % y el techo estimado.',
+ plan_src:'Uso de tu plan (dato de {src}, leído a las {at})',plan_ago:', hace {t}',five_h:'5 horas',week:'Semana',
+ eta:'Al ritmo actual llegarás al 100 % el {eta}, antes de que se reinicie.',noeta:'Al ritmo actual no lo agotarás antes de que se reinicie ({reset}).',resets:'se reinicia en {t} ({at})',
+ copied:'Copiado',al_demo:'Datos de ejemplo',al_demo_tip:'Estas sesiones son inventadas. Nada de esto sale de tu ordenador ni se guarda.',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',bm:'Benchmark',bm_tip:'Automático: media de lo que la tarjeta dice que desperdicias en los 14 días antes del cambio (el día que se aplicó o dejó de estar pendiente) frente a los días desde entonces, según las fotos diarias. Se juzga a los 7 días; un cambio del 25 % o más cuenta como mejora o empeoramiento.',
+ auto_apply:'Piloto automático',auto_apply_tip:'Aplica solo las mejoras con arreglo de un clic cuando pasan el filtro de estudio, de una en una. A los 7 días, las que no mejoran en el benchmark se deshacen y no se vuelven a intentar.',applied_auto:'Aplicada automáticamente por el piloto automático el {d} ({c}).',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
+ al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.local.json para fijarlo tú.',
+ al_ingest:'{n} fichero(s) no se pudieron ingerir',al_ingest_tip:'La base de datos rechazó los datos leídos de tus transcripts (primer fichero: {f}): {e}. Esos ficheros se reintentan en cada refresco y su uso falta en el panel hasta que funcione.',
+ al_unpriced:'Precios estimados para <code>{m}</code>: no están en prices.json y se valoran al precio de <code>_default</code>. Añádelos a prices.local.json para tener cifras exactas.',
+ csv_hint:'Informe mensual para compartir o repercutir: tokens y coste por sesión o por cliente.',csv_sessions:'CSV por sesión',csv_clients:'CSV por cliente',month_label:'Mes del informe CSV',
+ load_err:'No se pudo actualizar: ¿sigue en marcha Tokenometro? Se muestran los últimos datos recibidos.',sess_err:'No se pudo cargar esta sesión.',retry:'Reintentar',cut_label:'Fecha de corte para antes / después',
+ tools:'Herramientas',tool:'Herramienta',tok_h:'~Tokens',calls:'Llamadas',errors:'Errores',subagents:'Subagentes',subagent:'Subagente',biggest_calls:'Llamadas más gordas',what:'Qué',tokens:'Tokens',sessions:'Sesiones',
+ updated:'Actualizado a las {t} · se refresca cada minuto',live_hint:'Sesiones con actividad en los últimos {n} min. La barra es el tamaño de la conversación (contexto), que se reenvía en cada respuesta; la marca es el límite de autocompact, donde Claude la resume.',
+ today_sub:'<b>{tok}</b> tokens y <b>{n}</b> mensajes hoy · en el periodo, <b>{c}</b>',saved_h:'Has ahorrado unos {x}',saved_since:'Ahorro estimado desde el {d} · unos {r} al día',saved_wait:'Midiendo {n} cambio(s): hacen falta 7 días.',saved_none:'De momento ningún cambio aplicado desde aquí ha bajado el gasto.',saved_first:'Aplica tu primera recomendación y aquí verás el ahorro estimado.',saved_list:'De dónde sale el ahorro',saved_hint:'Ahorro estimado: cuánto menos dice cada tarjeta que desperdicias desde que la aplicaste, por los días que han pasado. Cuenta todo desde entonces, elijas el periodo o el cliente que elijas arriba. Los cambios que han ido a peor salen en la lista, pero no se restan.',saved_day:'{r} al día desde el {d}',saved_v_waiting:'midiendo, hacen falta 7 días',saved_v_same:'sin cambio claro',saved_v_worse:'no mejora',saved_v_nobase:'sin datos de antes del cambio',period_k:'Periodo',per_msg:'Por mensaje tuyo',turns_plus:'Cada mensaje provoca {a} respuestas del modelo («turnos») más {b} de subagentes',of_cost:'del coste va a subagentes, agentes auxiliares que Claude lanza para tareas aparte',
+ cache_write:'Escritura de caché',pct_cost_comp:'Guardar contexto nuevo en la caché cuesta más que leerlo. {p}% del coste; sube tras cada compactación ({n} en el periodo).',over_k:'Sobre {n}',over_sub:'Lo que costó reenviar en cada respuesta el contexto por encima de {n} tokens ({p}% del coste). Con sesiones más cortas o /compact antes, se ahorra.',
+ cache_read:'Lectura de caché',input_nc:'Input sin caché',output_think:'Salida (incl. thinking)',output:'Salida',thinking:'Thinking',
+ session:'Sesión',best_model:'Modelo rentable',went_on:'Se fue en',top_tool:'Herramienta top',messages_h:'Mensajes',compact_h:'Compact.',
+ st_todo:'Pendiente',st_warn:'Aplicada · revisar',st_ok:'Aplicada · funciona',st_info:'Informativa',pending_since:'pendiente desde el {d}',fine_since:'bien desde el {d}',current_since:'vigente desde el {d}',
+ same_as:'igual que el {d}',trend:'{a} → {b} desde el {d}',short_sample:'muestra corta: {n} día(s) desde el corte, hacen falta 7',hist_start:'el historial empieza hoy',observing:'En observación',before_approx:'antes ≈',
+ evidence:'Evidencia',what_to_do:'Qué hacer',with_:'Con qué',check:'Comprobar',tradeoff_h:'Contrapartida, cálculo y confianza',tradeoff:'Contrapartida',calc:'Cálculo',confidence:'Confianza',nothing:'Nada que recomendar en este periodo.',nothing_yet:'Nada probado todavía: {n} en estudio, aquí debajo.',study_h:'En estudio ({n})',study_hint:'Detectadas en tus datos pero aún sin probar. Suben solas cuando se repiten 3 días y ahorran lo suficiente para ti.',dismissed_h:'Descartadas ({n})',dismissed_hint:'Ocultadas por ti. Las que tienen importe vuelven solas si se duplica.',dismiss:'No aplica',dismiss_tip:'Oculta esta tarjeta; vuelve si su coste se duplica',restore:'Recuperar',
+ cost_day:'Coste por día',cost_msg:'Coste por mensaje',turns_msg:'Turnos por mensaje',avg_ctx:'Contexto medio',change:'Cambio',short_warn:'Muestra corta: {n} día(s) por lado. No concluyente (depende mucho del tipo de tarea).',
+ win_cap:'Llevas <b>{c}</b> eq. ({tok} tokens) de unos <b>{cap}</b> que parece permitir esta ventana; te quedan ≈<b>{left}</b>{now}.',win_now:' (≈{n} % contando hasta este minuto)',win_nocap:'Llevas <b>{c}</b> eq. ({tok} tokens) en esta ventana. El límite solo se estima cuando pasas del 10 % del plan.',period_sub:'{n} tokens en total',help_period:'Coste equivalente total del periodo elegido y los tokens (trozos de texto) procesados.',help_msg:'Coste medio de cada mensaje que envías. Un turno es una respuesta del modelo; un mensaje puede provocar varios.',help_sub:'Los subagentes son agentes auxiliares que Claude lanza solo (buscar, revisar…). Su coste forma parte del total.',help_cw:'Escritura de caché: guardar la conversación para reenviarla barato. Se paga al abrir sesión, tras compactar, al cambiar de modelo y tras una pausa larga.',help_over:'Contexto sobre {n}: cuando la conversación pasa de ese tamaño, cada respuesta reenvía el exceso. Compactar es que Claude resuma la charla para reducirla.',help_best:'Modelo más barato que habría bastado según lo que hizo la sesión; la cifra es el ahorro estimado.',help_went:'En qué se fue la mayor parte del coste de esta sesión.',help_compact:'Veces que Claude resumió la conversación por ser demasiado larga.',help_msgs:'Mensajes que enviaste en la sesión.',daily_note:'Lectura de caché: reenviar la conversación desde la caché (barato por token). Escritura de caché: guardar contexto nuevo (más caro). Input sin caché: texto nuevo enviado sin cachear. Salida: lo que escribe el modelo, incluido su razonamiento (thinking).',odo_eur:'euros hoy',odo_usd:'dólares hoy',h_title:'{h} h: {v}'}};
+let LANGSEL='';try{LANGSEL=localStorage.getItem('tk-lang')||''}catch(e){}
+const DEFLANG='__DEFLANG__';
+let LANG=(LANGSEL==='en'||LANGSEL==='es')?LANGSEL:DEFLANG;
+const t=(k,v)=>{let s=(I18N[LANG]||I18N.en)[k];if(s===undefined)s=I18N.en[k];if(s===undefined)s=k;if(v)for(const x in v)s=s.split('{'+x+'}').join(v[x]);return s};
+const LOC=()=>LANG=='es'?'es-ES':'en-US';
+const $=id=>document.getElementById(id);
+function applyI18n(){document.documentElement.lang=LANG;document.title=t('title');
+ document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.dataset.i18n));
+ document.querySelectorAll('[data-i18n-aria]').forEach(e=>e.setAttribute('aria-label',t(e.dataset.i18nAria)));
+ document.querySelectorAll('[data-i18n-title]').forEach(e=>e.title=t(e.dataset.i18nTitle));
+ $('lang').value=LANG;const o=$('client').querySelector('[value=otros]');if(o)o.textContent=t('others')}
+const num=(v,d)=>(v||0).toLocaleString(LOC(),{minimumFractionDigits:d,maximumFractionDigits:d,useGrouping:false});
+const tok=n=>{n=n||0;return n>=999.95e6?num(n/1e9,1)+'B':n>=999.5e3?num(n/1e6,1)+'M':n>=1e3?num(n/1e3,0)+'K':Math.round(n)+''};
+let CUR={code:'USD',sym:'$',rate:1};
+const usd=n=>{const v=(n||0)*CUR.rate;return num(v,v<10?2:0)+'\u00a0'+CUR.sym};
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const short=p=>esc((p||'').replace(/^\/(home|Users)\/[^/]+/,'~'));
+const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+function table(rows,cols){if(!rows.length)return '<p class="mut">'+t('no_data')+'</p>';
+ const max=Math.max(...rows.map(r=>cols[1].v(r)||0),1);
+ return '<table><tr>'+cols.map(c=>'<th>'+c.h+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+cols.map((c,i)=>'<td>'+(i==1&&c.bar!==false?'<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">'+c.f(c.v(r))+'<div class="bar" style="width:'+Math.max(2,44*(c.v(r)||0)/max)+'px"></div></div>':c.f(c.v(r),r))+'</td>').join('')+'</tr>').join('')+'</table>'}
+const onKey=e=>e.onkeydown=ev=>{if(ev.key=='Enter'||ev.key==' '){ev.preventDefault();e.click()}};
+function fixed(el,f){if(!f.measured){el.innerHTML='<p class="empty">'+t('fx_none')+'</p>';return}
+ const C=['--a','--b','--c','--d','--e'],tot=f.parts.reduce((s,p)=>s+p.tokens,0)||1;
+ const N={system:t('fx_system'),builtin:t('fx_builtin'),claude_md:t('fx_claude_md'),rest:t('fx_rest')};
+ const nm=k=>k.startsWith('mcp:')?t('fx_mcp',{n:esc(k.slice(4))}):(N[k]||esc(k));
+ el.innerHTML='<p style="margin:4px 0 0">'+t('fx_head',{n:tok(f.base),c:usd(f.cost),p:f.share.toFixed(0),s:f.sessions})+'</p>'
+  +'<div class="fxbar">'+f.parts.map((p,i)=>'<i style="width:'+(100*p.tokens/tot)+'%;background:'+css(C[i%C.length])+'" title="'+nm(p.k)+'"></i>').join('')+'</div>'
+  +'<div class="fxl">'+f.parts.map((p,i)=>'<i style="background:'+css(C[i%C.length])+'"></i><span>'+nm(p.k)+'</span><span class="n">~'+tok(p.tokens)+'</span>').join('')+'</div>'
+  +(f.deferred?'<p class="mut" style="font-size:12px;margin:8px 0 0">'+t('fx_deferred',{n:f.deferred})+'</p>':'')}
+function tbl(el,rows,cols,opt){opt=opt||{};el._st=el._st||{k:null,d:-1};const PS=opt.page||8;el._pg=el._pg||0;
+ const draw=()=>{let rs=rows.slice();const st=el._st;if(st.k!=null){const c=cols[st.k],f=c.s||c.v;rs.sort((a,b)=>{const x=f(a),y=f(b);return (typeof x=='string'?String(x).localeCompare(y):(x||0)-(y||0))*st.d})}
+  const np=Math.max(1,Math.ceil(rs.length/PS));if(el._pg>=np)el._pg=np-1;const off=el._pg*PS,vis=rs.slice(off,off+PS);
+  el.innerHTML=table(vis,cols)+(np>1?'<div class="pager"><button type="button" data-p="-1"'+(el._pg?'':' disabled')+' aria-label="'+t('prev')+'">‹</button><span>'+(off+1)+'–'+(off+vis.length)+' '+t('of')+' '+rs.length+'</span><button type="button" data-p="1"'+(el._pg<np-1?'':' disabled')+' aria-label="'+t('next')+'">›</button></div>':'');
+  el.querySelectorAll('.pager button').forEach(b=>b.onclick=()=>{el._pg+=+b.dataset.p;draw();const n=el.querySelector('.pager button[data-p="'+b.dataset.p+'"]:not([disabled])')||el.querySelector('.pager button:not([disabled])');if(n)n.focus()});
+  const ths=el.querySelectorAll('th');if(!ths.length)return;
+  cols.forEach((c,i)=>{const f=c.s||c.v,t0=f(rows[0]);if(t0===null||typeof t0!='object'){const th=ths[i];th.classList.add('s');th.title=(c.help?c.help+' · ':'')+t('sort');th.tabIndex=0;
+   th.setAttribute('aria-sort',st.k===i?(st.d<0?'descending':'ascending'):'none');
+   if(st.k===i)th.textContent+=st.d<0?' ▾':' ▴';th.onclick=()=>{st.d=st.k===i?-st.d:-1;st.k=i;el._pg=0;draw();const n=el.querySelectorAll('th')[i];if(n)n.focus()};onKey(th)}});
+  if(opt.click)el.querySelectorAll('tr').forEach((tr,i)=>{if(!i)return;tr.classList.add('click');tr.tabIndex=0;tr.setAttribute('aria-expanded','false');
+   tr.onclick=()=>{const nx=tr.nextElementSibling,was=!!(nx&&nx.classList.contains('det'));tr.setAttribute('aria-expanded',was?'false':'true');opt.click(vis[i-1],tr,cols.length)};onKey(tr)})};
+ draw()}
+const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function odometer(el,v){const txt=((v||0)*CUR.rate).toFixed(2),sep=LANG=='es'?',':'.';el.setAttribute('aria-label',txt.replace('.',sep)+' '+t(CUR.code=='EUR'?'odo_eur':'odo_usd'));if(el.dataset.cur!=CUR.sym||el.dataset.sep!=sep){el.dataset.len='';el.dataset.cur=CUR.sym;el.dataset.sep=sep}
+ if(el.dataset.len!=txt.length){el.innerHTML=[...txt].map((ch,i)=>ch=='.'?'<span class="sep">'+sep+'</span>':'<span class="dg'+(i>txt.length-3?' dec':'')+'"><span class="reel">'+'0123456789'.split('').map(d=>'<span>'+d+'</span>').join('')+'</span></span>').join('')+'<span class="cur">'+CUR.sym+'</span>';el.dataset.len=txt.length}
+ const reels=el.querySelectorAll('.reel'),ds=txt.replace('.','');
+ requestAnimationFrame(()=>requestAnimationFrame(()=>reels.forEach((r,i)=>{r.style.transitionDelay=(RM?0:i*90)+'ms';r.style.transform='translateY(-'+(+ds[i]*1.15)+'em)'})))}
+const GW={};
+function planShare(x){const p=x.plan;if(!p)return '';if(p.five_hour&&p.five_hour.pct==null)return ' · '+usd(p.five_hour.cost)+' '+t('last5');const f=(k,n)=>p[k]&&p[k].pct!=null?n+' '+num(p[k].pct,p[k].pct<10?1:0)+' %':'';
+ const a=[f('five_hour',t('w5')),f('seven_day',t('wk'))].filter(Boolean);return a.length?' · <b>'+a.join(' · ')+'</b> '+t('of_plan'):''}
+function gauges(el,live,L){if(!live.length){el.innerHTML='<p class="empty">'+t('live_empty')+'</p>';return}
+ const max=Math.max(L.ctx*4/3,...live.map(x=>x.ctx||0)),mk=100*L.ctx/max;
+ el.innerHTML=live.map(x=>{const w=Math.min(100,100*(x.ctx||0)/max);return '<div class="gauge'+(x.warn_ctx?' over':'')+'" data-s="'+esc(x.session)+'" data-w="'+w+'">'+
+  '<div class="gh"><b>'+sess(x.title,x.session)+'</b><span class="p">'+short(x.project)+'</span><span class="v">'+tok(x.ctx)+'</span></div>'+
+  '<div class="track" role="meter" aria-valuemin="0" aria-valuemax="'+Math.round(max)+'" aria-valuenow="'+(x.ctx||0)+'" aria-label="'+t('ctx_aria')+'"><i class="fill" style="--w:'+(GW[x.session]??0)+'%"></i><span class="mark" style="left:'+mk+'%" data-l="'+tok(L.ctx)+'"></span></div>'+
+  '<div class="gm"><span class="'+(x.warn_cost?'w':'')+'">'+usd(x.cost)+' '+t('accumulated')+'</span>'+planShare(x)+' · '+x.prompts+' '+t('messages')+' · '+x.compacts+' '+t(x.compacts==1?'compaction':'compactions')+' · '+t('subagents_lc')+' '+usd(x.sub_cost)+
+  (x.warn_ctx?' · <span class="w">'+t('over_compact',{n:tok(L.ctx)})+'</span>':'')+'</div></div>'}).join('');
+ requestAnimationFrame(()=>requestAnimationFrame(()=>el.querySelectorAll('.gauge').forEach(g=>{g.querySelector('.fill').style.setProperty('--w',g.dataset.w+'%');GW[g.dataset.s]=g.dataset.w})))}
+let FIRST=true,PREV={},RECS=[];
+const hm=m=>m<60?m+' min':m<1440?Math.floor(m/60)+' h '+(m%60)+' min':Math.floor(m/1440)+' d '+Math.floor(m%1440/60)+' h';
+const roll=w=>'<div class="pl"><div class="gh"><b>'+(w.kind=='five_hour'?t('last5h'):t('last7d'))+'</b><span class="v">'+usd(w.cost)+'</span></div><div class="gm">'+t('plan_nopct',{n:tok(w.tokens)})+'</div></div>';
+function plan(p){const c=$('plancard');c.hidden=!p;$('nav_plan').hidden=!p;if(!p)return;
+ if(!p.source){$('planage').textContent=t('plan_nolecture');$('plan').innerHTML=p.windows.map(roll).join('');return}
+ $('planage').textContent=t('plan_src',{src:p.source,at:p.at})+(p.age_min>5?t('plan_ago',{t:hm(p.age_min)}):'');
+ $('plan').innerHTML=p.windows.map(w=>{if(w.pct==null)return roll(w);const n=w.kind=='five_hour'?t('five_h'):t('week'),lv=w.pct>=90?' red':w.pct>=75?' amb':'';
+  const cap=w.cap?t('win_cap',{c:usd(w.cost),tok:tok(w.tokens),cap:usd(w.cap),left:usd(w.left),now:(w.pct_now!=null&&Math.abs(w.pct_now-w.pct)>=3?t('win_now',{n:w.pct_now.toFixed(0)}):'')})+' '+(w.eta?'<span class="w">'+t('eta',{eta:w.eta})+'</span>':t('noeta',{reset:w.reset})):t('win_nocap',{c:usd(w.cost),tok:tok(w.tokens)});
+  return '<div class="pl'+lv+'"><div class="gh"><b>'+n+'</b><span class="p">'+t('resets',{t:hm(Math.max(0,w.reset_min)),at:w.reset})+'</span><span class="v">'+w.pct.toFixed(0)+' %</span></div>'+
+   '<div class="track" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+w.pct+'" aria-label="'+n+'"><i class="fill" style="--w:'+Math.min(100,w.pct)+'%"></i></div>'+
+   '<div class="gm">'+cap+'</div></div>'}).join('')}
+const PTOK='__PAGETOKEN__';
+document.addEventListener('click',async e=>{const b=e.target.closest('.ap');if(!b)return;e.preventDefault();e.stopPropagation();
+ if(b.dataset.u&&!confirm(t('undo_confirm')))return;
+ b.disabled=true;let res;try{res=await fetch(b.dataset.u?'/api/undo':'/api/apply',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:b.dataset.id})});res=await res.json()}catch(_){res={ok:false}}
+ if(!res.ok){b.disabled=false;alert(t('apply_failed')+(res.error?': '+res.error:''));return}
+ load()});
+document.addEventListener('click',async e=>{const b=e.target.closest('.dm,.rs');if(!b)return;e.preventDefault();e.stopPropagation();
+ b.disabled=true;let res;try{res=await fetch(b.classList.contains('dm')?'/api/dismiss':'/api/restore',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:b.dataset.id})});res=await res.json()}catch(_){res={ok:false}}
+ if(!res.ok){b.disabled=false;alert(t('apply_failed')+(res.error?': '+res.error:''));return}
+ load()});
+document.addEventListener('click',async e=>{const b=e.target.closest('.cp');if(!b)return;e.preventDefault();e.stopPropagation();
+ const x=(RECS[+b.dataset.i]||{}).prompt||'';try{await navigator.clipboard.writeText(x)}catch(_){const a=document.createElement('textarea');a.value=x;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}
+ const o=b.textContent;b.textContent=t('copied');b.classList.add('ok');setTimeout(()=>{b.textContent=o;b.classList.remove('ok')},1600)});
+$('autoap').onchange=async e=>{const on=e.target.checked;let res;try{res=await fetch('/api/auto-apply',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:on?'1':'0'})});res=await res.json()}catch(_){res={ok:false}}
+ if(!res.ok){e.target.checked=!on;alert(t('apply_failed')+(res.error?': '+res.error:''));return}
+ load()};
+// daily chart legend: a click shows that cost alone, on its own scale; another click (or "All") shows them all again
+let DSEL=null,DROWS=[],DKEYS=[],SSEL=null,SDRAW=()=>{};
+function legend(el,keys,sel,rows){el.innerHTML=keys.map(k=>'<button type="button" class="lg'+(sel&&sel!=k.k?' off':'')+'" data-k="'+k.k+'" aria-pressed="'+(sel==k.k)+'" title="'+esc(t(sel==k.k?'leg_tip_all':'leg_tip'))+'"><i style="background:'+css(k.c)+'"></i>'+k.n+(sel==k.k?' · '+usd(rows.reduce((a,r)=>a+(r[k.k]||0),0)):'')+'</button>').join('')
+  +(sel?'<button type="button" class="lg all" data-k="">'+t('leg_all')+'</button>':'')}
+function drawDaily(){legend($('leg'),DKEYS,DSEL,DROWS);stacked($('daily'),DROWS,DSEL?DKEYS.filter(k=>k.k==DSEL):DKEYS)}
+function stacked(el,rows,keys){const W=Math.max(el.clientWidth,320),H=180,P=28;
+ if(!rows.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
+ const tot=rows.map(r=>keys.reduce((s,k)=>s+(r[k.k]||0),0)),max=Math.max(...tot,1e-9),bw=(W-P)/rows.length;
+ let s='<svg width="'+W+'" height="'+(H+20)+'"'+(FIRST?' class="grow"':'')+'>';
+ rows.forEach((r,i)=>{let y=H;keys.forEach(k=>{const h=(H-10)*(r[k.k]||0)/max;y-=h;s+='<rect x="'+(P+i*bw+1)+'" y="'+y+'" width="'+Math.max(1,bw-2)+'" height="'+h+'" rx="'+(bw>12?2:0)+'" fill="'+css(k.c)+'" style="animation-delay:'+(i*40)+'ms"><title>'+r.day+' · '+k.n+': '+usd(r[k.k])+'</title></rect>'});
+  if(rows.length<=31&&(i%Math.ceil(rows.length/10)==0))s+='<text x="'+(P+i*bw+bw/2)+'" y="'+(H+14)+'" text-anchor="middle">'+r.day.slice(5)+'</text>'});
+ s+='<text x="0" y="12">'+usd(max)+'</text></svg>';el.innerHTML=s}
+async function loadYear(c,my){let y=null;
+ try{const res=await fetch('/api/year?client='+encodeURIComponent(c)+'&cur='+CUR.code);if(res.ok)y=await res.json()}catch(e){}
+ if(my!==SEQ)return;
+ $('s-year').hidden=$('nav_y').hidden=!y;$('card_open').hidden=!(y&&y.first);if(y)drawYear(y)}
+// ---- card to share: fixed colors, so that it looks the same whatever the theme of the dashboard
+let CARD=null;
+async function openCard(){const b=$('card_open');b.classList.add('busy');
+ try{const res=await fetch('/api/year-card?cur='+CUR.code);if(!res.ok)throw new Error(res.status);CARD=await res.json()}catch(e){$('gen').textContent=t('load_err');return}finally{b.classList.remove('busy')}
+ $('card_copy').hidden=!(navigator.clipboard&&window.ClipboardItem);$('card_msg').textContent='';drawCard();$('card_dlg').showModal()}
+function drawCard(){const y=CARD,hide=$('card_hide').checked,cv=$('card_cv'),g=cv.getContext('2d'),W=1200,M=64,IN=W-2*M;
+ const css=getComputedStyle(document.documentElement),FD=css.getPropertyValue('--fd'),FB=css.getPropertyValue('--fb');
+ const DAY=864e5,at=Date.parse,date=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',day:'numeric',month:'short',year:'numeric',...o});
+ const money=n=>n*y.currency.rate<1e4?usd(n):Math.round(n*y.currency.rate).toLocaleString(LOC())+'\u00a0'+y.currency.sym,days=n=>n==1?t('card_day'):t('card_days',{n});
+ const said=[],put=(s,x,base,size,color,o={})=>{const font=z=>(o.bold?'700 ':'400 ')+z+'px '+(o.bold?FD:FB);g.font=font(size);
+  const w=g.measureText(s).width;if(o.max&&w>o.max)g.font=font(Math.floor(size*o.max/w));g.fillStyle=color;g.textAlign=o.align||'left';g.fillText(s,x,base);said.push(s);return Math.min(w,o.max||w)};
+ g.fillStyle='#151C2E';g.fillRect(0,0,W,630);
+ const start=y.first>y.from?y.first:y.from,range=date(at(start))+(start<y.to?' – '+date(at(y.to)):'');
+ const rw=put(range,W-M,88,26,'#A9B3CB',{align:'right'});
+ put(y.days_covered>=365?t('card_title'):y.days_covered==1?t('card_title_1'):t('card_title_n',{n:y.days_covered}),M,88,50,'#F4F1E6',{bold:1,max:IN-rw-32});
+ // the total on odometer reels, in full: the length of the number is the point
+ const digits=String(Math.round(y.tokens)),gaps=Math.floor((digits.length-1)/3),cw=Math.min(76,IN/(digits.length+gaps*.3)),top=122,h=108;let x=M;
+ [...digits].forEach((c,i)=>{if(i&&(digits.length-i)%3==0)x+=cw*.3;
+  g.fillStyle='#0B101C';g.beginPath();g.roundRect(x+2,top,cw-4,h,8);g.fill();
+  g.font='700 '+Math.min(84,Math.floor(cw*1.15))+'px '+FD;g.fillStyle='#F4F1E6';g.textAlign='center';g.textBaseline='middle';g.fillText(c,x+cw/2,top+h/2+4);x+=cw});
+ g.textBaseline='alphabetic';said.push(digits);
+ const tw=put(t('card_tokens'),M,274,32,'#F4F1E6');
+ if(!hide)put(t('card_cost',{c:money(y.cost)}),M+tw+28,274,32,'#F2B33D',{max:IN-tw-28});
+ const stats=[];if(y.top_model)stats.push(['card_model',y.top_model.replace(/^.*claude-/,'').replace(/[-@]\d{8}.*$/,'').replace(/^(.{17}).{2,}$/,'$1…')]);
+ if(y.busiest_day)stats.push(['card_busy',date(at(y.busiest_day.day),{year:undefined})+' · '+tok(y.busiest_day.tokens)]);
+ stats.push(['card_streak',days(y.streak)],['card_active',days(y.active_days)]);
+ if(!hide&&y.savings>0)stats.push(['card_saved',money(y.savings)]);
+ const col=IN/stats.length;
+ stats.forEach(([k,v],i)=>{put(t(k),M+i*col,334,25,'#A9B3CB',{max:col-24});put(v,M+i*col,376,36,'#F4F1E6',{bold:1,max:col-24})});
+ const a=at(y.from),n=(at(y.to)-a)/DAY+1,off=(new Date(a).getUTCDay()+6)%7,G=IN/Math.ceil((off+n)/7),lv={};y.days.forEach(d=>lv[d.day]=d.level);
+ for(let i=0;i<n;i++){const k=new Date(a+i*DAY).toISOString().slice(0,10);if(k<start)g.fillStyle='#1A2236';else g.fillStyle=['#26304A','#6B5530','#9A7532','#C99635','#F2B33D'][lv[k]||0];
+  g.beginPath();g.roundRect(M+Math.floor((i+off)/7)*G,408+(i+off)%7*G,G-4,G-4,3);g.fill()}
+ put('github.com/Jaferdi/tokenometro',M,594,26,'#A9B3CB');
+ cv.setAttribute('aria-label',said.join(', '))}
+$('card_open').onclick=openCard;$('card_hide').onchange=drawCard;$('card_close').onclick=()=>$('card_dlg').close();
+$('card_png').onclick=()=>$('card_cv').toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='tokenometro-'+CARD.to.slice(0,4)+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)});
+// the promise goes inside the item because Safari only copies within the click itself
+$('card_copy').onclick=async()=>{let m='card_copied';try{await navigator.clipboard.write([new ClipboardItem({'image/png':new Promise(ok=>$('card_cv').toBlob(ok))})])}catch(e){m='card_copy_err'}$('card_msg').textContent=t(m)};
+function drawYear(y){const el=$('heat'),info=$('heat_info'),old=el.querySelector('svg')?el.scrollLeft:null;
+ info.textContent=$('heat_leg').innerHTML=$('heat_note').textContent='';
+ if(!y.days.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
+ // days are counted in UTC so that a clock change cannot repeat or skip one
+ const DAY=864e5,a=Date.parse(y.from),n=(Date.parse(y.to)-a)/DAY+1,mon=d=>(new Date(d).getUTCDay()+6)%7,off=mon(a);
+ const fmt=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',...o}),long=d=>fmt(d,{weekday:'long',day:'numeric',month:'long',year:'numeric'}),date=d=>fmt(d,{day:'numeric',month:'long',year:'numeric'});
+ const by={};y.days.forEach(r=>by[r.day]=r);
+ const paid=y.days.map(r=>r.cost||0).filter(v=>v>0).sort((p,q)=>p-q),cuts=[1,2,3].map(q=>paid[Math.ceil(q*paid.length/4)-1]);
+ const L=34,T=16,weeks=Math.ceil((off+n)/7),G=Math.max(14,Math.min(24,Math.floor((el.clientWidth-L)/weeks)));
+ let s='',lastX=-99;
+ for(let i=0;i<7;i+=2)s+='<text x="0" y="'+(T+i*G+G/2+2)+'">'+esc(fmt(a+(i-off)*DAY,{weekday:'short'}))+'</text>';
+ for(let i=0;i<n;i++){const d=a+i*DAY,k=new Date(d).toISOString().slice(0,10),r=by[k],x=L+Math.floor((i+off)/7)*G,v=r?r.cost||0:0;
+  if((i==0||k.endsWith('-01'))&&n-i>14){if(x-lastX<32)s=s.slice(0,s.lastIndexOf('<text'))+s.slice(s.lastIndexOf('</text>')+7);s+='<text x="'+x+'" y="10">'+esc(fmt(d,{month:'short'}))+'</text>';lastX=x}
+  const none=y.first&&k<y.first,lv=none?'n':v>0?1+cuts.filter(q=>v>q).length:0;
+  s+='<rect class="y'+lv+'" x="'+x+'" y="'+(T+mon(d)*G)+'" width="'+(G-3)+'" height="'+(G-3)+'" rx="3" tabindex="'+(i==n-1?0:-1)+'" role="img"><title>'+esc(t(none?'year_none':r?'year_day':'year_zero',{d:long(d),c:usd(v),n:tok(r&&r.tokens)}))+'</title></rect>'}
+ el.innerHTML='<svg width="'+(L+weeks*G)+'" height="'+(T+7*G)+'" role="group" aria-label="'+esc(t('year_aria',{a:date(a),b:date(Date.parse(y.to))}))+'">'+s+'</svg>';
+ el.scrollLeft=old===null?el.scrollWidth:old;
+ const cells=[...el.querySelectorAll('rect')],sum=t('year_sum',{n:paid.length,c:usd(paid.reduce((p,q)=>p+q,0))}),say=c=>info.textContent=c?c.textContent:sum,here=()=>cells.find(c=>c===document.activeElement);
+ say();
+ el.onmouseover=e=>say(e.target.closest('rect')||here());el.onmouseleave=()=>say(here());
+ cells.forEach(c=>{c.onfocus=()=>say(c);c.onblur=()=>say()});
+ el.onkeydown=e=>{const i=cells.indexOf(document.activeElement),to={ArrowLeft:i-7,ArrowRight:i+7,ArrowUp:i-1,ArrowDown:i+1,Home:0,End:n-1}[e.key];
+  if(i<0||to===undefined)return;e.preventDefault();if(!cells[to])return;cells[i].tabIndex=-1;cells[to].tabIndex=0;cells[to].focus()};
+ const cut=y.first>y.from;
+ $('heat_leg').innerHTML='<span>'+t('year_less')+[0,1,2,3,4].map(l=>'<i class="y'+l+'"></i>').join('')+t('year_more')+'</span>'+(cut?'<span><i class="yn"></i>'+t('year_norec')+'</span>':'');
+ $('heat_note').textContent=t('year_note')+(cut?' '+t('year_since',{d:date(Date.parse(y.first))}):'')}
+const pct=v=>(v||0).toFixed(0)+'%';
+const FITN={opus:'Opus',opusplan:'opusplan',sonnet:'Sonnet',haiku:'Haiku'};
+const fit=x=>{const f=x.fit;if(!f)return '<span class="mut">-</span>';return '<span class="fit fit-'+f.model+'" title="'+esc(f.why)+'">'+FITN[f.model]+'</span>'+(f.save>=0.5?'<br><span class="mut">−'+usd(f.save)+'</span>':'')};
+const sess=(title,id)=>esc(title||(id||'').slice(0,8));
+async function openSession(x,tr,n){const nx=tr.nextElementSibling;if(nx&&nx.classList.contains('det')){const di=nx.querySelector('.detin');di.classList.remove('open');setTimeout(()=>nx.remove(),RM?0:450);return}
+ if(tr._busy)return;tr._busy=true;let d;
+ try{const res=await fetch('/api/session?id='+encodeURIComponent(x.session));if(!res.ok)throw new Error(res.status);d=await res.json()}catch(e){d=null}finally{tr._busy=false}
+ if(!tr.isConnected)return;
+ if(!d){tr.insertAdjacentHTML('afterend','<tr class="det"><td colspan="'+n+'"><div class="detin open"><div><p class="mut" role="alert">'+t('sess_err')+' <button type="button" class="btn">'+t('retry')+'</button></p></div></div></td></tr>');
+  const row=tr.nextElementSibling;row.querySelector('button').onclick=()=>{row.remove();openSession(x,tr,n)};return}const tb=(rows,cols)=>table(rows,cols);
+ const html='<div class="g"><div><h3>'+t('by_model')+'</h3>'+tb(d.by_model,[{h:t('model'),v:y=>y,f:y=>esc(y.model.replace('claude-',''))+(y.sidechain?' <span class="mut">'+t('subag')+'</span>':'')},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v}])+
+  '<h3 style="margin-top:10px">'+t('segments')+'</h3>'+tb(d.segments,[{h:t('from'),v:y=>y.from,f:v=>esc(v.slice(5,16).replace('T',' '))},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v},{h:t('max_ctx'),v:y=>y.peak,f:tok}])+'</div>'+
+  '<div><h3>'+t('tools')+'</h3>'+tb(d.tools,[{h:t('tool'),v:y=>y.name,f:esc},{h:t('tok_h'),v:y=>(y.chars||0)/4,f:tok},{h:t('calls'),v:y=>y.calls,f:v=>v},{h:t('errors'),v:y=>y.errors,f:v=>v}])+
+  '<h3 style="margin-top:10px">'+t('subagents')+'</h3>'+tb(d.agents,[{h:t('subagent'),v:y=>y,f:y=>esc(y.description||y.agent.slice(0,10))+' <span class="mut">'+esc(y.type||'')+'</span>'},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('model'),v:y=>y.models,f:v=>esc((v||'').replace(/claude-/g,''))},{h:t('turns'),v:y=>y.turns,f:v=>v}])+'</div>'+
+  '<div><h3>'+t('biggest_calls')+'</h3>'+tb(d.big_calls,[{h:t('what'),v:y=>y,f:y=>'<div class="code"><b>'+esc(y.name)+'</b> '+esc((y.input_head||'').replace(/\/(home|Users)\/[^/\s]+/g,'~'))+'</div>'},{h:t('tok_h'),v:y=>(y.result_chars||0)/4,f:tok}])+'</div></div>';
+ tr.insertAdjacentHTML('afterend','<tr class="det"><td colspan="'+n+'"><div class="detin"><div>'+html+'</div></div></td></tr>');
+ const di=tr.nextElementSibling.querySelector('.detin');requestAnimationFrame(()=>requestAnimationFrame(()=>di.classList.add('open')))}
+function alerts(r){const a=[];
+ if(r.demo){const tip=t('al_demo_tip');
+  a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_demo')+'</span>')}
+ if(r.unpriced&&r.unpriced.length){const tip=t('al_unpriced',{m:r.unpriced.map(m=>m.model).join(', ')}).replace(/<[^>]+>/g,'');
+  a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_unp',{n:r.unpriced.length})+'</span>')}
+ if(r.litellm&&r.litellm.length){const tip=t('al_lit_tip',{m:r.litellm.join(', ')});
+  a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_lit',{n:r.litellm.length})+'</span>')}
+ if(r.update){const tip=t('al_update_tip',{c:r.update.current,n:r.update.latest,h:r.update.how});
+  a.push('<a class="chip" href="'+esc(r.update.url)+'" target="_blank" rel="noopener" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_update',{n:esc(r.update.latest)})+'</a>')}
+ if(r.ingest_errors&&r.ingest_errors.n){const tip=t('al_ingest_tip',{f:r.ingest_errors.file,e:r.ingest_errors.error});
+  a.push('<span class="chip odd" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_ingest',{n:r.ingest_errors.n})+'</span>')}
+ const o=r.pace&&r.pace.odd;if(o){const d=o.day.slice(8,10)+'-'+o.day.slice(5,7),tip=t('odd_tip',{d:d,c:usd(o.cost),x:num(o.ratio,1),m:usd(o.median),s:o.title||(o.session||'').slice(0,8),sc:usd(o.session_cost)});
+  a.push('<a class="chip odd" href="#s-sessions" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+esc(t('odd',{d:d}))+'</a>')}
+ $('alerts').innerHTML=a.join('')}
+function csvLinks(){const d=new Date(),m=$('month').value||d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'),c=$('client').value;
+ const u=by=>'/api/report.csv?month='+m+'&by='+by+'&client='+encodeURIComponent(c)+'&cur='+CUR.code+'&lang='+LANG;$('csv_s').href=u('session');$('csv_c').href=u('client')}
+let SEQ=0;
+async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r;
+ // only the newest request draws: a slow older answer must not overwrite a newer one
+ // a server that stopped or restarted mid-request must not leave "Updating..." on screen forever
+ const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),60000);
+ try{const res=await fetch('/api/data?days='+d+'&client='+encodeURIComponent(c)+'&cut='+encodeURIComponent($('cut').value||'')+'&cur='+CURSEL+'&lang='+LANGSEL,{signal:ac.signal});if(!res.ok)throw new Error(res.status);r=await res.json()}
+ catch(e){if(my===SEQ)$('gen').textContent=t('load_err');return}
+ finally{clearTimeout(tm)}
+ if(my!==SEQ)return;
+ if(!LANGSEL&&r.lang&&r.lang!=LANG){LANG=r.lang;applyI18n()}
+ CUR=r.currency||CUR;$('cur').value=CUR.code;$('eqn').textContent=CUR.code=='EUR'?t('eq_eur',{rate:num(CUR.eur_rate,2)})+(CUR.eur_date?' ('+CUR.eur_date+')':'')+'.':t('eq_usd');$('cur').querySelector('[value=EUR]').disabled=!(CUR.eur_rate>0);
+ if(!$('cut').value)$('cut').value=r.compare.cut;
+ const L=r.limits;$('livehint').textContent=t('live_hint',{n:L.live_min});
+ {const hm={};r.today_hours.forEach(h=>hm[h.hour]=h.cost);const mx=Math.max(...Object.values(hm),1e-9),nh=new Date().getHours();
+  $('spark').className='spark'+(FIRST?' grow':'');$('spark').innerHTML=[...Array(24)].map((_,h)=>{const v=hm[h]||0;return '<i class="'+(h==nh?'now':v?'':'z')+'" style="height:'+Math.max(3,100*v/mx)+'%;animation-delay:'+(h*25)+'ms" title="'+t('h_title',{h:String(h).padStart(2,'0'),v:usd(v)})+'"></i>'}).join('')}
+ $('pulse').classList.toggle('on',r.live.length>0);$('autoap').checked=!!r.auto_apply;plan(r.plan);alerts(r);csvLinks();gauges($('live'),r.live,L);odometer($('odo'),r.kpi_today.cost);
+ const tt0=r.kpi_today,k=r.kpi_range;
+ $('todaysub').innerHTML=t('today_sub',{tok:tok(tt0.tokens),n:tt0.prompts,c:usd(k.cost)});
+ {const p=r.pace;$('pace').innerHTML=p&&p.month>0.01?t('pace',{m:usd(p.month),p:usd(p.proj)})+(p.last_month>0.01?t('pace_last',{l:usd(p.last_month)}):''):''}$('gen').textContent=t('updated',{t:r.generated.slice(11,16)});
+ $('kpis').innerHTML=[[t('period_k'),usd(k.cost),t('period_sub',{n:tok(k.tokens)}),'help_period'],
+  [t('per_msg'),usd(k.cost_per_prompt),t('turns_plus',{a:(k.prompts?num(k.main_turns/k.prompts,1):0),b:(k.prompts?num(k.sub_turns/k.prompts,1):0)}),'help_msg'],
+  [t('subagents'),(k.cost?100*k.sub_cost/k.cost:0).toFixed(0)+'%',t('of_cost'),'help_sub'],
+  [t('cache_write'),usd(k.c_cw),t('pct_cost_comp',{p:(k.cost?100*k.c_cw/k.cost:0).toFixed(0),n:k.compacts}),'help_cw'],[t('over_k',{n:tok(L.ctx)}),'~'+usd(k.over),t('over_sub',{p:(k.cost?100*k.over/k.cost:0).toFixed(0),n:tok(L.ctx)}),'help_over']].map(x=>'<div class="k" title="'+esc(t(x[3],{n:tok(L.ctx)}))+'"><span>'+x[0]+'</span><b>'+x[1]+'</b><span>'+x[2]+'</span></div>').join('');
+ const keys=[{k:'c_cr',n:t('cache_read'),c:'--b'},{k:'c_cw',n:t('cache_write'),c:'--c'},{k:'c_inp',n:t('input_nc'),c:'--e'},{k:'c_out',n:t('output_think'),c:'--d'}];
+ DROWS=r.daily;DKEYS=keys;drawDaily();FIRST=false;loadYear(c,my);
+ tbl($('models'),r.models,[{h:t('model'),v:x=>x.model,f:esc},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('tokens'),v:x=>x.tokens,f:tok},{h:t('turns'),v:x=>x.turns,f:v=>v}]);
+ if(r.branches.length)tbl($('branches'),r.branches,[{h:t('branch'),v:x=>x.branch,f:(v,x)=>'<b>'+esc(x.task||v)+'</b>'+(x.task?' <span class="mut">'+esc(v)+'</span>':'')+'<br><span class="mut">'+esc(x.repos.join(', '))+(x.clients.length?' · '+esc(x.clients.join(', ')):'')+'</span>'},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('sessions'),v:x=>x.sessions,f:v=>v},{h:t('last_day'),v:x=>x.last,f:v=>esc(v)}]);
+ else $('branches').innerHTML='<p class="empty">'+t('no_branches')+'</p>';
+ fixed($('fixed'),r.fixed);
+ tbl($('clients'),r.clients,[{h:t('client'),v:x=>x.client,f:v=>esc(v=='otros'?t('others'):v)},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('tokens'),v:x=>x.tokens,f:tok},{h:t('sessions'),v:x=>x.sessions,f:v=>v}]);
+ const sk=[{k:'c_cr',n:t('cache_read'),c:'--b'},{k:'c_cw',n:t('cache_write'),c:'--c'},{k:'c_inp',n:t('input_nc'),c:'--e'},{k:'c_out',n:t('output'),c:'--d'},{k:'c_think',n:t('thinking'),c:'--h'},{k:'sub_cost',n:t('subagents'),c:'--g'}];
+ SDRAW=()=>{if(SSEL&&!sk.some(k=>k.k==SSEL))SSEL=null;
+ legend($('sleg'),sk,SSEL,r.sessions);
+ const rows=SSEL?[...r.sessions].sort((a,b)=>(b[SSEL]||0)-(a[SSEL]||0)):r.sessions,vk=SSEL?sk.filter(k=>k.k==SSEL):sk,cv=x=>SSEL?(x[SSEL]||0):(x.cost||0);
+ const smax=Math.max(...rows.map(cv),1e-9);
+ const sbar=x=>'<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">'+usd(cv(x))+'<div class="sbar" style="width:'+Math.max(4,84*cv(x)/smax)+'px">'+vk.map(k=>'<i style="width:'+(cv(x)?100*(x[k.k]||0)/cv(x):0)+'%;background:'+css(k.c)+'" title="'+k.n+': '+usd(x[k.k])+'"></i>').join('')+'</div></div>';
+ const fue=x=>{if(!x.cost)return '-';const m=sk.reduce((b,k)=>(x[k.k]||0)>(x[b.k]||0)?k:b,sk[0]);return '<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:8px;height:8px;border-radius:2px;background:'+css(m.c)+'"></i>'+m.n+' '+(100*(x[m.k]||0)/x.cost).toFixed(0)+'%</span>'};
+ const tt=x=>x.top_tool?esc(x.top_tool.name)+' <span class="mut">~'+tok((x.top_tool.chars||0)/4)+' · '+x.top_tool.calls+'</span>':'-';
+ tbl($('sessions'),rows,[{h:t('session'),v:x=>x,f:(x)=>'<b>'+esc(x.title||x.session.slice(0,8))+'</b><br><span class="mut">'+short(x.project)+' · '+esc((x.first||'').slice(0,16).replace('T',' '))+'</span>'},
+  {h:t('cost'),v:x=>x,s:cv,f:sbar,bar:false},{h:t('best_model'),help:t('help_best'),v:x=>x,s:x=>x.fit?x.fit.save:-1,f:fit},{h:t('went_on'),help:t('help_went'),v:x=>x,f:fue},{h:t('top_tool'),v:x=>x,f:tt},{h:t('messages_h'),help:t('help_msgs'),v:x=>x.prompts,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('over_k',{n:tok(L.ctx)}),help:t('help_over',{n:tok(L.ctx)}),v:x=>x.over,f:v=>v>0.5?'~'+usd(v):'-'},{h:t('compact_h'),help:t('help_compact'),v:x=>x.compacts,f:v=>v},{h:t('subagents'),v:x=>x,s:x=>x.cost?x.sub_cost/x.cost:0,f:x=>x.cost?(100*x.sub_cost/x.cost).toFixed(0)+'%':'-'}],{click:openSession})};SDRAW();
+ const stl={todo:t('st_todo'),warn:t('st_warn'),ok:t('st_ok'),info:t('st_info')};
+ const openK=new Set([...document.querySelectorAll('#recs details[open],#recs_more details[open],#saved details[open]')].map(d=>d.dataset.k));
+ const dm=d=>d?d.slice(8,10)+'-'+d.slice(5,7):'';
+ const fm=v=>v==null?'-':(Math.round(v*10)/10).toLocaleString(LOC());
+ RECS=r.recs;const FILE=(r.recs_file||'').replace(/^\/home\/[^/]+/,'~');
+ const SH=r.recs.filter(x=>x.stage!='study'&&x.stage!='dismissed'),ST=r.recs.filter(x=>x.stage=='study'),DM=r.recs.filter(x=>x.stage=='dismissed');
+ const npend=SH.filter(x=>x.status=='todo'||x.status=='warn').length;$('nav_recs_n').textContent=npend;$('nav_recs_n').hidden=!npend;
+ $('recs').innerHTML=SH.map(x=>{const ix=r.recs.indexOf(x);const sig=x.status+'|'+Math.round(x.impact||0)+'|'+x.metric;const chg=PREV[x.id]!=null&&PREV[x.id]!=sig;PREV[x.id]=sig;
+  const pend=x.status=='todo'||x.status=='warn';const short=x.sample_days!=null&&x.sample_days<7&&x.status!='todo';
+  const hist=(x.hist||[]).map(e=>'<i class="h-'+e.s+'" title="'+dm(e.d)+' · '+stl[e.s]+'"></i>').join('');
+  const since=x.since?t(pend?'pending_since':x.status=='ok'?'fine_since':'current_since',{d:dm(x.since)}):'';
+  const tr=x.trend&&x.trend.m!=null&&x.metric!=null?(x.trend.m==x.metric?t('same_as',{d:dm(x.trend.d)}):(x.trend.m>x.metric?'▼':'▲')+' '+t('trend',{a:fm(x.trend.m),b:fm(x.metric),d:dm(x.trend.d)})):'';
+  return '<div class="rec st-'+x.status+(chg?' chg':'')+'"><h3><span>'+esc(x.title)+'<span class="badge">'+(short?t('observing'):stl[x.status])+'</span></span>'+(x.impact?'<span class="imp'+(x.status=='ok'?' mut':'')+'" title="'+esc(x.impact_note)+'">'+(x.status=='ok'?t('before_approx'):'≈')+usd(x.impact)+'</span>':'')+'</h3>'+
+  '<div class="hist">'+(hist?'<span class="sq">'+hist+'</span>':'')+'<span>'+esc([x.metric!=null?fm(x.metric_money?x.metric*CUR.rate:x.metric)+' '+x.metric_label:'',since,tr,short?t('short_sample',{n:x.sample_days}):''].filter(Boolean).join(' · ')||t('hist_start'))+'</span></div>'+
+  (x.benchmark?'<div class="bench b-'+esc(x.benchmark.verdict)+'" title="'+esc(t('bm_tip'))+'"><b>'+t('bm')+'</b> '+esc(x.benchmark.text)+'</div>':'')+
+  '<dl><dt>'+t('evidence')+'</dt><dd>'+esc(x.evidence)+'</dd><dt>'+t('what_to_do')+'</dt><dd>'+esc(x.action)+'</dd>'+
+  ((x.tools||[]).length?'<dt>'+t('with_')+'</dt><dd class="tools">'+x.tools.map(o=>'<span><b>'+esc(o.n)+'</b> <em>'+esc(o.k)+'</em> '+esc(o.why)+' <em>· '+esc(o.cost)+'</em></span>').join('')+'</dd>':'')+
+  '<dt>'+t('check')+'</dt><dd>'+esc(x.verify)+'</dd></dl>'+
+  (x.can_apply?'<div class="pr ap-row"><span>'+t('apply_hint',{c:'<code>'+esc(x.change)+'</code>'})+'</span><button type="button" class="ap" data-id="'+esc(x.id)+'">'+t('apply')+'</button></div>':'')+
+  (x.applied?'<div class="pr ap-row"><span>'+t(x.applied.auto?'applied_auto':'applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:fm(x.metric_money?x.applied.before*CUR.rate:x.applied.before),b:fm(x.metric_money?x.applied.after*CUR.rate:x.applied.after),n:x.applied.days}):' '+t('applied_wait'))+'</span><button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button></div>':'')+
+  (x.prompt?'<div class="pr"><span>'+t('prompt_for')+' <code>'+esc(FILE)+'</code></span><button type="button" class="cp" data-i="'+ix+'">'+t('copy_prompt')+'</button></div>':'')+
+  '<details data-k="d-'+x.id+'"'+(openK.has('d-'+x.id)?' open':'')+'><summary>'+t('tradeoff_h')+'</summary><dl><dt>'+t('tradeoff')+'</dt><dd>'+esc(x.tradeoff)+'</dd>'+(x.impact_note?'<dt>'+t('calc')+'</dt><dd>'+esc(x.impact_note)+'</dd>':'')+'<dt>'+t('confidence')+'</dt><dd>'+esc(x.confidence)+'</dd></dl></details>'+(x.status=='todo'?'<button type="button" class="dm" data-id="'+esc(x.id)+'" title="'+esc(t('dismiss_tip'))+'">'+t('dismiss')+'</button>':'')+'</div>'}).join('')||'<p class="mut">'+(ST.length?t('nothing_yet',{n:ST.length}):t('nothing'))+'</p>';
+ const mo=(k,h,hint,list,row)=>list.length?'<details class="more" data-k="'+k+'"'+(openK.has(k)?' open':'')+'><summary>'+h+'</summary><p class="mut">'+hint+'</p><ul>'+list.map(row).join('')+'</ul></details>':'';
+ $('recs_more').innerHTML=mo('m-study',t('study_h',{n:ST.length}),t('study_hint'),ST,x=>'<li><b>'+esc(x.title)+'</b>'+(x.impact?' <span class="mut">≈'+usd(x.impact)+'</span>':'')+'<br><span class="mut">'+esc((x.missing||[]).join(' · '))+'</span></li>')+
+  mo('m-dismissed',t('dismissed_h',{n:DM.length}),t('dismissed_hint'),DM,x=>'<li><b>'+esc(x.title)+'</b> <button type="button" class="rs" data-id="'+esc(x.id)+'">'+t('restore')+'</button></li>');
+ const V=r.savings;
+ $('saved').innerHTML=V?(V.total>0?'<b>'+t('saved_h',{x:usd(V.total)})+'</b> <span class="mut">'+t('saved_since',{d:dm(V.since),r:usd(V.per_day)})+'</span>':V.items.length?(V.waiting?'':'<span class="mut">'+t('saved_none')+'</span>'):'<span class="mut">'+t('saved_first')+'</span>')+
+  (V.waiting?' <span class="mut">'+t('saved_wait',{n:V.waiting})+'</span>':'')+
+  mo('m-saved',t('saved_list'),t('saved_hint'),V.items,x=>'<li><b>'+esc(x.title)+'</b><br><span class="mut">'+(x.verdict=='better'?'≈'+usd(x.total)+' · '+t('saved_day',{r:usd(x.per_day),d:dm(x.day)}):dm(x.day)+' · '+t(`saved_v_${x.verdict}`))+'</span></li>'):'';
+ const B=r.compare.before,A=r.compare.after;
+ const dl=(a,b,good)=>{if(!b)return '';const v=100*(a-b)/b;return '<span style="color:'+css(Math.abs(v)<0.5?'--mut':((v<0)==good)?'--b':'--f')+'">'+(v>0?'+':'')+v.toFixed(0)+'%</span>'};
+ const cr=[[t('cost_day'),x=>x.cost_day,usd,1],[t('cost_msg'),x=>x.cost_per_prompt,usd,1],[t('turns_msg'),x=>x.turns_per_prompt,v=>num(v,1),1],
+  [t('avg_ctx'),x=>x.avg_ctx,tok,1],[t('subagents'),x=>x.sub_pct,pct,1],[t('over_k',{n:tok(L.ctx)}),x=>x.over_pct,pct,1],[t('messages_h'),x=>x.prompts,v=>v,null]];
+ $('cmp').innerHTML=(A.days<5?'<p class="warn" style="margin:0 0 6px;font-size:12px">'+t('short_warn',{n:A.days})+'</p>':'')+'<table class="cmp"><tr><th></th><th>'+B.frm.slice(5)+' → '+B.to.slice(5)+'</th><th>'+A.frm.slice(5)+' → '+A.to.slice(5)+'</th><th>'+t('change')+'</th></tr>'+cr.map(m=>'<tr><td>'+m[0]+'</td><td>'+m[2](m[1](B))+'</td><td>'+m[2](m[1](A))+'</td><td>'+(m[3]?dl(m[1](A),m[1](B),true):'')+'</td></tr>').join('')+'</table>';
+ tbl($('agents'),r.agents,[{h:t('subagent'),v:x=>x,f:x=>'<b>'+esc(x.description||x.agent.slice(0,10))+'</b><br><span class="mut">'+esc(x.type||'?')+' · '+sess(x.title,x.session)+' · '+esc((x.first||'').slice(0,16).replace('T',' '))+'</span>'},
+  {h:t('cost'),v:x=>x.cost,f:usd},{h:t('model'),v:x=>x.models,f:v=>esc((v||'').replace(/claude-/g,''))},{h:t('turns'),v:x=>x.turns,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('tools'),v:x=>x,s:x=>x.chars,f:x=>x.calls+' <span class="mut">~'+tok((x.chars||0)/4)+'</span>'}]);
+}
+const CUR_OF_LANG=l=>l==='es'?'EUR':'USD';
+let CURSEL='';try{CURSEL=localStorage.getItem('tk-cur')||''}catch(e){}
+if(!CURSEL&&LANGSEL)CURSEL=CUR_OF_LANG(LANGSEL);
+$('cur').onchange=()=>{CURSEL=$('cur').value;try{localStorage.setItem('tk-cur',CURSEL)}catch(e){};load()};
+$('theme').value=document.documentElement.dataset.theme||'system';
+$('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=v;try{v==='system'?localStorage.removeItem('tk-theme'):localStorage.setItem('tk-theme',v)}catch(e){};load()};
+try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(!document.documentElement.dataset.theme)load()})}catch(e){}
+$('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;CURSEL=CUR_OF_LANG(LANG);
+ try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();load()};
+['days','client','cut'].forEach(i=>$(i).onchange=load);$('re').onclick=async()=>{$('re').classList.add('busy');$('re').textContent=t('refreshing');try{await load()}finally{$('re').classList.remove('busy');$('re').textContent=t('refresh')}};
+applyI18n();
+{const d=new Date();$('month').value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');$('month').max=$('month').value;$('month').onchange=csvLinks}
+fetch('/api/clients').then(r=>r.json()).then(cs=>cs.forEach(c=>$('client').insertAdjacentHTML('beforeend','<option value="'+esc(c)+'">'+esc(c)+'</option>'))).catch(()=>{}).then(()=>{applyI18n();load()});
+const legClick=(el,get,set,draw)=>el.onclick=e=>{const b=e.target.closest('button');if(!b)return;const k=b.dataset.k;set(!k||get()==k?null:k);draw();
+ const f=el.querySelector(k&&get()?'[data-k="'+k+'"]':'.lg');if(f)f.focus()};
+legClick($('leg'),()=>DSEL,v=>DSEL=v,drawDaily);legClick($('sleg'),()=>SSEL,v=>SSEL=v,()=>SDRAW());
+// sticky bar: shadow line once it sticks, and the section you are reading marked in it
+{const bar=$('topbar'),links=[...document.querySelectorAll('#nav a')];let tick=0;
+ const mark=()=>{tick=0;const h=bar.offsetHeight;document.documentElement.style.setProperty('--barh',h+'px');
+  bar.classList.toggle('stuck',bar.getBoundingClientRect().top<=0&&scrollY>0);
+  let cur=links[0];for(const a of links){const s=a.hidden?null:document.querySelector(a.getAttribute('href'));if(s&&!s.hidden&&s.getBoundingClientRect().top<=h+40)cur=a}
+  if(innerHeight+scrollY>=document.documentElement.scrollHeight-4)cur=links.filter(a=>!a.hidden).pop();
+  links.forEach(a=>a===cur?a.setAttribute('aria-current','true'):a.removeAttribute('aria-current'));
+  if(cur){const n=$('nav'),l=cur.offsetLeft-n.offsetLeft;if(l<n.scrollLeft||l+cur.offsetWidth>n.scrollLeft+n.clientWidth)n.scrollLeft=l-16}};
+ const ask=()=>{if(!tick)tick=requestAnimationFrame(mark)};addEventListener('scroll',ask,{passive:true});addEventListener('resize',ask);mark()}
+// the minute refresh waits while you have a session open or are moving through a table or the calendar with the keyboard
+setInterval(()=>{const a=document.activeElement;if(!document.querySelector('tr.det')&&!(a&&a.closest&&a.closest('table,.pager,#heat')))load()},60000);
+</script></body></html>

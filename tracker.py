@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import urllib.request
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -54,6 +55,7 @@ PROJECTS_DIRS = [os.path.join(d, "projects") for d in CLAUDE_DIRS]
 PROJECTS = PROJECTS_DIRS[0]
 DB = os.path.join(BASE, "usage.db")
 PRICES = os.path.join(BASE, "prices.json")
+PRICES_LOCAL = os.path.join(BASE, "prices.local.json")  # the user's own prices; prices.json is replaced on every update
 CONTROL = os.path.join(BASE, ".control")  # port, pid and the token that lets the installer stop this server
 
 
@@ -68,13 +70,15 @@ def read_head(path, n):
 
 
 def _env(name, default):
-    """TOKENOMETRO_<X>; the old name CLAUDE_TOKENS_<X> is still accepted."""
-    return os.environ.get("TOKENOMETRO_" + name) or os.environ.get("CLAUDE_TOKENS_" + name) or default
+    return os.environ.get("TOKENOMETRO_" + name) or default
 
 
 PORT = int(_env("PORT", "7878"))
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 REPO = "Jaferdi/tokenometro"
+# From this release on Tokenometro is a single executable (no Python, pipx or plugin): updating is downloading it
+RUST_FROM = "0.9.0"
+RUST_HOW = "download the executable of your system from the release and run: tokenometro install"
 UPDATE_FILE = os.path.join(BASE, "update.json")
 LITELLM_FILE = os.path.join(BASE, "prices.litellm.json")
 LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -93,43 +97,30 @@ CTX_LIMIT = 300_000  # if autoCompactWindow is set in settings.json, the recomme
 LIVE_MIN = 20
 COST_WARN = float(_env("COST_WARN", "50"))
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # reentrant: maybe_ingest holds it and calls ingest()
 _last_ingest = 0.0
+_ingest_errors = []  # (path, error) of the files the database rejected in the last ingest
+_ingest_warned = set()  # failures already printed to stderr, so a repeated retry does not spam it
 
 
-# Spanish names (clientes.json, clientes/proyectos/corte/etiquetas) are still read for existing setups.
 CLIENTS_FILE = os.path.join(BASE, "clients.json")
-if not os.path.exists(CLIENTS_FILE):
-    CLIENTS_FILE = os.path.join(BASE, "clientes.json")
-ALL = "all"  # client filter meaning "no filter"; the legacy "todos" is still accepted by the API
+ALL = "all"  # client filter meaning "no filter"
 OTHERS = "otros"  # stored in existing databases as the client of unmatched sessions: kept as the internal key
 
 
-def _cfg_get(raw, new, old, default=None):
-    return raw[new] if new in raw else raw.get(old, default)
-
-
-# Earlier installs were seeded with these made-up clients as real ones: left untouched they are ignored,
-# so they don't show up in the client selector.
-SAMPLE_CLIENTS = {"company-a": ["/work/company-a"], "company-b": ["/work/company-b", "/clients/b"]}
-
-
 def _load_groups():
-    """clients.json: {"clients": {...}, "projects": {...}}. Also accepts the old format (clients at the root)."""
+    """clients.json: {"clients": {...}, "projects": {...}, "cut": "YYYY-MM-DD"}."""
     try:
         raw = read_json(CLIENTS_FILE)
     except Exception:
         raw = {}
-    clean = lambda d: {k: ([v] if isinstance(v, str) else list(v)) for k, v in (d or {}).items()
-                       if not k.startswith("_") and SAMPLE_CLIENTS.get(k) != v}
-    if any(k in raw for k in ("clients", "clientes", "projects", "proyectos")):
-        return clean(_cfg_get(raw, "clients", "clientes")), clean(_cfg_get(raw, "projects", "proyectos")), raw
-    return clean(raw), {}, {}
+    clean = lambda d: {k: ([v] if isinstance(v, str) else list(v)) for k, v in (d or {}).items() if not k.startswith("_")}
+    return clean(raw.get("clients")), clean(raw.get("projects")), raw
 
 
 CLIENTS, PROJECTS_CFG, _CFG = _load_groups()
 # Cut date of "Before / after": the date of the change you want to measure. Defaults to 7 days ago.
-CUT_DEFAULT = _env("CUT", _cfg_get(_CFG, "cut", "corte") or (date.today() - timedelta(days=7)).isoformat())
+CUT_DEFAULT = _env("CUT", _CFG.get("cut") or (date.today() - timedelta(days=7)).isoformat())
 
 
 def _match(groups, cwd):
@@ -188,8 +179,13 @@ def local(ts):
         return None
 
 
-def connect():
-    con = sqlite3.connect(DB, timeout=30)
+_schema = {"db": None, "version": None}  # schema already created/migrated in this process, per database file
+_schema_lock = threading.Lock()
+
+
+def _ensure_schema(con):
+    """Create the tables and migrate old databases. Idempotent; connect() runs it only when the schema is new to
+    this process or somewhere else changed it (PRAGMA schema_version moves with any DDL)."""
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(
         """
@@ -229,6 +225,20 @@ def connect():
     con.execute("CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY, at TEXT, day TEXT, prev TEXT, backup TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS dismissed(id TEXT PRIMARY KEY, day TEXT, impact REAL)")
+    con.execute("CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS auto_applied(id TEXT PRIMARY KEY, day TEXT, verdict TEXT)")
+    con.commit()
+
+
+def connect():
+    con = sqlite3.connect(DB, timeout=30)
+    ver = con.execute("PRAGMA schema_version").fetchone()[0]
+    if _schema["db"] != DB or _schema["version"] != ver:
+        with _schema_lock:  # checked again inside: two threads connecting at once must not both migrate
+            ver = con.execute("PRAGMA schema_version").fetchone()[0]
+            if _schema["db"] != DB or _schema["version"] != ver:
+                _ensure_schema(con)
+                _schema["db"], _schema["version"] = DB, con.execute("PRAGMA schema_version").fetchone()[0]
     return con
 
 
@@ -269,10 +279,12 @@ def input_head(name, inp):
             break
     if v is None:
         v = next((x for x in inp.values() if isinstance(x, str)), "")
-    v = " ".join(v.split())[:200]
+    # git commands keep more: the branch tends to come after a long cd and is needed for "By branch / task"
+    lim = 400 if name == "Bash" and "git " in v else 160
+    v = " ".join(v[:8000].split())[:4000]  # mask before cutting at lim, or a token cut short could escape the mask
     for rx, sub in _SECRET:
         v = rx.sub(sub, v)
-    return v[:160]
+    return v[:lim]
 
 
 def _text_len(content):
@@ -314,13 +326,13 @@ def shape_parts(shape):
 def _handle(con, d, sub=False):
     t = d.get("type")
     if t == "custom-title":
-        con.execute("INSERT OR REPLACE INTO titles VALUES(?,?)", (d.get("sessionId"), d.get("customTitle")))
+        con.execute("INSERT OR REPLACE INTO titles(session, title) VALUES(?,?)", (d.get("sessionId"), d.get("customTitle")))
         return
     if t == "api-request-shape":
         if sub or not d.get("sessionId"):
             return  # subagents carry their own, smaller set; the session's fixed cost is the main one
         system, parts, deferred = shape_parts(d.get("shape") or {})
-        con.execute("INSERT OR REPLACE INTO shapes VALUES(?,?,?,?,?,?)",
+        con.execute("INSERT OR REPLACE INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) VALUES(?,?,?,?,?,?)",
                     (d["sessionId"], d.get("timestamp") or "", system, sum(parts.values()), deferred, json.dumps(parts)))
         return
     ts = d.get("timestamp") or ""
@@ -332,7 +344,7 @@ def _handle(con, d, sub=False):
     cl = client_of(cwd)
     side = 1 if d.get("isSidechain") else 0
     if t == "system" and d.get("subtype") == "compact_boundary":
-        con.execute("INSERT OR IGNORE INTO compacts VALUES(?,?,?)", (d.get("uuid"), day, session))
+        con.execute("INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)", (d.get("uuid"), day, session))
         return
     msg = d.get("message") or {}
     if t == "assistant":
@@ -378,7 +390,8 @@ def _handle(con, d, sub=False):
                 text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             s = text.lstrip()
             if s and not s.startswith(("<command-", "<local-command", "<system-reminder", "<task-notification", "Caveat:")):
-                con.execute("INSERT OR IGNORE INTO prompts VALUES(?,?,?,?,?)", (d.get("uuid"), day, session, cl, len(text)))
+                con.execute("INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars) VALUES(?,?,?,?,?)",
+                            (d.get("uuid"), day, session, cl, len(text)))
 
 
 HEAD_BYTES = 256
@@ -387,7 +400,8 @@ BATCH_LINES = 5000
 
 def _ingest_file(con, path, off, size, head):
     """Read complete lines from off, committing every BATCH_LINES so the write lock is never held for long.
-    The offset only advances together with what was saved, so a database error just retries later."""
+    The offset only advances together with what was saved, so a database error just retries later; a database
+    error is returned to the caller so ingest() can report it instead of dropping the file in silence."""
     n = 0
     sub = os.sep + "subagents" + os.sep in path
     try:
@@ -418,19 +432,20 @@ def _ingest_file(con, path, off, size, head):
                     pending = 0
         con.execute("INSERT OR REPLACE INTO files(path, offset, size, head) VALUES(?,?,?,?)", (path, off, size, head))
         con.commit()
-    except sqlite3.Error:
+    except sqlite3.Error as e:
         con.rollback()
+        return 0, str(e) or e.__class__.__name__
     except OSError:
         pass
-    return n
+    return n, None
 
 
 def ingest():
-    global _last_ingest
+    global _last_ingest, _ingest_errors
     with _lock:
         con = connect()
         known = {p: (o, h) for p, o, h in con.execute("SELECT path, offset, head FROM files")}
-        n_lines = 0
+        n_lines, errors = 0, []
         for root, _dirs, files in (w for d in PROJECTS_DIRS for w in os.walk(d)):
             for fn in files:
                 if not fn.endswith(".jsonl"):
@@ -448,7 +463,22 @@ def ingest():
                 # transcripts only grow; if it shrank or its start changed, it was rewritten: read it again
                 if size < off or (old_head and head[: len(old_head)] != bytes(old_head)):
                     off = 0
-                n_lines += _ingest_file(con, path, off, size, head)
+                n, err = _ingest_file(con, path, off, size, head)
+                if err:
+                    errors.append((path, err))
+                else:
+                    n_lines += n
+        _ingest_errors = errors
+        # warn once per file and error (a retry of the same failure stays quiet), grouping identical errors in one line
+        new = [e for e in errors if e not in _ingest_warned]
+        _ingest_warned.update(new)
+        _ingest_warned.intersection_update(errors)  # a failure that went away warns again if it comes back
+        grouped = {}
+        for path, err in new:
+            grouped.setdefault(err, []).append(path)
+        for err, paths in grouped.items():
+            more = f" (+{len(paths) - 1} more)" if len(paths) > 1 else ""
+            print(f"ingest error: {paths[0]}: {err}{more}", file=sys.stderr)
         if n_lines or not _last_ingest:
             reclassify(con)
         con.close()
@@ -456,33 +486,16 @@ def ingest():
         return n_lines
 
 
-def backfill():
-    """Fill input_head on already-ingested calls (one-off, reads every transcript)."""
-    con = connect()
-    n = 0
-    for root, _dirs, files in (w for d in PROJECTS_DIRS for w in os.walk(d)):
-        for fn in files:
-            if not fn.endswith(".jsonl"):
-                continue
-            try:
-                f = open(os.path.join(root, fn), "rb")
-            except OSError:
-                continue
-            with f:
-                for line in f:
-                    if b'"tool_use"' not in line or b'"type":"assistant"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    for b in (d.get("message") or {}).get("content") or []:
-                        if isinstance(b, dict) and b.get("type") == "tool_use":
-                            n += con.execute("UPDATE tools SET input_head=? WHERE id=? AND input_head IS NULL",
-                                             (input_head(b.get("name"), b.get("input")), b.get("id"))).rowcount
-            con.commit()
-    con.close()
-    return n
+def maybe_ingest(max_age):
+    """Ingest only if the last one is older than max_age. The panel's refresh and the background loop both call
+    this, so the transcripts are not scanned twice in a row; the age is checked again under the lock so two
+    callers at once do not both scan."""
+    if time.time() - _last_ingest < max_age:
+        return 0
+    with _lock:
+        if time.time() - _last_ingest < max_age:
+            return 0
+        return ingest()
 
 
 def agent_meta(session, agent):
@@ -494,12 +507,32 @@ def agent_meta(session, agent):
     return {}
 
 
-def load_prices():
-    """prices.json, plus LiteLLM's price for models it does not have (cached by refresh_prices). Ours always wins."""
+def own_prices():
+    """prices.json with prices.local.json on top, field by field: the user gives only what differs from ours."""
     try:
         p = read_json(PRICES)
     except Exception:
         p = {}
+    try:
+        local = read_json(PRICES_LOCAL)
+    except Exception:
+        local = {}
+    for k, v in (local.items() if isinstance(local, dict) else ()):
+        if k == "_note":
+            continue
+        if not k.startswith("_") or k == "_default":
+            # hand-written and put into the cost SQL: only safe names and numbers, the rest is left at our price
+            if not (isinstance(v, dict) and (k == "_default" or re.fullmatch(r"[A-Za-z0-9._:/@-]{1,80}", k))):
+                continue
+            v = {f: x for f, x in v.items() if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0}
+        p[k] = {**p[k], **v} if isinstance(v, dict) and isinstance(p.get(k), dict) else v
+    return p
+
+
+def load_prices():
+    """Our prices (own_prices), plus LiteLLM's price for models they do not have (cached by refresh_prices).
+    Ours always win."""
+    p = own_prices()
     if _env("PRICE_REFRESH", "1") != "0":
         for k, v in _valid_prices(_small_json(LITELLM_FILE).get("models")).items():
             if k not in p:
@@ -555,10 +588,7 @@ def refresh_prices(force=False):
         used = [{"model": r[0]} for r in con.execute("SELECT DISTINCT model FROM msgs")]
     finally:
         con.close()
-    try:
-        ours = read_json(PRICES)
-    except Exception:
-        ours = {}
+    ours = own_prices()
     need = [m["model"] for m in unpriced(used, ours)]
     if not need:
         c["models"] = {}
@@ -584,16 +614,13 @@ def refresh_prices(force=False):
 
 
 def _currency_cfg():
-    # old Spanish block _moneda {por_defecto, eur_por_usd, fecha} is still read
-    pr = load_prices()
-    m = pr.get("_currency") or pr.get("_moneda") or {}
-    g = lambda new, old: m.get(new) if new in m else m.get(old)
+    m = load_prices().get("_currency") or {}
     try:
-        rate = float(g("eur_per_usd", "eur_por_usd") or 0)
+        rate = float(m.get("eur_per_usd") or 0)
     except (TypeError, ValueError):
         rate = 0
-    default = str(_env("CURRENCY", None) or _env("MONEDA", None) or g("default", "por_defecto") or "USD").upper()
-    return rate, (default if default in ("USD", "EUR") and (default == "USD" or rate > 0) else "USD"), g("date", "fecha") or ""
+    default = str(_env("CURRENCY", None) or m.get("default") or "USD").upper()
+    return rate, (default if default in ("USD", "EUR") and (default == "USD" or rate > 0) else "USD"), m.get("date") or ""
 
 
 EUR_RATE, CUR_DEFAULT, EUR_DATE = _currency_cfg()
@@ -774,8 +801,7 @@ def pace(con, C, cw_, ca_, now=None):
 
 
 def data(days, client, cut=CUT_DEFAULT):
-    if time.time() - _last_ingest > 20:
-        ingest()
+    maybe_ingest(20)
     con = connect()
     prices = load_prices()
     C = cost_expr(prices)
@@ -827,6 +853,8 @@ def data(days, client, cut=CUT_DEFAULT):
         "days": days, "client": client,
         "kpi_today": kpi(today),
         "pace": pace(con, C, cw_, ca_),
+        # install.rs is_python_tokenometro() recognizes a Python Tokenometro by this key: rename it
+        # only together with that check (rust/src/start.rs).
         "kpi_range": kpi(since),
         "daily": q(con, f"""SELECT day, SUM(inp) inp, SUM(cw5+cw1h) cw, SUM(cr) cr, SUM(out) out,
             SUM({C}) cost, SUM({T['cr']}) c_cr, SUM({T['cw']}) c_cw, SUM({T['inp']}) c_inp,
@@ -910,6 +938,8 @@ def data(days, client, cut=CUT_DEFAULT):
     res["live"] = sorted(live, key=lambda x: x["ts"], reverse=True)
     res["today_hours"] = q(con, f"SELECT hour, SUM({C}) cost FROM msgs WHERE day=?{cw_} GROUP BY hour", [today] + ca_)
     res["limits"] = {"ctx": CTX_LIMIT, "cost_warn": COST_WARN, "live_min": LIVE_MIN}
+    res["ingest_errors"] = {"n": len(_ingest_errors), "file": os.path.basename(_ingest_errors[0][0]) if _ingest_errors else "",
+                            "error": _ingest_errors[0][1] if _ingest_errors else ""}
 
     res["branches"] = branches(con, w, a, C)
     res["fixed"] = fixed_cost(con, w, a, T, res["kpi_range"]["cost"])
@@ -923,6 +953,7 @@ def data(days, client, cut=CUT_DEFAULT):
                 error_loops_rec(con, w, a, C), claude_md_rec(res["fixed"]), reread_rec(con, w, a, chain)):
         if rec:
             res["recs"].append(rec)
+    res["recs"].extend(dynamic_recs(con, w, a, C, T))
 
     ids = [x["session"] for x in res["sessions"]]
     if ids:
@@ -954,8 +985,10 @@ def data(days, client, cut=CUT_DEFAULT):
     res["currency"] = currency()
     res["update"] = update_info()
     res["lang"] = lang()
+    res["auto_apply"] = auto_apply_on(con)
     attach_history(con, res["recs"])
     attach_applied(con, res["recs"])
+    attach_benchmark(con, res["recs"])
     rf = recs_file_path()
     res["recs_file"] = "~" + rf[len(HOME):] if rf.startswith(HOME + os.sep) else rf
     con.close()
@@ -972,12 +1005,79 @@ def task_of(branch):
     return (m.group(1) or m.group(2)) if m else None
 
 
+_BR = r"[^\s;&|)'\"]+"
+_GIT_BRANCH = re.compile(
+    r"(?:^|[;&|(\n]\s*)git\s+(?:-C\s+(?P<dir>\S+)\s+)?(?:"
+    r"(?:switch|checkout)(?:\s+-[qfm]+|\s+--(?:quiet|force|merge|no-track|track)\b)*\s+-[qf]*[cCbB]\s+(?P<new>" + _BR + ")"
+    r"|switch(?:\s+-[qfm]+|\s+--[\w-]+)*\s+(?:-t\s+)?(?:origin/)?(?P<sw>" + _BR + ")"
+    r"|checkout(?:\s+-[qf]+)*\s+(?:-t\s+|--track\s+)?(?:origin/)?"
+    r"(?P<co>(?:feature|feat|fix|bugfix|hotfix|release|task|chore|refactor|docs|test)/" + _BR + ")"
+    r"|worktree\s+add\s+(?:-\S+\s+)*?-[bB]\s+(?P<wt>" + _BR + ")"
+    r"|branch\s+-[mM]\s+\S+\s+(?P<mv>" + _BR + ")"
+    r"|push(?:\s+-\S+)*\s+\w[\w.-]*\s+(?:HEAD:)?(?P<push>" + _BR + "))")
+# creating or renaming a branch says more about the session's work than switching to one, and that more than a push
+_BRANCH_WEIGHT = {"new": 3, "wt": 3, "mv": 3, "sw": 2, "co": 2, "push": 1}
+_CD = re.compile(r"(?:^|[;&|(\n]\s*)cd\s+(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)")
+_DEFAULT_BRANCHES = {"main", "master", "develop", "development", "trunk", "HEAD"}
+
+
+def _not_a_branch(b):
+    return (b.startswith(("-", "origin/", "refs/tags/")) or b in _DEFAULT_BRANCHES or not re.fullmatch(r"[\w./-]+", b)
+            or re.fullmatch(r"[0-9a-f]{7,40}", b) or re.search(r"\.[A-Za-z]{1,5}$", b)
+            or re.fullmatch(r"v?\d+(?:\.\d+)+(?:[-.][\w.]+)?", b))
+
+
+def _repo_name(path):
+    path = (path or "").strip("'\"").rstrip("/\\")
+    name = os.path.basename(path)
+    return None if not name or path.startswith(("$", "-")) or name in (".", "..", "~") else name
+
+
+def branches_from_commands(cmds):
+    """Branch a session worked on when it ran outside a git repo (a folder holding several repos): the one it
+    created, renamed to, switched to or pushed, by that weight, and the latest on a tie. Default branches are not work."""
+    seen, repos = {}, {}
+    for i, cmd in enumerate(cmds):
+        for m in _GIT_BRANCH.finditer(cmd or ""):
+            kind = next(k for k in _BRANCH_WEIGHT if m.group(k))
+            b = m.group(kind)
+            b = b[len("refs/heads/"):] if b.startswith("refs/heads/") else b
+            if _not_a_branch(b):
+                continue
+            n, _ = seen.get(b, (0, 0))
+            seen[b] = (n + _BRANCH_WEIGHT[kind], i)
+            cd = _CD.findall(cmd[:m.start()])
+            repo = _repo_name(m.group("dir") or (cd[-1] if cd else ""))
+            if repo:
+                repos.setdefault(b, set()).add(repo)
+    if not seen:
+        return None, set()
+    b = max(seen, key=lambda k: seen[k])
+    return b, repos.get(b, set())
+
+
 def branches(con, w, a, C):
     """Cost by git branch: whoever works with tickets in branch names sees tasks; everyone else, branches.
-    Sessions outside a git repo have no branch and are left out (they still count everywhere else)."""
+    Sessions outside a git repo take the branch from the git commands they ran; with none, they are left out
+    (they still count everywhere else)."""
     raw = q(con, f"""SELECT branch, project, client, SUM({C}) cost, GROUP_CONCAT(DISTINCT session) sids,
         MIN(day) first, MAX(day) last FROM msgs WHERE branch IS NOT NULL AND branch NOT IN ('', 'HEAD') AND {w}
         GROUP BY branch, project, client""", a)
+    loose = q(con, f"""SELECT session, MIN(project) project, MIN(client) client, SUM({C}) cost, MIN(day) first,
+        MAX(day) last FROM msgs WHERE (branch IS NULL OR branch IN ('', 'HEAD')) AND {w} AND session NOT IN
+        (SELECT session FROM msgs WHERE branch IS NOT NULL AND branch NOT IN ('', 'HEAD')) GROUP BY session""", a)
+    if loose:
+        ids = [r["session"] for r in loose]
+        cmds = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for s, h in con.execute(f"""SELECT session, input_head FROM tools WHERE name='Bash' AND input_head LIKE '%git %'
+                    AND session IN ({",".join("?" * len(part))}) ORDER BY rowid""", part):
+                cmds.setdefault(s, []).append(h)
+        for r in loose:
+            b, repos = branches_from_commands(cmds.get(r["session"], []))
+            if b:
+                raw.append({**r, "branch": b, "sids": r["session"], "repos": repos})
     # a ticket spans repos (front, back...) and is one line; other branches are grouped by name, listing their repos
     out = {}
     for r in raw:
@@ -986,7 +1086,7 @@ def branches(con, w, a, C):
         g = out.setdefault(("t", task) if task else ("b", r["branch"]),
                            {"branch": r["branch"], "task": task, "repos": set(), "clients": set(), "sids": set(),
                             "branches": set(), "cost": 0.0, "first": r["first"], "last": r["last"]})
-        g["repos"].add(repo)
+        g["repos"].update(r["repos"] if "repos" in r else {repo})
         g["branches"].add(r["branch"])
         if r["client"] and r["client"] != OTHERS:
             g["clients"].add(r["client"])
@@ -1580,7 +1680,7 @@ def apply_rec(rid):
                     _dig(s, k, v, "set")
             backup = change_settings(fn)
             now = datetime.now()
-            con.execute("INSERT INTO applied VALUES(?,?,?,?,?)",
+            con.execute("INSERT INTO applied(id, at, day, prev, backup) VALUES(?,?,?,?,?)",
                         (rid, now.isoformat(timespec="seconds"), now.strftime("%Y-%m-%d"), json.dumps(prev), backup))
             con.commit()
         finally:
@@ -1612,6 +1712,7 @@ def undo_rec(rid):
 def attach_applied(con, recs):
     """Mark what can be applied with one click and, for what was, compare its metric before and after that day."""
     done = {r["id"]: r for r in q(con, "SELECT id, day FROM applied")}
+    auto = {r["id"] for r in q(con, "SELECT id FROM auto_applied")}
     for x in recs:
         a = done.get(x["id"])
         x["can_apply"] = x["id"] in APPLY and not a and x["status"] == "todo"
@@ -1621,7 +1722,189 @@ def attach_applied(con, recs):
             m = q(con, """SELECT AVG(CASE WHEN day < ? THEN metric END) before, AVG(CASE WHEN day >= ? THEN metric END) after,
                 SUM(day >= ?) days FROM recs_hist WHERE id=? AND day >= date(?, '-14 days')""",
                   [a["day"], a["day"], a["day"], x["id"], a["day"]])[0]
-            x["applied"] = {"day": a["day"], "before": m["before"], "after": m["after"], "days": m["days"] or 0}
+            x["applied"] = {"day": a["day"], "before": m["before"], "after": m["after"], "days": m["days"] or 0,
+                            "auto": x["id"] in auto}
+
+
+BENCH_DAYS, BENCH_WINDOW, BENCH_MARGIN = 7, 14, 25  # snapshots needed to judge, baseline days, % that counts as a change
+
+
+def _benchmark(before, after, days, day=None, unit="money"):
+    """Benchmark of an applied improvement: the mean before the change against the mean since. Lower is better for
+    every card; a change of BENCH_MARGIN % or more counts as better or worse, and until BENCH_DAYS snapshots it is
+    still measuring. unit: 'money' (the card's impact), 'percent' or 'rate' (per day)."""
+    pct = 100 * (after - before) / before if (after is not None and before) else None
+    if after is None or before is None:
+        v = "nobase"
+    elif days < BENCH_DAYS:
+        v = "waiting"
+    elif not before:
+        v = "same" if not after else "worse"
+    else:
+        v = "better" if pct <= -BENCH_MARGIN else "worse" if pct >= BENCH_MARGIN else "same"
+    return {"before": before, "after": after, "pct": pct, "days": days, "verdict": v, "unit": unit, "day": day}
+
+
+def benchmark_text(bm):
+    """One line for a benchmark: «12,30 $ → 4,10 $ (-67%) · funciona». Shared by the card, the improvements file
+    and the weekly digest."""
+    unit = bm.get("unit") or "money"
+    fmt = (lambda v: money(v, 2)) if unit == "money" else \
+          (lambda v: fnum(v, 1) + "%") if unit == "percent" else (lambda v: fnum(v, 1) + tr("/day", "/día"))
+    parts = []
+    if bm.get("before") is not None and bm.get("after") is not None:
+        pct = bm.get("pct")
+        parts.append(f"{fmt(bm['before'])} → {fmt(bm['after'])}"
+                     + ("" if pct is None else f" ({'+' if pct > 0 else ''}{fnum(pct, 0)}%)"))
+    elif bm.get("after") is not None:
+        parts.append(tr(f"{fmt(bm['after'])} after the change", f"{fmt(bm['after'])} después del cambio"))
+    words = {"waiting": tr(f"measuring: {bm.get('days', 0)} of {BENCH_DAYS} day(s)", f"midiendo: {bm.get('days', 0)} de {BENCH_DAYS} día(s)"),
+             "better": tr("working", "funciona"), "same": tr("no clear change", "sin cambio claro"),
+             "worse": tr("not improving", "no mejora"), "nobase": tr("no data from before the change", "sin datos de antes del cambio")}
+    parts.append(words.get(bm.get("verdict"), ""))
+    return " · ".join(p for p in parts if p)
+
+
+def _bench_rows(rows, day=None):
+    """Benchmark of a card from its [(day, status, impact)] snapshots. day: the change day (None: first day of the
+    current run of applied snapshots). None if there is nothing to compare: not applied or no data since."""
+    if not day:
+        for d, st, _imp in reversed(rows):
+            if st not in ("warn", "ok"):
+                break
+            day = d
+    after = [imp for d, _st, imp in rows if day and d >= day and imp is not None]
+    if not (day and after):
+        return None
+    lo = (date.fromisoformat(day) - timedelta(days=BENCH_WINDOW)).isoformat()
+    before = [imp for d, _st, imp in rows if lo <= d < day and imp is not None]
+    return _benchmark(sum(before) / len(before) if before else None, sum(after) / len(after), len(after), day, "money")
+
+
+def attach_benchmark(con, recs):
+    """Automatic benchmark of every applied card (status «applied»): the mean of the card's impact (the money it
+    says is being wasted) in the BENCH_WINDOW days before the change against the days since, from the daily
+    snapshots that snapshot_recs() saves. The change day is the day it was applied from the dashboard, or the first
+    day of the current run of applied snapshots. Cards that measure their own benchmark (gaps, reads) bring it set.
+    Nothing to configure: the verdict (measuring / working / no clear change / not improving) comes from the data."""
+    hist = {}
+    for rid, day, st, impact in con.execute("SELECT id, day, status, impact FROM recs_hist ORDER BY day"):
+        hist.setdefault(rid, []).append((day, st, impact))
+    for x in recs:
+        if "benchmark" not in x:
+            x["benchmark"] = None
+        if x["benchmark"] is None and x["status"] in ("warn", "ok"):
+            x["benchmark"] = _bench_rows(hist.get(x["id"]) or [], (x.get("applied") or {}).get("day"))
+    for x in recs:
+        if x.get("benchmark"):
+            x["benchmark"]["text"] = benchmark_text(x["benchmark"])
+    return recs
+
+
+def _pref(con, key, default=None):
+    row = con.execute("SELECT value FROM prefs WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def auto_apply_on(con=None):
+    """Autopilot, off by default. TOKENOMETRO_AUTO_APPLY=1 (or true/yes/on) turns it on for a fresh database;
+    from then on the dashboard switch (stored in prefs) decides."""
+    default = "1" if _env("AUTO_APPLY", "0").strip().lower() in ("1", "true", "yes", "on") else "0"
+    if con is None:
+        con = connect()
+        try:
+            return _pref(con, "auto_apply", default) == "1"
+        finally:
+            con.close()
+    return _pref(con, "auto_apply", default) == "1"
+
+
+def set_auto_apply(v):
+    """Dashboard switch for the autopilot: '1' or '0'."""
+    v = str(v).strip().lower()
+    if v not in ("0", "1", "true", "false", "on", "off"):
+        raise ValueError("auto_apply must be 1 or 0")
+    on = "1" if v in ("1", "true", "on") else "0"
+    con = connect()
+    try:
+        con.execute("INSERT OR REPLACE INTO prefs(key, value) VALUES('auto_apply', ?)", (on,))
+        con.commit()
+    finally:
+        con.close()
+    return on == "1"
+
+
+def auto_apply(recs=None):
+    """Autopilot (opt-in): applies by itself the one-click improvements that already passed the study filter and
+    benchmarks them. One experiment at a time: nothing new is applied while something was applied in the last
+    BENCH_DAYS days. When the benchmark is in, what improved is kept and what did not (same or worse) is undone
+    with undo_rec() and not tried again; undoing one by hand is respected too. Returns what it did in this pass."""
+    if not auto_apply_on():
+        return []
+    if recs is None:
+        recs = data(7, ALL)["recs"]
+    actions = []
+    con = connect()
+    try:
+        done = q(con, "SELECT id, day, verdict FROM auto_applied")
+        by = {x["id"]: x for x in recs}
+        failed = False
+        for a in done:
+            if a["verdict"] is not None:
+                continue
+            if not con.execute("SELECT 1 FROM applied WHERE id=?", (a["id"],)).fetchone():
+                # undone by hand: respect it and do not try again
+                con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
+                con.commit()
+                continue
+            bm = (by.get(a["id"]) or {}).get("benchmark") or {}
+            if bm.get("verdict") == "better":
+                con.execute("UPDATE auto_applied SET verdict='kept' WHERE id=?", (a["id"],))
+                con.commit()
+            elif bm.get("verdict") in ("worse", "same") and bm.get("days", 0) >= BENCH_DAYS:
+                if a["id"] not in APPLY:
+                    # a later version dropped this change, so it can never be undone from here: stop waiting for it
+                    con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
+                    con.commit()
+                    print(f"auto-undo error ({a['id']}): this version can no longer undo it", file=sys.stderr)
+                    actions.append("error:" + a["id"])
+                    continue
+                try:
+                    undo_rec(a["id"])
+                except Exception as e:  # still applied: leave it pending so the next pass tries again, and apply nothing new
+                    print(f"auto-undo error ({a['id']}): {e}", file=sys.stderr)
+                    actions.append("error:" + a["id"])
+                    failed = True
+                    continue
+                con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (a["id"],))
+                con.commit()
+                actions.append("undo:" + a["id"])
+        if failed:
+            return actions
+        cut = (date.today() - timedelta(days=BENCH_DAYS)).isoformat()
+        if con.execute("SELECT 1 FROM applied WHERE day > ? LIMIT 1", (cut,)).fetchone():
+            return actions
+        tried = {r[0] for r in con.execute("SELECT id FROM auto_applied WHERE verdict='undone'")}
+        cand = [x for x in recs if x.get("can_apply") and x.get("stage") == "shown" and x["id"] not in tried]
+        if not cand:
+            return actions
+        pick = max(cand, key=lambda x: x.get("impact") or 0)
+        con.execute("INSERT OR REPLACE INTO auto_applied(id, day, verdict) VALUES(?,?,NULL)",
+                    (pick["id"], date.today().isoformat()))
+        con.commit()
+    finally:
+        con.close()
+    try:
+        apply_rec(pick["id"])
+    except Exception as e:  # a broken settings.json must not wedge the autopilot: remember it and move on
+        con = connect()
+        con.execute("UPDATE auto_applied SET verdict='undone' WHERE id=?", (pick["id"],))
+        con.commit()
+        con.close()
+        print(f"auto-apply error ({pick['id']}): {e}", file=sys.stderr)
+        return actions + ["error:" + pick["id"]]
+    actions.append("apply:" + pick["id"])
+    return actions
 
 
 def session_detail(sid):
@@ -1703,8 +1986,10 @@ def read_config():
             except OSError:
                 continue
             m = re.search(r"^model:\s*(\S+)", head, re.M)
-            if m and "opus" in m.group(1):
-                cfg["opus_plugin_agents"].append(f"{name}:{os.path.basename(f)[:-3]}")
+            base = os.path.basename(f)[:-3]
+            # an agent that already has its ~/.claude/agents/<name>-sonnet.md copy needs nothing done
+            if m and "opus" in m.group(1) and not os.path.exists(os.path.join(CLAUDE_HOME, "agents", base + "-sonnet.md")):
+                cfg["opus_plugin_agents"].append(f"{name}:{base}")
     try:
         cfg["read_rule"] = "offset" in read_head(os.path.join(CLAUDE_HOME, "CLAUDE.md"), -1)
     except OSError:
@@ -1852,7 +2137,7 @@ def plan_info(con, C, tot, live):
         start, pct = reset - span[kind], float(lim.get("percentUsed") or 0)
         at_cost = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ? AND ts <= ?", [iso(start), iso(at) + "Z"])[0]["c"]
         try:
-            con.execute("INSERT OR IGNORE INTO plan_hist VALUES(?,?,?,?)", [iso(at), kind, pct, at_cost])
+            con.execute("INSERT OR IGNORE INTO plan_hist(at, kind, pct, cost) VALUES(?,?,?,?)", [iso(at), kind, pct, at_cost])
             con.commit()
         except sqlite3.OperationalError:
             pass  # database busy (long first ingest): this reading is stored next time
@@ -1908,7 +2193,10 @@ def write_recs_file(recs, kpi):
         imp = f" · ≈{money(x['impact'], 0)}" if x.get("impact") else ""
         lines += [f"## {n}. {x['title']} · {st[x['status']]}{imp}", "",
                   f"- **{tr('Evidence', 'Qué he visto')}:** {x['evidence']}", f"- **{tr('What to do', 'Qué hacer')}:** {x['action']}",
-                  f"- **{tr('How to check', 'Cómo comprobarlo')}:** {x['verify']}", f"- **{tr('Trade-off', 'Contrapartida')}:** {x['tradeoff']}"]
+                  f"- **{tr('How to check', 'Cómo comprobarlo')}:** {x['verify']}"]
+        if x.get("benchmark"):
+            lines.append(f"- **Benchmark:** {x['benchmark']['text']}")
+        lines.append(f"- **{tr('Trade-off', 'Contrapartida')}:** {x['tradeoff']}")
         for t in x.get("tools") or []:
             lines.append(f"- **{tr('With', 'Con qué')}:** {t['n']} ({t['k']}): {t['why']} · {t['cost']}")
         if x.get("prompt"):
@@ -1943,13 +2231,17 @@ def digest(monday, as_json=False):
             LEFT JOIN titles t ON t.session=m.session WHERE m.day >= ? AND m.day <= ? GROUP BY m.session ORDER BY cost DESC LIMIT 5""", a)
         br = branches(con, w, a, C)[:5]
         fx = fixed_cost(con, w, a, T, now_["c"])
-        st = {}
-        for d, rid, status in con.execute("SELECT day, id, status FROM recs_hist WHERE day <= ? ORDER BY day", [sun.isoformat()]):
+        st, rh = {}, {}
+        for d, rid, status, impact in con.execute("SELECT day, id, status, impact FROM recs_hist WHERE day <= ? ORDER BY day",
+                                                  [sun.isoformat()]):
             st.setdefault(rid, {})["after" if d >= monday.isoformat() else "before"] = status
+            rh.setdefault(rid, []).append((d, status, impact))
         models = q(con, f"SELECT model, SUM({C}) cost FROM msgs WHERE {w} GROUP BY model", a)
     finally:
         con.close()
     changed = [(rid, v) for rid, v in st.items() if v.get("after") and v.get("after") != v.get("before")]
+    bench = [(rid, bm) for rid, rows in rh.items() if rows[-1][1] in ("warn", "ok")
+             for bm in [_bench_rows(rows)] if bm]
     miss = unpriced(models, prices)
     if as_json:
         return json.dumps({
@@ -1961,6 +2253,9 @@ def digest(monday, as_json=False):
             "branches": [{"branch": r["branch"], "task": r["task"], "repos": r["repos"], "cost_usd": round(r["cost"] or 0, 4)} for r in br],
             "fixed_cost": {"tokens": fx["base"], "cost_usd": round(fx["cost"], 4), "share_pct": round(fx["share"], 1)} if fx["measured"] else None,
             "recommendations_changed": [{"id": rid, "before": v.get("before"), "after": v["after"]} for rid, v in changed],
+            "improvements_benchmark": [{"id": rid, "verdict": bm["verdict"], "before_usd": round(bm["before"], 4) if bm["before"] is not None else None,
+                                         "after_usd": round(bm["after"], 4), "change_pct": round(bm["pct"], 1) if bm["pct"] is not None else None,
+                                         "days": bm["days"], "since": bm["day"]} for rid, bm in bench],
             "unpriced_models": [m["model"] for m in miss],
         }, ensure_ascii=False, indent=2) + "\n"
     diff = now_["c"] - before["c"]
@@ -1984,9 +2279,12 @@ def digest(monday, as_json=False):
     if changed:
         L += [tr("## Recommendations that changed", "## Recomendaciones que cambiaron"), ""]
         L += [f"- {rid}: {names.get(v.get('before'), '-')} → {names.get(v['after'], v['after'])}" for rid, v in changed] + [""]
+    if bench:
+        L += [tr("## Improvements benchmark", "## Benchmark de las mejoras"), ""]
+        L += [f"- {rid}: {benchmark_text(bm)}" for rid, bm in bench] + [""]
     if miss:
         L += [tr("## Models without a price", "## Modelos sin precio"), ""]
-        L += [tr(f"- {m['model']}: valued at _default; add it to prices.json.", f"- {m['model']}: valorado a _default; añádelo a prices.json.")
+        L += [tr(f"- {m['model']}: valued at _default; add it to prices.local.json.", f"- {m['model']}: valorado a _default; añádelo a prices.local.json.")
               for m in miss] + [""]
     L.append(tr(f"Dashboard: http://127.0.0.1:{PORT}", f"Panel: http://127.0.0.1:{PORT}"))
     return "\n".join(L) + "\n"
@@ -2015,11 +2313,12 @@ def snapshot_recs():
     r = data(7, ALL)
     con = connect()
     day = datetime.now().strftime("%Y-%m-%d")
-    con.executemany("INSERT OR REPLACE INTO recs_hist VALUES(?,?,?,?,?)",
+    con.executemany("INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric) VALUES(?,?,?,?,?)",
                     [(day, x["id"], x["status"], x["impact"], x.get("metric")) for x in r["recs"]])
     con.commit()
     con.close()
     write_recs_file(r["recs"], r["kpi_range"])
+    auto_apply(r["recs"])
 
 
 STUDY_DAYS, STUDY_SESSIONS, STUDY_SHARE, STUDY_FLOOR, STUDY_CAP = 3, 3, 0.01, 0.25, 2.0
@@ -2080,7 +2379,7 @@ def dismiss_rec(rid):
     con = connect()
     try:
         row = con.execute("SELECT impact FROM recs_hist WHERE id=? ORDER BY day DESC LIMIT 1", (rid,)).fetchone()
-        con.execute("INSERT OR REPLACE INTO dismissed VALUES (?, ?, ?)",
+        con.execute("INSERT OR REPLACE INTO dismissed(id, day, impact) VALUES (?, ?, ?)",
                     (rid, date.today().isoformat(), row[0] if row else None))
         con.commit()
     finally:
@@ -2199,39 +2498,46 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
     gaps, gcost = pauses(w, a)
     hook_ts = seen_since(con, "gap_hook", cfg["gap_hook"])
     if hook_ts:
-        # The hook doesn't stop pauses, it stops paying for them: what counts is the weekly cost of pauses after
-        # it compared with the four weeks before. Judged after a full week, so one bad day doesn't decide it.
+        # The hook doesn't stop pauses, it stops paying for them: what counts is the share of the spend that goes to
+        # pauses after it compared with the four weeks before. Dollars per week mislead when total spend changes a lot.
         on = local(hook_ts)
         hook_day = on.strftime("%Y-%m-%d")
         days_on = (datetime.now(timezone.utc) - on).total_seconds() / 86400
         n_after, c_after = pauses("ts >= ?", [hook_ts])
+        tot_after = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ?", [hook_ts])[0]["c"]
+        share_after = c_after / tot_after if tot_after else 0.0
         first = local(con.execute("SELECT MIN(ts) FROM msgs WHERE sidechain=0").fetchone()[0] or hook_ts)
         span = min(28.0, (on - first).total_seconds() / 86400)
         frm = (on - timedelta(days=span)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         _, c_before = pauses("ts >= ? AND ts < ?", [frm, hook_ts]) if span >= 1 else (0, 0.0)
-        wk_after = c_after / max(days_on, 1) * 7
-        wk_before = c_before / span * 7 if span >= 1 else 0.0
-        good = wk_after <= max(wk_before * 0.5, 0.5)
+        tot_before = q(con, f"SELECT COALESCE(SUM({C}),0) c FROM msgs WHERE ts >= ? AND ts < ?",
+                       [frm, hook_ts])[0]["c"] if span >= 1 else 0.0
+        share_before = c_before / tot_before if tot_before else 0.0
+        pct = lambda share: fnum(100 * share, 1 if share < 0.1 else 0) + "%"
+        # under half of before's share, or already negligible (1 % of the spend)
+        good = share_after <= max(share_before * 0.5, 0.01)
         ready = (on + timedelta(days=7)).strftime("%Y-%m-%d")
         status = "ok" if days_on >= 7 and good else "warn"
         if days_on < 7:
-            verdict = tr(f"It will count as working on {ready} if the weekly cost of pauses stays under half of before "
-                         f"(or under {money(0.5, 2)}).",
-                         f"Se dará por funcionando el {ready} si el coste semanal de las pausas queda por debajo de la mitad "
-                         f"que antes (o de {money(0.5, 2)}).")
+            verdict = tr(f"It will count as working on {ready} if pauses weigh less than half of what they weighed in "
+                         f"your spend before (or under 1 %).",
+                         f"Se dará por funcionando el {ready} si las pausas pesan menos de la mitad que antes en tu gasto "
+                         f"(o por debajo del 1 %).")
         elif good:
-            verdict = tr("Working: pauses now cost less than half of before.",
-                         "Funciona: las pausas cuestan ahora menos de la mitad que antes.")
+            verdict = tr("Working: pauses are now less than half of what they weighed in your spend before.",
+                         "Funciona: las pausas pesan ahora menos de la mitad en tu gasto que antes.")
         else:
             verdict = tr("Still high: when the warning shows, save the state and /clear instead of resending.",
                          "Sigue alto: cuando salte el aviso, guarda el estado y haz /clear en vez de reenviar.")
-        evidence = tr(f"Hook on since {hook_day}. Since then, {n_after} pause(s) over 1 h cost {money(c_after, 1)} "
-                      f"({money(wk_after, 1)}/week; before, {money(wk_before, 1)}/week). {verdict}",
+        evidence = tr(f"Hook on since {hook_day}. Since then, {n_after} pause(s) over 1 h cost {money(c_after, 1)}, "
+                      f"{pct(share_after)} of your spend; before the hook they were {pct(share_before)}. {verdict}",
                       f"Hook puesto desde el {hook_day}. Desde entonces, {n_after} pausa(s) de más de 1 h costaron "
-                      f"{money(c_after, 1)} ({money(wk_after, 1)}/semana; antes, {money(wk_before, 1)}/semana). {verdict}")
+                      f"{money(c_after, 1)}, el {pct(share_after)} de tu gasto; antes del hook eran el {pct(share_before)}. {verdict}")
         metric, label, impact = n_after, tr("pauses since the hook", "pausas desde el hook"), c_after
+        bench = _benchmark(100 * share_before if (tot_before and span >= 1) else None, 100 * share_after,
+                           int(days_on), hook_day, "percent")
     else:
-        status, metric, label, impact = "todo", gaps, tr("pauses over 1 h", "pausas de más de 1 h"), gcost
+        status, metric, label, impact, bench = "todo", gaps, tr("pauses over 1 h", "pausas de más de 1 h"), gcost, None
         evidence = tr(f"{gaps} time(s) you resumed a session after more than 1 h idle. The cache had expired, so the first reply had to "
                       f"save the whole conversation again: {money(gcost, 1)}.",
                       f"{gaps} vez(es) retomaste una sesión tras más de 1 h parada. La caché había caducado, así que la primera respuesta "
@@ -2239,7 +2545,7 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
     if gaps or hook_ts:
         recs.append({
             "id": "gaps", "title": tr("Pauses over 1 h make the cache expire", "Las pausas de más de 1 h hacen caducar la caché"),
-            "status": status, "impact": impact,
+            "status": status, "impact": impact, "benchmark": bench,
             "impact_note": tr("measured: cache write of the first turn after each pause",
                               "medido: escritura de caché del primer turno tras cada pausa"),
             "confidence": tr("high", "alta"),
@@ -2248,8 +2554,8 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
                          "Resuming a huge session the next day is the most expensive case.",
                          "Antes de irte (comida, reunión, fin del día): /compact, o guarda el estado en memoria y al volver /clear. "
                          "Retomar una sesión enorme al día siguiente es lo más caro."),
-            "verify": tr("A week after adding the hook, the weekly cost of pauses is under half of the four weeks before.",
-                         "Una semana después de poner el hook, el coste semanal de las pausas queda en menos de la mitad que en las "
+            "verify": tr("A week after adding the hook, pauses weigh under half in your weekly spend compared with the four weeks before.",
+                         "Una semana después de poner el hook, las pausas pesan en el gasto semanal menos de la mitad que en las "
                          "cuatro semanas anteriores."),
             "tradeoff": tr("None to speak of; /clear requires leaving the state written down.",
                            "Ninguna relevante; /clear exige dejar el estado apuntado."),
@@ -2282,16 +2588,19 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
         by_type[t] = by_type.get(t, 0) + (x["cost"] or 0)
     if cfg["subagent_model"] and (by_type or cfg["opus_plugin_agents"]):
         tot = sum(by_type.values())
+        pending = cfg["opus_plugin_agents"][:6]
+        listing = ", ".join(pending)
+        cost_line = (tr(f"Since {cut}: ", f"Desde el {cut}: ")
+                     + ", ".join(f"{t} {money(c, 1)}" for t, c in sorted(by_type.items(), key=lambda x: -x[1]))
+                     + ". ") if by_type else ""
         recs.append({
             "id": "opus-agents", "title": tr("Helper agents still use Opus, the priciest model", "Hay subagentes que siguen usando Opus, el modelo más caro"),
             "status": "todo" if by_type else "info", "impact": tot * 0.5,
             "impact_note": tr("Sonnet costs half of Opus (prices.json)", "Sonnet cuesta la mitad que Opus (prices.json)"),
             "confidence": tr("medium", "media"),
-            "evidence": ((tr(f"Since {cut}: ", f"Desde el {cut}: ") + ", ".join(f"{t} {money(c, 1)}" for t, c in sorted(by_type.items(), key=lambda x: -x[1]))
-                         + ". ") if by_type else "") +
-                        tr(f"These agents set model: opus in their own definition, which overrides CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ",
-                           f"Estos agentes fijan model: opus en su definición, lo que anula CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ")
-                        + ", ".join(cfg["opus_plugin_agents"][:6]) + ".",
+            "evidence": cost_line + (tr(f"These agents set model: opus in their own definition, which overrides CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ",
+                                        f"Estos agentes fijan model: opus en su definición, lo que anula CLAUDE_CODE_SUBAGENT_MODEL={cfg['subagent_model']}: ")
+                                     + listing + "." if pending else ""),
             "action": tr("Do not edit the plugin cache (it is overwritten on update). Either ask in the global CLAUDE.md to pass "
                          "model: sonnet when launching those agents, or copy the agent to ~/.claude/agents/ with model: sonnet and use the copy.",
                          "No editar la caché del plugin (se pisa al actualizar). O bien pedir en el CLAUDE.md global que al lanzar "
@@ -2307,14 +2616,25 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
                        "why": tr("a copy with model: sonnet is not overwritten when the plugin updates",
                                  "una copia con model: sonnet no se pisa al actualizar el plugin"),
                        "cost": tr("half per call", "la mitad por llamada")}],
-            "prompt": tr("Copy these agents to ~/.claude/agents/ from the latest version of the plugin cache: "
-                         + ", ".join(cfg["opus_plugin_agents"][:6]) + ". In each copy change model: opus to "
-                         "model: sonnet in the frontmatter and add the suffix -sonnet to the name. Do not touch the plugin cache. "
-                         "Then add a line to ~/.claude/CLAUDE.md so the -sonnet copies are used unless I ask for Opus, and tell me how to invoke them.",
-                         "Copia a ~/.claude/agents/ estos agentes desde la última versión de la caché de plugins: "
-                         + ", ".join(cfg["opus_plugin_agents"][:6]) + ". En cada copia cambia en el frontmatter model: opus por "
-                         "model: sonnet y añade el sufijo -sonnet al name. No toques la caché del plugin. Después añade una "
-                         "línea a ~/.claude/CLAUDE.md para que se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas."),
+            "prompt": (tr("Copy these agents to ~/.claude/agents/ from the latest version of the plugin cache: "
+                          + listing + ". In each copy change model: opus to "
+                          "model: sonnet in the frontmatter and add the suffix -sonnet to the name. Do not touch the plugin cache. "
+                          "Then add a line to ~/.claude/CLAUDE.md so the -sonnet copies are used unless I ask for Opus, and tell me how to invoke them.",
+                          "Copia a ~/.claude/agents/ estos agentes desde la última versión de la caché de plugins: "
+                          + listing + ". En cada copia cambia en el frontmatter model: opus por "
+                          "model: sonnet y añade el sufijo -sonnet al name. No toques la caché del plugin. Después añade una "
+                          "línea a ~/.claude/CLAUDE.md para que se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas.")
+                       if pending else
+                       tr("These subagents spent Opus since " + cut + ": " + ", ".join(sorted(by_type)) + ". Find each one's "
+                          "definition (plugin cache or ~/.claude/agents/). Without editing the plugin cache, copy the ones "
+                          "that set model: opus to ~/.claude/agents/ with model: sonnet and a -sonnet suffix in the name "
+                          "(skip those that already have a -sonnet copy), then add a line to ~/.claude/CLAUDE.md so the "
+                          "-sonnet copies are used unless I ask for Opus, and tell me how to invoke them.",
+                          "Estos subagentes gastaron Opus desde el " + cut + ": " + ", ".join(sorted(by_type)) + ". Busca la "
+                          "definición de cada uno (caché de plugins o ~/.claude/agents/). Sin tocar la caché del plugin, copia "
+                          "a ~/.claude/agents/ los que fijan model: opus con model: sonnet y el sufijo -sonnet en el name "
+                          "(salta los que ya tengan copia -sonnet) y después añade una línea a ~/.claude/CLAUDE.md para que "
+                          "se usen las copias -sonnet salvo que pida Opus, y dime cómo invocarlas.")),
         })
 
     # 3b) No default model for subagents: they inherit the main one, often Opus
@@ -2353,32 +2673,68 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
                     WHERE name='Read' AND result_chars > 20000 AND input_head IS NOT NULL AND {w}
                     GROUP BY session, input_head HAVING n > 1 ORDER BY ch DESC""", a)
     big = q(con, f"SELECT COUNT(*) n, COALESCE(SUM(result_chars),0) ch FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}", a)[0]
-    if rr or big["n"]:
+    # With the hook on, what counts is whether big reads still get through after it, not the ones before.
+    guard_ts = seen_since(con, "read_guard", cfg["read_guard"])
+    big_after = q(con, f"""SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}
+                           AND msg_id IN (SELECT id FROM msgs WHERE ts >= ?)""", list(a) + [guard_ts])[0]["n"] if guard_ts else 0
+    # With the hook on the card stays even with nothing big in the period: it then says that the hook works.
+    if rr or big["n"] or guard_ts:
         rep_tok = sum(x["ch"] for x in rr) / 4
         ex = rr[0] if rr else None
+        guard_day = local(guard_ts).strftime("%Y-%m-%d") if guard_ts else None
+        if guard_ts:
+            status = "warn" if big_after else "ok"
+        else:
+            status = "warn" if cfg["read_rule"] else "todo"
+        if not guard_ts:
+            action = tr("The written rule is not enough: a PreToolUse hook on Read that rejects (exit 2) reading files over ~400 lines "
+                        "without a limit, with the message «use Grep, then offset/limit».",
+                        "La regla escrita no basta: un hook PreToolUse sobre Read que rechace (exit 2) leer sin limit "
+                        "ficheros de más de ~400 líneas, con el mensaje «usa Grep y luego offset/limit».")
+        elif big_after:
+            action = tr("The hook lets through reads with a large limit and files with few but very long lines: ask for shorter "
+                        "ranges, or lower the hook's threshold.",
+                        "El hook deja pasar lecturas con un limit grande y ficheros de pocas líneas muy largas: pide rangos "
+                        "más cortos o baja el umbral del hook.")
+        else:
+            action = tr("Nothing to do: your hook already stops whole-file reads. Keep using Grep and offset/limit.",
+                        "Nada que hacer: tu hook ya corta las lecturas enteras. Sigue con Grep y offset/limit.")
+        if guard_ts and not big["n"] and not rr:
+            evidence = tr(f"Read hook on since {guard_day}: no read of over ~10K tokens since then, so it works.",
+                          f"Hook sobre Read puesto desde el {guard_day}: ninguna lectura de más de ~10K tokens desde entonces, así que funciona.")
+        else:
+            evidence = tr((f"Read hook on since {guard_day}: {big_after} read(s) of over ~10K tokens since then. " if guard_ts else "")
+                          + f"{big['n']} read(s) of over ~10K tokens (~{fmt_tok(big['ch']/4)} in total); each one stays in the conversation and is resent on every reply. "
+                          f"{len(rr)} large file(s) were read several times in the same session (~{fmt_tok(rep_tok)})"
+                          + (f", e.g. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
+                          + (" The read-by-range rule is already in your global CLAUDE.md and it still happens." if cfg["read_rule"] and not guard_ts else ""),
+                          (f"Hook sobre Read puesto desde el {guard_day}: desde entonces, {big_after} lectura(s) de más de ~10K tokens. " if guard_ts else "")
+                          + f"{big['n']} lectura(s) de más de ~10K tokens (~{fmt_tok(big['ch']/4)} en total); cada una se queda en la conversación y se reenvía en cada respuesta. "
+                          f"{len(rr)} fichero(s) grandes se leyeron varias veces en la misma sesión (~{fmt_tok(rep_tok)})"
+                          + (f", p. ej. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
+                          + (" La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." if cfg["read_rule"] and not guard_ts else ""))
+        bench = None
+        if guard_ts:  # big reads per day in the week before the hook against the days since
+            days_on = (datetime.now(timezone.utc) - local(guard_ts)).total_seconds() / 86400
+            lo = (date.fromisoformat(guard_day) - timedelta(days=7)).isoformat()
+            n_before = q(con, f"""SELECT COUNT(*) n FROM tools WHERE name='Read' AND result_chars > 40000 AND {w}
+                                  AND day >= ? AND day < ?""", list(a) + [lo, guard_day])[0]["n"]
+            bench = _benchmark(n_before / 7.0, big_after / max(days_on, 1.0), int(days_on), guard_day, "rate")
         recs.append({
             "id": "reads", "title": tr("Reading whole files fills the context", "Leer ficheros enteros llena el contexto"),
-            "status": "warn" if cfg["read_rule"] else "todo", "impact": None,
+            "status": status, "impact": None, "benchmark": bench,
             "impact_note": tr("cannot be converted to money exactly: it fills the context and brings compaction forward",
                               "no se puede pasar a dinero con exactitud: llena el contexto y adelanta la compactación"),
             "confidence": tr("high", "alta"),
-            "evidence": tr(f"{big['n']} read(s) of over ~10K tokens (~{fmt_tok(big['ch']/4)} in total); each one stays in the conversation and is resent on every reply. "
-                           f"{len(rr)} large file(s) were read several times in the same session (~{fmt_tok(rep_tok)})"
-                           + (f", e.g. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
-                           + (" The read-by-range rule is already in your global CLAUDE.md and it still happens." if cfg["read_rule"] else ""),
-                           f"{big['n']} lectura(s) de más de ~10K tokens (~{fmt_tok(big['ch']/4)} en total); cada una se queda en la conversación y se reenvía en cada respuesta. "
-                           f"{len(rr)} fichero(s) grandes se leyeron varias veces en la misma sesión (~{fmt_tok(rep_tok)})"
-                           + (f", p. ej. {os.path.basename(ex['f'])} ×{ex['n']}" if ex else "") + "."
-                           + (" La regla de leer por rangos ya está en tu CLAUDE.md global y aun así pasa." if cfg["read_rule"] else "")),
-            "action": tr("The written rule is not enough: a PreToolUse hook on Read that rejects (exit 2) reading files over ~400 lines "
-                         "without a limit, with the message «use Grep, then offset/limit».",
-                         "La regla escrita no basta: un hook PreToolUse sobre Read que rechace (exit 2) leer sin limit "
-                         "ficheros de más de ~400 líneas, con el mensaje «usa Grep y luego offset/limit»."),
+            "evidence": evidence,
+            "action": action,
             "verify": tr("«Calls that returned the most text» no longer has Reads of over 10K tokens.",
                          "«Llamadas que más texto devolvieron» deja de tener Read de más de 10K tokens."),
             "tradeoff": tr("The occasional legitimate whole-file read will have to be done in chunks.",
                            "Algún caso legítimo de leer el fichero entero tendrá que hacerse por tramos."),
-            "metric": big["n"], "metric_label": tr("reads of over ~10K tokens", "lecturas de más de ~10K tokens"),
+            "metric": big_after if guard_ts else big["n"],
+            "metric_label": tr("reads of over ~10K tokens since the hook", "lecturas de más de ~10K tokens desde el hook") if guard_ts
+                            else tr("reads of over ~10K tokens", "lecturas de más de ~10K tokens"),
             "tools": ([] if cfg["read_guard"] else [{"n": tr("PreToolUse hook on Read", "Hook PreToolUse sobre Read"), "k": "hook",
                        "why": tr("stops the whole-file read before it enters the context", "corta la lectura entera antes de que entre en el contexto"),
                        "cost": tr("0 tokens: runs locally", "0 tokens: corre en local")}])
@@ -2453,6 +2809,113 @@ def recommendations(con, w, a, cut, k, C, T, ctx):
         })
 
     return sorted(recs, key=lambda x: ({"todo": 0, "warn": 1, "info": 2, "ok": 3}[x["status"]], -(x["impact"] or 0)))
+
+
+DYN_MIN_TURNS, DYN_RATIO, DYN_FLOOR, DYN_MAX = 20, 1.5, 0.5, 3
+
+
+def dynamic_recs(con, w, a, C, T):
+    """Dynamic findings: instead of a fixed list of rules, this scans the user's own data for slices (project,
+    branch, client) whose cost per main turn stands out against the rest, names the cost component behind the gap
+    and benchmarks the slice (the last BENCH_DAYS days against the 21 before). Which cards appear depends on the
+    data and changes as the data changes. The id is stable per slice, so the study filter, the history, the
+    benchmark and «Not for me» work as with any other card."""
+    total = q(con, f"""SELECT COUNT(*) turns, COALESCE(SUM({C}),0) cost, COALESCE(SUM({T['inp']}),0) inp,
+        COALESCE(SUM({T['cw']}),0) cw, COALESCE(SUM({T['cr']}),0) cr, COALESCE(SUM({T['out']}),0) out
+        FROM msgs WHERE sidechain=0 AND {w}""", a)[0]
+    if not total["turns"] or not total["cost"]:
+        return []
+    dims = (("project", "project", tr("project", "el proyecto")),
+            ("branch", "COALESCE(branch, '')", tr("branch", "la rama")),
+            ("client", "client", tr("client", "el cliente")))
+    cand = []
+    for dim, expr, label in dims:
+        rows = q(con, f"""SELECT {expr} seg, COUNT(*) turns, SUM({C}) cost, SUM({T['inp']}) inp, SUM({T['cw']}) cw,
+            SUM({T['cr']}) cr, SUM({T['out']}) out, COUNT(DISTINCT session) sessions, COUNT(DISTINCT day) days
+            FROM msgs WHERE sidechain=0 AND {w} GROUP BY 1""", a)
+        for r in rows:
+            raw = r["seg"]
+            if (dim == "branch" and (not raw or raw == "HEAD")) or (dim == "client" and raw == OTHERS):
+                continue
+            rest = total["turns"] - r["turns"]
+            if r["turns"] < DYN_MIN_TURNS or rest < DYN_MIN_TURNS:
+                continue
+            cpt = (r["cost"] or 0) / r["turns"]
+            rest_cpt = (total["cost"] - (r["cost"] or 0)) / rest
+            if rest_cpt <= 0 or cpt < rest_cpt * DYN_RATIO:
+                continue
+            excess = (cpt - rest_cpt) * r["turns"]
+            if excess < DYN_FLOOR:
+                continue
+            ex = {k: ((r[k] or 0) / r["turns"] - (total[k] - (r[k] or 0)) / rest) * r["turns"]
+                  for k in ("inp", "cw", "cr", "out")}
+            comp = max(ex, key=lambda k: ex[k])
+            cand.append({"dim": dim, "expr": expr, "raw": raw, "label": label, "r": r, "turns": r["turns"], "cpt": cpt,
+                         "rest_cpt": rest_cpt, "excess": excess, "comp": comp, "comp_excess": ex[comp]})
+    cand.sort(key=lambda c: -c["excess"])
+    picked = []
+    for c in cand:
+        if len(picked) >= DYN_MAX:
+            break
+        # the same sessions seen through another dimension: one card is enough
+        if any(p["turns"] == c["turns"] and abs(p["excess"] - c["excess"]) <= 0.02 * p["excess"] for p in picked):
+            continue
+        picked.append(c)
+    today = date.today()
+    week_ago, month_ago = (today - timedelta(days=BENCH_DAYS)).isoformat(), (today - timedelta(days=4 * BENCH_DAYS)).isoformat()
+    comps = {"inp": tr("uncached input", "entrada sin caché"), "cw": tr("cache writes", "escrituras de caché"),
+             "cr": tr("cache reads", "lecturas de caché"), "out": tr("output", "salida")}
+    actions = {
+        "cw": tr("Shorter sessions and fewer changes mid-session there: /clear between tasks and keep the model, MCP "
+                 "servers and CLAUDE.md stable so the cache is not rewritten.",
+                 "Sesiones más cortas y menos cambios a mitad de sesión ahí: /clear entre tareas y mantén estables el "
+                 "modelo, los servidores MCP y CLAUDE.md para que no se reescriba la caché."),
+        "cr": tr("The conversations there get big: /compact or /clear earlier, and read files by ranges.",
+                 "Ahí las conversaciones se hacen grandes: /compact o /clear antes y lee los ficheros por rangos."),
+        "out": tr("Answers there are long: ask for shorter answers and check how much of it is thinking.",
+                  "Ahí las respuestas son largas: pide respuestas más cortas y mira cuánto es thinking."),
+        "inp": tr("There is a lot of new uncached text: reuse context and keep the prompt prefix stable so it hits the cache.",
+                  "Ahí hay mucho texto nuevo sin caché: reutiliza contexto y mantén estable el prefijo para que entre en caché."),
+    }
+    out = []
+    for c in picked:
+        r, raw = c["r"], c["raw"]
+        name = short_path(raw) if c["dim"] == "project" else raw
+        ratio = c["cpt"] / c["rest_cpt"]
+        br = {af: (n, co) for af, n, co in con.execute(f"""SELECT CASE WHEN day >= ? THEN 1 ELSE 0 END af, COUNT(*), SUM({C})
+            FROM msgs WHERE sidechain=0 AND day >= ? AND day <= ? AND {c['expr']} = ? GROUP BY 1""",
+            [week_ago, month_ago, today.isoformat(), raw])}
+        b, af = br.get(0), br.get(1)
+        bm = _benchmark(b[1] / b[0] if b and b[0] else None, af[1] / af[0] if af and af[0] else None,
+                        BENCH_DAYS, week_ago, "money")
+        share = 100 * c["excess"] / total["cost"]
+        out.append({
+            "id": "dyn-%08x" % (zlib.crc32((c["dim"] + ":" + raw).encode("utf-8")) & 0xffffffff),
+            "title": tr(f"{fnum(ratio, 1)}× more per turn in {c['label']} {name}",
+                        f"{fnum(ratio, 1)}× más por turno en {c['label']} {name}"),
+            "status": "todo", "impact": c["excess"], "benchmark": bm,
+            "impact_note": tr("excess over the cost per turn of the rest, in the period",
+                              "exceso sobre el coste por turno del resto, en el periodo"),
+            "confidence": tr("medium: automatic scan of your data", "media: escaneo automático de tus datos"),
+            "evidence": tr(f"{r['turns']} main turn(s) in {name} cost {money(r['cost'], 2)} ({money(c['cpt'], 2)} per turn); "
+                           f"the rest cost {money(c['rest_cpt'], 2)} per turn. Most of the gap is {comps[c['comp']]}: "
+                           f"{money(c['comp_excess'], 2)} more in the period. Excess in total: ≈{money(c['excess'], 2)} "
+                           f"({fnum(share, 0)}% of the period's cost).",
+                           f"{r['turns']} turno(s) principal(es) en {name} costaron {money(r['cost'], 2)} ({money(c['cpt'], 2)} por turno); "
+                           f"el resto costó {money(c['rest_cpt'], 2)} por turno. La mayor parte de la diferencia es {comps[c['comp']]}: "
+                           f"{money(c['comp_excess'], 2)} más en el periodo. Exceso total: ≈{money(c['excess'], 2)} "
+                           f"({fnum(share, 0)}% del coste del periodo)."),
+            "action": actions[c["comp"]],
+            "verify": tr("Its cost per turn gets close to the rest and this card disappears.",
+                         "Su coste por turno se acerca al del resto y esta tarjeta desaparece."),
+            "tradeoff": tr("Work there may be longer or harder: a higher cost per turn is not always waste.",
+                           "Puede que ahí el trabajo sea más largo o difícil: más coste por turno no siempre es desperdicio."),
+            "metric": round(c["cpt"], 2), "metric_money": True,
+            "metric_label": tr("per main turn", "por turno principal"),
+            "sample": {"sessions": r["sessions"], "days": r["days"]},
+            "tools": [], "prompt": "",
+        })
+    return out
 
 
 def fmt_tok(n):
@@ -2548,7 +3011,8 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
  --reel:#1B2338;--reel-fg:#F4F1E6;--dec:#B4352C;
  --fd:"Bahnschrift","DIN Alternate","Barlow Semi Condensed","Roboto Condensed",system-ui,sans-serif;
  --fb:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
- --ease:cubic-bezier(.2,.8,.2,1)}
+ --ease:cubic-bezier(.2,.8,.2,1);
+ --y0:color-mix(in srgb,var(--mut) 14%,var(--card));--y1:color-mix(in srgb,var(--a) 32%,var(--card));--y2:color-mix(in srgb,var(--a) 54%,var(--card));--y3:color-mix(in srgb,var(--a) 77%,var(--card));--y4:var(--a)}
 /* Light by default; dark follows the system unless the user forced light, or when forced dark. */
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
  --bg:#151C2E;--card:#1C2539;--sunk:#121828;--fg:#E7EBF5;--mut:#8D97B0;--line:#2B3550;
@@ -2570,9 +3034,10 @@ header.top>div:first-child{flex:1 1 320px;min-width:0}
 .topbar-in{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;justify-content:space-between;padding:10px 28px;max-width:1680px;margin:0 auto}
 .nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1 1 420px}.nav::-webkit-scrollbar{display:none}
 .nav a{flex:none;color:var(--mut);text-decoration:none;font-weight:600;font-size:13px;padding:6px 10px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;transition:color .15s,background .15s}
+.nav a[hidden]{display:none}
 .nav a:hover{color:var(--fg);background:var(--sunk)}
 .nav a[aria-current]{color:var(--fg);background:var(--card);box-shadow:inset 0 -2px 0 var(--a)}
-.nav .n{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--a);color:var(--reel)}
+.nav .n{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--a);color:var(--card)}
 main>section{scroll-margin-top:calc(var(--barh,56px) + 12px)}
 @media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
 .ctl{display:flex;gap:8px;flex-wrap:wrap}
@@ -2590,6 +3055,9 @@ h2{font:600 16px/1.25 var(--fd);margin:0 0 12px;letter-spacing:.01em;display:fle
 .chip:hover{background:color-mix(in srgb,var(--k) 20%,transparent)}.chip:focus-visible{outline:2px solid var(--k);outline-offset:2px}
 .csv{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px}
 .csvc{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#s-summary h2 button{margin-left:auto}
+dialog{width:min(860px,calc(100vw - 32px));border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:18px}dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{margin-top:0}dialog canvas{display:block;width:100%;height:auto;border-radius:8px}dialog .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}dialog .row label{margin-right:auto}
 .btn{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:8px;color:var(--fg);text-decoration:none;font-weight:600;font-size:12px}
 .btn:hover{border-color:var(--c)}.btn:focus-visible,#month:focus-visible{outline:2px solid var(--c);outline-offset:2px}
 .mut{color:var(--mut)}.note{font-size:12px;margin:10px 0 0;color:var(--mut)}
@@ -2672,6 +3140,10 @@ th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-off
 .rec .hist{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 8px;font-size:12px;color:var(--mut)}
 .rec .hist .sq{display:inline-flex;gap:3px;flex:none}.rec .hist>span:last-child{flex:1;min-width:0}.rec .hist i{width:9px;height:9px;border-radius:2px;background:var(--line)}
 .rec .hist i.h-todo{background:var(--f)}.rec .hist i.h-warn{background:var(--a)}.rec .hist i.h-ok{background:var(--b)}.rec .hist i.h-info{background:var(--c)}
+.rec .bench{margin:0 0 8px;font-size:12px;color:var(--mut)}.rec .bench b{font-weight:600;color:var(--fg)}
+.rec .bench.b-better{color:color-mix(in srgb,var(--b) 72%,var(--fg))}.rec .bench.b-worse{color:color-mix(in srgb,var(--f) 72%,var(--fg))}
+#s-recs h2 label.auto{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font:500 12px var(--fb);color:var(--mut);cursor:pointer;white-space:nowrap}
+#s-recs h2 label.auto input{accent-color:var(--a);margin:0}
 .rec dd.tools{display:flex;flex-direction:column;gap:3px}.rec dd.tools b{font-weight:600}.rec dd.tools em{font-style:normal;color:var(--mut);font-size:12px}
 .rec div.pr{margin-top:10px;border:1px solid var(--line);border-radius:10px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--mut)}
 .rec div.pr code{font-size:11.5px;color:var(--fg,inherit);overflow-wrap:anywhere}.rec div.pr .cp,.rec div.pr .ap{flex:none}
@@ -2692,12 +3164,13 @@ th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-off
 .rec.chg{animation:chg 2.4s var(--ease)}@keyframes chg{0%,30%{box-shadow:0 0 0 2px var(--a)}100%{box-shadow:0 0 0 0 transparent}}
 .rec .dm{position:absolute;right:14px;bottom:9px;font:12px var(--fb);background:none;border:0;color:var(--mut);cursor:pointer;padding:2px 4px;border-radius:6px}
 .rec .dm:hover{color:var(--f)}.rec .dm:disabled,#recs_more .rs:disabled{opacity:.5;cursor:wait}
-#recs_more details.more{margin-top:12px;border:1px solid var(--line);border-radius:12px;padding:8px 14px;font-size:13px}
-#recs_more summary{cursor:pointer;font-weight:600}#recs_more p{margin:6px 0;font-size:12px}
-#recs_more ul{margin:4px 0 2px;padding-left:18px;display:flex;flex-direction:column;gap:6px}
+#recs_more details.more,#saved details.more{margin-top:12px;border:1px solid var(--line);border-radius:12px;padding:5px 14px;font-size:13px}
+#recs_more summary,#saved summary{cursor:pointer;font-weight:600;padding:3px 0}#recs_more p,#saved p{margin:6px 0;font-size:12px}
+#saved{margin:14px 16px 0;font-size:13px}#saved>b{font:600 17px/1.3 var(--fd);color:color-mix(in srgb,var(--b) 72%,var(--fg));margin-right:6px}
+#recs_more ul,#saved ul{margin:4px 0 2px;padding-left:18px;display:flex;flex-direction:column;gap:6px}
 #recs_more .rs{font:600 12px var(--fb);border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;padding:2px 9px;cursor:pointer;margin-left:6px}
 #recs_more .rs:hover{border-color:var(--a)}
-.rec details summary{cursor:pointer;color:var(--mut);font-size:12px;margin-top:8px}.rec details[open] dl{animation:fade .3s var(--ease)}
+.rec details summary{cursor:pointer;color:var(--mut);font-size:12px;margin-top:8px;padding:4px 0}.rec details[open] dl{animation:fade .3s var(--ease)}
 @keyframes fade{from{opacity:0;transform:translateY(-3px)}}
 
 /* charts and legends */
@@ -2707,17 +3180,21 @@ th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-off
 .leg .lg.off{opacity:.45}.leg .lg.all{color:var(--fg);border-color:var(--line)}.leg .lg i{width:10px;height:10px;border-radius:3px;display:inline-block}
 .leg span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut)}.leg i{width:10px;height:10px;border-radius:3px;display:inline-block}
 svg text{fill:var(--mut);font-size:10px;font-family:var(--fb)}
+#heat{overflow-x:auto;padding:2px 0}#heat svg{display:block}#heat rect:focus{outline:none;stroke:var(--fg);stroke-width:2}
+.y0{fill:var(--y0);background:var(--y0)}.y1{fill:var(--y1);background:var(--y1)}.y2{fill:var(--y2);background:var(--y2)}.y3{fill:var(--y3);background:var(--y3)}.y4{fill:var(--y4);background:var(--y4)}
+.yn{fill:transparent;stroke:var(--mut);stroke-opacity:.5;stroke-dasharray:2 2}.leg i.yn{border:1px dashed var(--mut)}
 svg.grow rect{transform-box:fill-box;transform-origin:50% 100%;animation:grow .8s var(--ease) both}
 @keyframes grow{from{transform:scaleY(0)}}
 .cmp td:nth-child(4){font-weight:600}
 ul{margin:0;padding-left:18px}li{margin:4px 0}
 
-@media (max-width:820px){.hero{grid-template-columns:1fr}.odo{font-size:48px}header.top,main,.topbar-in{padding-left:16px;padding-right:16px}.topbar .ctl{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;flex:1 1 100%}.topbar .ctl>*{flex:none}}
+@media (max-width:820px){.hero{grid-template-columns:1fr}.odo{font-size:48px}header.top,main,.topbar-in{padding-left:16px;padding-right:16px}.topbar .ctl{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;flex:1 1 100%}.topbar .ctl>*{flex:none}.nav,.topbar .ctl{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);padding-right:28px}}
+@media (max-width:520px){.mark::after{display:none}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style></head><body>
 <header class="top"><div><h1 data-i18n="title">Tokenometro</h1><p id="gen"></p><div id="alerts" class="chips" role="status" aria-live="polite"></div></div></header>
 <div class="topbar" id="topbar"><div class="topbar-in"><nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections">
-<a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
+<a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-year" id="nav_y" data-i18n="nav_year" hidden>Year</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
 <div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
 <select id="client" data-i18n-aria="client" aria-label="Client"><option value="all" data-i18n="allclients">All clients</option></select>
 <select id="cur" data-i18n-aria="currency" aria-label="Currency"><option value="EUR">€</option><option value="USD">$</option></select>
@@ -2732,12 +3209,15 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 </section>
 <section class="card wide" id="plancard" hidden><h2><span data-i18n="your_plan">Your plan</span> <span class="badge" id="planage"></span></h2><div class="plan" id="plan"></div>
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="plan_note"></p></section>
-<section class="card wide" id="s-summary"><h2 data-i18n="summary">Period summary</h2><div class="kpis" id="kpis"></div>
+<section class="card wide" id="s-summary"><h2><span data-i18n="summary">Period summary</span><button id="card_open" data-i18n="card_open" hidden>Create my card</button></h2><div class="kpis" id="kpis"></div><div id="saved"></div>
 <p class="note"><span id="eqn"></span> <span data-i18n="eq_rest"></span></p></section>
-<section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span></h2><div class="recs" id="recs"></div><div id="recs_more"></div>
+<section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span><label class="auto" data-i18n-title="auto_apply_tip"><input type="checkbox" id="autoap"><span data-i18n="auto_apply">Autopilot</span></label></h2><div class="recs" id="recs"></div><div id="recs_more"></div>
 <p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="recs_legend"></p></section>
 <section class="card wide" id="s-daily"><h2 data-i18n="daily_title"></h2><div class="leg" id="leg"></div><div id="daily"></div>
 <p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="daily_note"></p></section>
+<section class="card wide" id="s-year" hidden><h2 data-i18n="year_title"></h2><div id="heat"></div>
+<p id="heat_info" style="margin:8px 0 0"></p><div class="leg" id="heat_leg" style="margin:6px 0 0"></div>
+<p class="mut" id="heat_note" style="font-size:12px;margin:6px 0 0"></p></section>
 <section class="card wide" id="s-ba"><h2><span data-i18n="before_after"></span> <input type="date" id="cut" data-i18n-aria="cut_label"></h2><div id="cmp"></div>
 <p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="ba_note"></p></section>
 <section class="card" id="s-breakdown"><h2 data-i18n="by_model"></h2><div id="models"></div></section>
@@ -2750,6 +3230,9 @@ ul{margin:0;padding-left:18px}li{margin:4px 0}
 <section class="card wide" id="s-sessions"><h2><span data-i18n="costliest_sessions"></span> <span class="badge" data-i18n="sess_badge"></span></h2><div class="leg" id="sleg"></div><div id="sessions"></div></section>
 <section class="card wide"><h2 data-i18n="costliest_agents"></h2><div id="agents"></div></section>
 </main>
+<dialog id="card_dlg" aria-labelledby="card_h"><h2 id="card_h" data-i18n="card_dlg">Your card to share</h2><canvas id="card_cv" width="1200" height="630" role="img"></canvas>
+<div class="row"><label><input type="checkbox" id="card_hide"> <span data-i18n="card_hide">Hide amounts</span></label><span id="card_msg" class="mut" role="status"></span><button id="card_copy" data-i18n="card_copy">Copy image</button><button id="card_png" data-i18n="card_png">Download PNG</button><button id="card_close" data-i18n="card_close">Close</button></div>
+<p class="note" data-i18n="card_note">It is drawn in your browser and nothing is uploaded.</p></dialog>
 <script>
 const I18N={
 en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_now:'Now',nav_plan:'Plan',nav_summary:'Summary',nav_recs:'Improvements',nav_daily:'By day',nav_ba:'Before/after',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
@@ -2758,22 +3241,26 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  summary:'Period summary',eq_rest:'With a subscription (Pro, Max, Team…) you do not pay this amount, but it lets you compare periods and habits; with the API it is roughly your real bill.',
  eq_usd:'"$ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json).',eq_eur:'"€ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json, in dollars), converted to euros at {rate} €/$',
  recs_title:'Recommended improvements',recs_badge:'based on your data and your settings.json',recs_legend:'Orange: pending · yellow: applied but no clear effect · green: applied and noticeable · blue: informational. The impact is for the selected period.',
+ card_open:'Create my card',card_dlg:'Your card to share',card_title:'My year with Claude Code',card_title_n:'My last {n} days with Claude Code',card_title_1:'My first day with Claude Code',card_tokens:'tokens',card_cost:'{c} API equivalent',card_model:'Most used model',card_busy:'Busiest day',card_streak:'Longest streak',card_active:'Active days',card_saved:'Estimated savings',card_day:'1 day',card_days:'{n} days',card_hide:'Hide amounts',card_png:'Download PNG',card_copy:'Copy image',card_copied:'Copied',card_copy_err:'Could not copy the image: download it instead.',card_close:'Close',card_note:'It is drawn in your browser and nothing is uploaded. It adds up all clients and never shows projects, clients, branches or session titles.',
+ nav_year:'Year',year_title:'Equivalent cost over the last year',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: no spending',year_none:'{d}: no records yet',year_sum:'{n} days with spending · {c} in total',year_aria:'Calendar of daily spending from {a} to {b}. Move between days with the arrow keys.',year_less:'Less',year_more:'More',year_norec:'No records yet',year_note:'Each color covers a quarter of the days with spending, from the cheapest to the most expensive.',year_since:'Records start on {d}: what was spent before that day is unknown.',
  daily_title:'Equivalent cost per day and token type',before_after:'Before / after',ba_note:'Same number of days on each side of the date. It follows the client filter, not the period one. Use it to see whether a change you made (e.g. a new setting) moved the numbers.',
- by_branch:'By branch / task',branch_badge:'from git',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions outside a git repo are not listed.',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_mcp:'MCP server {n}',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and the request shape Claude Code logs. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
+ by_branch:'By branch / task',branch_badge:'from git',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions opened outside a git repo (say, a folder holding several repos) take the branch from the git commands they ran (switch, checkout, push); with none, they are not listed.',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_mcp:'MCP server {n}',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and the request shape Claude Code logs. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
  no_data:'No data',sort:'Sort',prev:'Previous',next:'Next',of:'of',last5:'in the last 5 h',of_plan:'of the plan',w5:'5 h',wk:'week',
  live_empty:'No session has activity right now. As soon as Claude answers, it shows up here.',ctx_aria:'Context',accumulated:'spent in this session',messages:'messages',compactions:'compactions',compaction:'compaction',subagents_lc:'subagents',
  over_compact:'over {n} tokens: good time to /compact (summarise) or /clear',plan_nolecture:'no plan reading: only what was spent',last5h:'Last 5 hours',last7d:'Last 7 days',
  plan_nopct:'{n} tokens. The plan % only exists with a subscription (with the API there is no 5 h or weekly limit) and Claude Code only gives it to the statusLine and plugins: enable statusline.py (see README) or the sub-meter plugin and the % and the estimated cap will show up here.',
  plan_src:'Your plan usage (from {src}, read at {at})',plan_ago:', {t} ago',five_h:'5 hours',week:'Week',
  eta:'At the current pace you reach 100 % on {eta}, before it resets.',noeta:'At the current pace you will not run out before it resets ({reset}).',resets:'resets in {t} ({at})',
- copied:'Copied',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
- al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.json to fix it yourself.',
- al_unpriced:'Estimated prices for <code>{m}</code>: not in prices.json, so they are valued at the <code>_default</code> price. Add them to prices.json for exact figures.',
+ copied:'Copied',al_demo:'Sample data',al_demo_tip:'These sessions are made up. Nothing here comes from your computer and nothing is kept.',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',bm:'Benchmark',bm_tip:'Automatic: average of what the card says you are wasting in the 14 days before the change (the day it was applied or stopped being pending) against the days since, from the daily snapshots. Judged after 7 days; a change of 25 % or more counts as better or worse.',
+ auto_apply:'Autopilot',auto_apply_tip:'Applies by itself the improvements with a one-click fix once they pass the study filter, one at a time. After 7 days, the ones whose benchmark does not improve are undone and not tried again.',applied_auto:'Applied automatically by the autopilot on {d} ({c}).',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
+ al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.local.json to fix it yourself.',
+ al_ingest:'{n} file(s) could not be ingested',al_ingest_tip:'The database rejected the data read from your transcripts (first file: {f}): {e}. Those files are retried on every refresh and their usage is missing from the dashboard until it works.',
+ al_unpriced:'Estimated prices for <code>{m}</code>: not in prices.json, so they are valued at the <code>_default</code> price. Add them to prices.local.json for exact figures.',
  csv_hint:'Monthly report to share or bill: tokens and cost per session or per client.',csv_sessions:'CSV by session',csv_clients:'CSV by client',month_label:'Month of the CSV report',
- load_err:'Could not refresh: is Tokenometro still running? Showing the last data received.',cut_label:'Cut-off date for before / after',
+ load_err:'Could not refresh: is Tokenometro still running? Showing the last data received.',sess_err:'Could not load this session.',retry:'Retry',cut_label:'Cut-off date for before / after',
  tools:'Tools',tool:'Tool',tok_h:'~Tokens',calls:'Calls',errors:'Errors',subagents:'Subagents',subagent:'Subagent',biggest_calls:'Biggest calls',what:'What',tokens:'Tokens',sessions:'Sessions',
  updated:'Updated at {t} · refreshes every minute',live_hint:'Sessions with activity in the last {n} min. The bar is the size of the conversation (context) that is resent on every reply; the mark is the autocompact limit, where Claude summarises it.',
- today_sub:'<b>{tok}</b> tokens and <b>{n}</b> messages today · in the period, <b>{c}</b>',period_k:'Period',per_msg:'Per message of yours',turns_plus:'Each message triggers {a} model replies ("turns") plus {b} from subagents',of_cost:'of the cost goes to subagents, helper agents Claude launches for side tasks',
+ today_sub:'<b>{tok}</b> tokens and <b>{n}</b> messages today · in the period, <b>{c}</b>',saved_h:'You have saved about {x}',saved_since:'Estimated savings since {d} · about {r} a day',saved_wait:'Measuring {n} change(s): it takes 7 days.',saved_none:'No change applied from here has lowered the spend so far.',saved_first:'Apply your first recommendation and the estimated savings will show up here.',saved_list:'Where the savings come from',saved_hint:'Estimated savings: how much less each card says you waste since you applied it, times the days gone by. It covers everything since then, whatever period or client you pick above. Changes that made things worse are listed but not subtracted.',saved_day:'{r} a day since {d}',saved_v_waiting:'measuring, it takes 7 days',saved_v_same:'no clear change',saved_v_worse:'not improving',saved_v_nobase:'no data from before the change',period_k:'Period',per_msg:'Per message of yours',turns_plus:'Each message triggers {a} model replies ("turns") plus {b} from subagents',of_cost:'of the cost goes to subagents, helper agents Claude launches for side tasks',
  cache_write:'Cache write',pct_cost_comp:'Saving new context to the cache costs more than reading it. {p}% of cost; rises after each compaction ({n} in the period).',over_k:'Over {n}',over_sub:'What it cost to resend context above {n} tokens on every reply ({p}% of cost). Shorter sessions or an earlier /compact save it.',
  cache_read:'Cache read',input_nc:'Uncached input',output_think:'Output (incl. thinking)',output:'Output',thinking:'Thinking',
  session:'Session',best_model:'Cost-effective model',went_on:'Went on',top_tool:'Top tool',messages_h:'Messages',compact_h:'Compact.',
@@ -2788,22 +3275,26 @@ es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos
  summary:'Resumen del periodo',eq_rest:'Con suscripción (Pro, Max, Team…) no pagas esta cantidad, pero sirve para comparar periodos y hábitos; con la API es, aproximadamente, tu factura real.',
  eq_usd:'«$ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json).',eq_eur:'«€ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json, en dólares), pasado a euros a {rate} €/$',
  recs_title:'Mejoras recomendadas',recs_badge:'según tus datos y tu settings.json',recs_legend:'Naranja: pendiente · amarillo: aplicada pero sin efecto claro · verde: aplicada y se nota · azul: informativa. El impacto es del periodo elegido.',
+ card_open:'Crear mi tarjeta',card_dlg:'Tu tarjeta para compartir',card_title:'Mi año con Claude Code',card_title_n:'Mis últimos {n} días con Claude Code',card_title_1:'Mi primer día con Claude Code',card_tokens:'tokens',card_cost:'{c} equivalente en API',card_model:'Modelo más usado',card_busy:'Día más intenso',card_streak:'Racha más larga',card_active:'Días activos',card_saved:'Ahorro estimado',card_day:'1 día',card_days:'{n} días',card_hide:'Ocultar importes',card_png:'Descargar PNG',card_copy:'Copiar imagen',card_copied:'Copiada',card_copy_err:'No se pudo copiar la imagen: descárgala.',card_close:'Cerrar',card_note:'Se dibuja en tu navegador y no se sube nada. Suma todos los clientes y nunca muestra proyectos, clientes, ramas ni títulos de sesión.',
+ nav_year:'Año',year_title:'Coste equivalente del último año',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: sin gasto',year_none:'{d}: aún sin registros',year_sum:'{n} días con gasto · {c} en total',year_aria:'Calendario del gasto diario del {a} al {b}. Muévete entre los días con las flechas.',year_less:'Menos',year_more:'Más',year_norec:'Aún sin registros',year_note:'Cada color abarca una cuarta parte de los días con gasto, de los más baratos a los más caros.',year_since:'Los registros empiezan el {d}: lo que se gastó antes de ese día no se sabe.',
  daily_title:'Coste equivalente por día y tipo de token',before_after:'Antes / después del',ba_note:'Mismo número de días a cada lado de la fecha. Respeta el filtro de cliente, no el de periodo. Sirve para ver si un cambio que hiciste (p. ej. un ajuste nuevo) movió las cifras.',
- by_branch:'Por rama / tarea',branch_badge:'de git',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones fuera de un repo git no aparecen.',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_mcp:'Servidor MCP {n}',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y la forma de la petición que registra Claude Code. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
+ by_branch:'Por rama / tarea',branch_badge:'de git',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones abiertas fuera de un repo git (por ejemplo, una carpeta con varios repos) toman la rama de los comandos git que lanzaron (switch, checkout, push); si no hay ninguno, no aparecen.',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_mcp:'Servidor MCP {n}',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y la forma de la petición que registra Claude Code. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
  no_data:'Sin datos',sort:'Ordenar',prev:'Anterior',next:'Siguiente',of:'de',last5:'en las últimas 5 h',of_plan:'del plan',w5:'5 h',wk:'semana',
  live_empty:'No hay ninguna sesión con actividad ahora. En cuanto Claude responda, aparece aquí.',ctx_aria:'Contexto',accumulated:'gastado en esta sesión',messages:'mensajes',compactions:'compactaciones',compaction:'compactación',subagents_lc:'subagentes',
  over_compact:'pasa de {n} tokens: buen momento para /compact (resumir) o /clear',plan_nolecture:'sin lectura del plan: solo lo gastado',last5h:'Últimas 5 horas',last7d:'Últimos 7 días',
  plan_nopct:'{n} tokens. El % del plan solo existe con suscripción (con API no hay límite de 5 h ni semanal) y Claude Code solo se lo da a la statusLine y a los plugins: activa statusline.py (ver README) o el plugin sub-meter y aquí saldrá el % y el techo estimado.',
  plan_src:'Uso de tu plan (dato de {src}, leído a las {at})',plan_ago:', hace {t}',five_h:'5 horas',week:'Semana',
  eta:'Al ritmo actual llegarás al 100 % el {eta}, antes de que se reinicie.',noeta:'Al ritmo actual no lo agotarás antes de que se reinicie ({reset}).',resets:'se reinicia en {t} ({at})',
- copied:'Copiado',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
- al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.json para fijarlo tú.',
- al_unpriced:'Precios estimados para <code>{m}</code>: no están en prices.json y se valoran al precio de <code>_default</code>. Añádelos a prices.json para tener cifras exactas.',
+ copied:'Copiado',al_demo:'Datos de ejemplo',al_demo_tip:'Estas sesiones son inventadas. Nada de esto sale de tu ordenador ni se guarda.',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',bm:'Benchmark',bm_tip:'Automático: media de lo que la tarjeta dice que desperdicias en los 14 días antes del cambio (el día que se aplicó o dejó de estar pendiente) frente a los días desde entonces, según las fotos diarias. Se juzga a los 7 días; un cambio del 25 % o más cuenta como mejora o empeoramiento.',
+ auto_apply:'Piloto automático',auto_apply_tip:'Aplica solo las mejoras con arreglo de un clic cuando pasan el filtro de estudio, de una en una. A los 7 días, las que no mejoran en el benchmark se deshacen y no se vuelven a intentar.',applied_auto:'Aplicada automáticamente por el piloto automático el {d} ({c}).',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
+ al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.local.json para fijarlo tú.',
+ al_ingest:'{n} fichero(s) no se pudieron ingerir',al_ingest_tip:'La base de datos rechazó los datos leídos de tus transcripts (primer fichero: {f}): {e}. Esos ficheros se reintentan en cada refresco y su uso falta en el panel hasta que funcione.',
+ al_unpriced:'Precios estimados para <code>{m}</code>: no están en prices.json y se valoran al precio de <code>_default</code>. Añádelos a prices.local.json para tener cifras exactas.',
  csv_hint:'Informe mensual para compartir o repercutir: tokens y coste por sesión o por cliente.',csv_sessions:'CSV por sesión',csv_clients:'CSV por cliente',month_label:'Mes del informe CSV',
- load_err:'No se pudo actualizar: ¿sigue en marcha Tokenometro? Se muestran los últimos datos recibidos.',cut_label:'Fecha de corte para antes / después',
+ load_err:'No se pudo actualizar: ¿sigue en marcha Tokenometro? Se muestran los últimos datos recibidos.',sess_err:'No se pudo cargar esta sesión.',retry:'Reintentar',cut_label:'Fecha de corte para antes / después',
  tools:'Herramientas',tool:'Herramienta',tok_h:'~Tokens',calls:'Llamadas',errors:'Errores',subagents:'Subagentes',subagent:'Subagente',biggest_calls:'Llamadas más gordas',what:'Qué',tokens:'Tokens',sessions:'Sesiones',
  updated:'Actualizado a las {t} · se refresca cada minuto',live_hint:'Sesiones con actividad en los últimos {n} min. La barra es el tamaño de la conversación (contexto), que se reenvía en cada respuesta; la marca es el límite de autocompact, donde Claude la resume.',
- today_sub:'<b>{tok}</b> tokens y <b>{n}</b> mensajes hoy · en el periodo, <b>{c}</b>',period_k:'Periodo',per_msg:'Por mensaje tuyo',turns_plus:'Cada mensaje provoca {a} respuestas del modelo («turnos») más {b} de subagentes',of_cost:'del coste va a subagentes, agentes auxiliares que Claude lanza para tareas aparte',
+ today_sub:'<b>{tok}</b> tokens y <b>{n}</b> mensajes hoy · en el periodo, <b>{c}</b>',saved_h:'Has ahorrado unos {x}',saved_since:'Ahorro estimado desde el {d} · unos {r} al día',saved_wait:'Midiendo {n} cambio(s): hacen falta 7 días.',saved_none:'De momento ningún cambio aplicado desde aquí ha bajado el gasto.',saved_first:'Aplica tu primera recomendación y aquí verás el ahorro estimado.',saved_list:'De dónde sale el ahorro',saved_hint:'Ahorro estimado: cuánto menos dice cada tarjeta que desperdicias desde que la aplicaste, por los días que han pasado. Cuenta todo desde entonces, elijas el periodo o el cliente que elijas arriba. Los cambios que han ido a peor salen en la lista, pero no se restan.',saved_day:'{r} al día desde el {d}',saved_v_waiting:'midiendo, hacen falta 7 días',saved_v_same:'sin cambio claro',saved_v_worse:'no mejora',saved_v_nobase:'sin datos de antes del cambio',period_k:'Periodo',per_msg:'Por mensaje tuyo',turns_plus:'Cada mensaje provoca {a} respuestas del modelo («turnos») más {b} de subagentes',of_cost:'del coste va a subagentes, agentes auxiliares que Claude lanza para tareas aparte',
  cache_write:'Escritura de caché',pct_cost_comp:'Guardar contexto nuevo en la caché cuesta más que leerlo. {p}% del coste; sube tras cada compactación ({n} en el periodo).',over_k:'Sobre {n}',over_sub:'Lo que costó reenviar en cada respuesta el contexto por encima de {n} tokens ({p}% del coste). Con sesiones más cortas o /compact antes, se ahorra.',
  cache_read:'Lectura de caché',input_nc:'Input sin caché',output_think:'Salida (incl. thinking)',output:'Salida',thinking:'Thinking',
  session:'Sesión',best_model:'Modelo rentable',went_on:'Se fue en',top_tool:'Herramienta top',messages_h:'Mensajes',compact_h:'Compact.',
@@ -2894,6 +3385,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('.dm,.rs');
 document.addEventListener('click',async e=>{const b=e.target.closest('.cp');if(!b)return;e.preventDefault();e.stopPropagation();
  const x=(RECS[+b.dataset.i]||{}).prompt||'';try{await navigator.clipboard.writeText(x)}catch(_){const a=document.createElement('textarea');a.value=x;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}
  const o=b.textContent;b.textContent=t('copied');b.classList.add('ok');setTimeout(()=>{b.textContent=o;b.classList.remove('ok')},1600)});
+$('autoap').onchange=async e=>{const on=e.target.checked;let res;try{res=await fetch('/api/auto-apply',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:on?'1':'0'})});res=await res.json()}catch(_){res={ok:false}}
+ if(!res.ok){e.target.checked=!on;alert(t('apply_failed')+(res.error?': '+res.error:''));return}
+ load()};
 // daily chart legend: a click shows that cost alone, on its own scale; another click (or "All") shows them all again
 let DSEL=null,DROWS=[],DKEYS=[],SSEL=null,SDRAW=()=>{};
 function legend(el,keys,sel,rows){el.innerHTML=keys.map(k=>'<button type="button" class="lg'+(sel&&sel!=k.k?' off':'')+'" data-k="'+k.k+'" aria-pressed="'+(sel==k.k)+'" title="'+esc(t(sel==k.k?'leg_tip_all':'leg_tip'))+'"><i style="background:'+css(k.c)+'"></i>'+k.n+(sel==k.k?' · '+usd(rows.reduce((a,r)=>a+(r[k.k]||0),0)):'')+'</button>').join('')
@@ -2906,6 +3400,74 @@ function stacked(el,rows,keys){const W=Math.max(el.clientWidth,320),H=180,P=28;
  rows.forEach((r,i)=>{let y=H;keys.forEach(k=>{const h=(H-10)*(r[k.k]||0)/max;y-=h;s+='<rect x="'+(P+i*bw+1)+'" y="'+y+'" width="'+Math.max(1,bw-2)+'" height="'+h+'" rx="'+(bw>12?2:0)+'" fill="'+css(k.c)+'" style="animation-delay:'+(i*40)+'ms"><title>'+r.day+' · '+k.n+': '+usd(r[k.k])+'</title></rect>'});
   if(rows.length<=31&&(i%Math.ceil(rows.length/10)==0))s+='<text x="'+(P+i*bw+bw/2)+'" y="'+(H+14)+'" text-anchor="middle">'+r.day.slice(5)+'</text>'});
  s+='<text x="0" y="12">'+usd(max)+'</text></svg>';el.innerHTML=s}
+async function loadYear(c,my){let y=null;
+ try{const res=await fetch('/api/year?client='+encodeURIComponent(c)+'&cur='+CUR.code);if(res.ok)y=await res.json()}catch(e){}
+ if(my!==SEQ)return;
+ $('s-year').hidden=$('nav_y').hidden=!y;$('card_open').hidden=!(y&&y.first);if(y)drawYear(y)}
+// ---- card to share: fixed colors, so that it looks the same whatever the theme of the dashboard
+let CARD=null;
+async function openCard(){const b=$('card_open');b.classList.add('busy');
+ try{const res=await fetch('/api/year-card?cur='+CUR.code);if(!res.ok)throw new Error(res.status);CARD=await res.json()}catch(e){$('gen').textContent=t('load_err');return}finally{b.classList.remove('busy')}
+ $('card_copy').hidden=!(navigator.clipboard&&window.ClipboardItem);$('card_msg').textContent='';drawCard();$('card_dlg').showModal()}
+function drawCard(){const y=CARD,hide=$('card_hide').checked,cv=$('card_cv'),g=cv.getContext('2d'),W=1200,M=64,IN=W-2*M;
+ const css=getComputedStyle(document.documentElement),FD=css.getPropertyValue('--fd'),FB=css.getPropertyValue('--fb');
+ const DAY=864e5,at=Date.parse,date=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',day:'numeric',month:'short',year:'numeric',...o});
+ const money=n=>n*y.currency.rate<1e4?usd(n):Math.round(n*y.currency.rate).toLocaleString(LOC())+'\u00a0'+y.currency.sym,days=n=>n==1?t('card_day'):t('card_days',{n});
+ const said=[],put=(s,x,base,size,color,o={})=>{const font=z=>(o.bold?'700 ':'400 ')+z+'px '+(o.bold?FD:FB);g.font=font(size);
+  const w=g.measureText(s).width;if(o.max&&w>o.max)g.font=font(Math.floor(size*o.max/w));g.fillStyle=color;g.textAlign=o.align||'left';g.fillText(s,x,base);said.push(s);return Math.min(w,o.max||w)};
+ g.fillStyle='#151C2E';g.fillRect(0,0,W,630);
+ const start=y.first>y.from?y.first:y.from,range=date(at(start))+(start<y.to?' – '+date(at(y.to)):'');
+ const rw=put(range,W-M,88,26,'#A9B3CB',{align:'right'});
+ put(y.days_covered>=365?t('card_title'):y.days_covered==1?t('card_title_1'):t('card_title_n',{n:y.days_covered}),M,88,50,'#F4F1E6',{bold:1,max:IN-rw-32});
+ // the total on odometer reels, in full: the length of the number is the point
+ const digits=String(Math.round(y.tokens)),gaps=Math.floor((digits.length-1)/3),cw=Math.min(76,IN/(digits.length+gaps*.3)),top=122,h=108;let x=M;
+ [...digits].forEach((c,i)=>{if(i&&(digits.length-i)%3==0)x+=cw*.3;
+  g.fillStyle='#0B101C';g.beginPath();g.roundRect(x+2,top,cw-4,h,8);g.fill();
+  g.font='700 '+Math.min(84,Math.floor(cw*1.15))+'px '+FD;g.fillStyle='#F4F1E6';g.textAlign='center';g.textBaseline='middle';g.fillText(c,x+cw/2,top+h/2+4);x+=cw});
+ g.textBaseline='alphabetic';said.push(digits);
+ const tw=put(t('card_tokens'),M,274,32,'#F4F1E6');
+ if(!hide)put(t('card_cost',{c:money(y.cost)}),M+tw+28,274,32,'#F2B33D',{max:IN-tw-28});
+ const stats=[];if(y.top_model)stats.push(['card_model',y.top_model.replace(/^.*claude-/,'').replace(/[-@]\d{8}.*$/,'').replace(/^(.{17}).{2,}$/,'$1…')]);
+ if(y.busiest_day)stats.push(['card_busy',date(at(y.busiest_day.day),{year:undefined})+' · '+tok(y.busiest_day.tokens)]);
+ stats.push(['card_streak',days(y.streak)],['card_active',days(y.active_days)]);
+ if(!hide&&y.savings>0)stats.push(['card_saved',money(y.savings)]);
+ const col=IN/stats.length;
+ stats.forEach(([k,v],i)=>{put(t(k),M+i*col,334,25,'#A9B3CB',{max:col-24});put(v,M+i*col,376,36,'#F4F1E6',{bold:1,max:col-24})});
+ const a=at(y.from),n=(at(y.to)-a)/DAY+1,off=(new Date(a).getUTCDay()+6)%7,G=IN/Math.ceil((off+n)/7),lv={};y.days.forEach(d=>lv[d.day]=d.level);
+ for(let i=0;i<n;i++){const k=new Date(a+i*DAY).toISOString().slice(0,10);if(k<start)g.fillStyle='#1A2236';else g.fillStyle=['#26304A','#6B5530','#9A7532','#C99635','#F2B33D'][lv[k]||0];
+  g.beginPath();g.roundRect(M+Math.floor((i+off)/7)*G,408+(i+off)%7*G,G-4,G-4,3);g.fill()}
+ put('github.com/Jaferdi/tokenometro',M,594,26,'#A9B3CB');
+ cv.setAttribute('aria-label',said.join(', '))}
+$('card_open').onclick=openCard;$('card_hide').onchange=drawCard;$('card_close').onclick=()=>$('card_dlg').close();
+$('card_png').onclick=()=>$('card_cv').toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='tokenometro-'+CARD.to.slice(0,4)+'.png';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)});
+// the promise goes inside the item because Safari only copies within the click itself
+$('card_copy').onclick=async()=>{let m='card_copied';try{await navigator.clipboard.write([new ClipboardItem({'image/png':new Promise(ok=>$('card_cv').toBlob(ok))})])}catch(e){m='card_copy_err'}$('card_msg').textContent=t(m)};
+function drawYear(y){const el=$('heat'),info=$('heat_info'),old=el.querySelector('svg')?el.scrollLeft:null;
+ info.textContent=$('heat_leg').innerHTML=$('heat_note').textContent='';
+ if(!y.days.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
+ // days are counted in UTC so that a clock change cannot repeat or skip one
+ const DAY=864e5,a=Date.parse(y.from),n=(Date.parse(y.to)-a)/DAY+1,mon=d=>(new Date(d).getUTCDay()+6)%7,off=mon(a);
+ const fmt=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',...o}),long=d=>fmt(d,{weekday:'long',day:'numeric',month:'long',year:'numeric'}),date=d=>fmt(d,{day:'numeric',month:'long',year:'numeric'});
+ const by={};y.days.forEach(r=>by[r.day]=r);
+ const paid=y.days.map(r=>r.cost||0).filter(v=>v>0).sort((p,q)=>p-q),cuts=[1,2,3].map(q=>paid[Math.ceil(q*paid.length/4)-1]);
+ const L=34,T=16,weeks=Math.ceil((off+n)/7),G=Math.max(14,Math.min(24,Math.floor((el.clientWidth-L)/weeks)));
+ let s='',lastX=-99;
+ for(let i=0;i<7;i+=2)s+='<text x="0" y="'+(T+i*G+G/2+2)+'">'+esc(fmt(a+(i-off)*DAY,{weekday:'short'}))+'</text>';
+ for(let i=0;i<n;i++){const d=a+i*DAY,k=new Date(d).toISOString().slice(0,10),r=by[k],x=L+Math.floor((i+off)/7)*G,v=r?r.cost||0:0;
+  if((i==0||k.endsWith('-01'))&&n-i>14){if(x-lastX<32)s=s.slice(0,s.lastIndexOf('<text'))+s.slice(s.lastIndexOf('</text>')+7);s+='<text x="'+x+'" y="10">'+esc(fmt(d,{month:'short'}))+'</text>';lastX=x}
+  const none=y.first&&k<y.first,lv=none?'n':v>0?1+cuts.filter(q=>v>q).length:0;
+  s+='<rect class="y'+lv+'" x="'+x+'" y="'+(T+mon(d)*G)+'" width="'+(G-3)+'" height="'+(G-3)+'" rx="3" tabindex="'+(i==n-1?0:-1)+'" role="img"><title>'+esc(t(none?'year_none':r?'year_day':'year_zero',{d:long(d),c:usd(v),n:tok(r&&r.tokens)}))+'</title></rect>'}
+ el.innerHTML='<svg width="'+(L+weeks*G)+'" height="'+(T+7*G)+'" role="group" aria-label="'+esc(t('year_aria',{a:date(a),b:date(Date.parse(y.to))}))+'">'+s+'</svg>';
+ el.scrollLeft=old===null?el.scrollWidth:old;
+ const cells=[...el.querySelectorAll('rect')],sum=t('year_sum',{n:paid.length,c:usd(paid.reduce((p,q)=>p+q,0))}),say=c=>info.textContent=c?c.textContent:sum,here=()=>cells.find(c=>c===document.activeElement);
+ say();
+ el.onmouseover=e=>say(e.target.closest('rect')||here());el.onmouseleave=()=>say(here());
+ cells.forEach(c=>{c.onfocus=()=>say(c);c.onblur=()=>say()});
+ el.onkeydown=e=>{const i=cells.indexOf(document.activeElement),to={ArrowLeft:i-7,ArrowRight:i+7,ArrowUp:i-1,ArrowDown:i+1,Home:0,End:n-1}[e.key];
+  if(i<0||to===undefined)return;e.preventDefault();if(!cells[to])return;cells[i].tabIndex=-1;cells[to].tabIndex=0;cells[to].focus()};
+ const cut=y.first>y.from;
+ $('heat_leg').innerHTML='<span>'+t('year_less')+[0,1,2,3,4].map(l=>'<i class="y'+l+'"></i>').join('')+t('year_more')+'</span>'+(cut?'<span><i class="yn"></i>'+t('year_norec')+'</span>':'');
+ $('heat_note').textContent=t('year_note')+(cut?' '+t('year_since',{d:date(Date.parse(y.first))}):'')}
 const pct=v=>(v||0).toFixed(0)+'%';
 const FITN={opus:'Opus',opusplan:'opusplan',sonnet:'Sonnet',haiku:'Haiku'};
 const fit=x=>{const f=x.fit;if(!f)return '<span class="mut">-</span>';return '<span class="fit fit-'+f.model+'" title="'+esc(f.why)+'">'+FITN[f.model]+'</span>'+(f.save>=0.5?'<br><span class="mut">−'+usd(f.save)+'</span>':'')};
@@ -2913,7 +3475,9 @@ const sess=(title,id)=>esc(title||(id||'').slice(0,8));
 async function openSession(x,tr,n){const nx=tr.nextElementSibling;if(nx&&nx.classList.contains('det')){const di=nx.querySelector('.detin');di.classList.remove('open');setTimeout(()=>nx.remove(),RM?0:450);return}
  if(tr._busy)return;tr._busy=true;let d;
  try{const res=await fetch('/api/session?id='+encodeURIComponent(x.session));if(!res.ok)throw new Error(res.status);d=await res.json()}catch(e){d=null}finally{tr._busy=false}
- if(!d||!tr.isConnected){tr.setAttribute('aria-expanded','false');return}const tb=(rows,cols)=>table(rows,cols);
+ if(!tr.isConnected)return;
+ if(!d){tr.insertAdjacentHTML('afterend','<tr class="det"><td colspan="'+n+'"><div class="detin open"><div><p class="mut" role="alert">'+t('sess_err')+' <button type="button" class="btn">'+t('retry')+'</button></p></div></div></td></tr>');
+  const row=tr.nextElementSibling;row.querySelector('button').onclick=()=>{row.remove();openSession(x,tr,n)};return}const tb=(rows,cols)=>table(rows,cols);
  const html='<div class="g"><div><h3>'+t('by_model')+'</h3>'+tb(d.by_model,[{h:t('model'),v:y=>y,f:y=>esc(y.model.replace('claude-',''))+(y.sidechain?' <span class="mut">'+t('subag')+'</span>':'')},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v}])+
   '<h3 style="margin-top:10px">'+t('segments')+'</h3>'+tb(d.segments,[{h:t('from'),v:y=>y.from,f:v=>esc(v.slice(5,16).replace('T',' '))},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v},{h:t('max_ctx'),v:y=>y.peak,f:tok}])+'</div>'+
   '<div><h3>'+t('tools')+'</h3>'+tb(d.tools,[{h:t('tool'),v:y=>y.name,f:esc},{h:t('tok_h'),v:y=>(y.chars||0)/4,f:tok},{h:t('calls'),v:y=>y.calls,f:v=>v},{h:t('errors'),v:y=>y.errors,f:v=>v}])+
@@ -2922,12 +3486,16 @@ async function openSession(x,tr,n){const nx=tr.nextElementSibling;if(nx&&nx.clas
  tr.insertAdjacentHTML('afterend','<tr class="det"><td colspan="'+n+'"><div class="detin"><div>'+html+'</div></div></td></tr>');
  const di=tr.nextElementSibling.querySelector('.detin');requestAnimationFrame(()=>requestAnimationFrame(()=>di.classList.add('open')))}
 function alerts(r){const a=[];
+ if(r.demo){const tip=t('al_demo_tip');
+  a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_demo')+'</span>')}
  if(r.unpriced&&r.unpriced.length){const tip=t('al_unpriced',{m:r.unpriced.map(m=>m.model).join(', ')}).replace(/<[^>]+>/g,'');
   a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_unp',{n:r.unpriced.length})+'</span>')}
  if(r.litellm&&r.litellm.length){const tip=t('al_lit_tip',{m:r.litellm.join(', ')});
   a.push('<span class="chip info" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_lit',{n:r.litellm.length})+'</span>')}
  if(r.update){const tip=t('al_update_tip',{c:r.update.current,n:r.update.latest,h:r.update.how});
   a.push('<a class="chip" href="'+esc(r.update.url)+'" target="_blank" rel="noopener" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_update',{n:esc(r.update.latest)})+'</a>')}
+ if(r.ingest_errors&&r.ingest_errors.n){const tip=t('al_ingest_tip',{f:r.ingest_errors.file,e:r.ingest_errors.error});
+  a.push('<span class="chip odd" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+t('al_ingest',{n:r.ingest_errors.n})+'</span>')}
  const o=r.pace&&r.pace.odd;if(o){const d=o.day.slice(8,10)+'-'+o.day.slice(5,7),tip=t('odd_tip',{d:d,c:usd(o.cost),x:num(o.ratio,1),m:usd(o.median),s:o.title||(o.session||'').slice(0,8),sc:usd(o.session_cost)});
   a.push('<a class="chip odd" href="#s-sessions" title="'+esc(tip)+'" aria-label="'+esc(tip)+'">'+esc(t('odd',{d:d}))+'</a>')}
  $('alerts').innerHTML=a.join('')}
@@ -2948,7 +3516,7 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
  const L=r.limits;$('livehint').textContent=t('live_hint',{n:L.live_min});
  {const hm={};r.today_hours.forEach(h=>hm[h.hour]=h.cost);const mx=Math.max(...Object.values(hm),1e-9),nh=new Date().getHours();
   $('spark').className='spark'+(FIRST?' grow':'');$('spark').innerHTML=[...Array(24)].map((_,h)=>{const v=hm[h]||0;return '<i class="'+(h==nh?'now':v?'':'z')+'" style="height:'+Math.max(3,100*v/mx)+'%;animation-delay:'+(h*25)+'ms" title="'+t('h_title',{h:String(h).padStart(2,'0'),v:usd(v)})+'"></i>'}).join('')}
- $('pulse').classList.toggle('on',r.live.length>0);plan(r.plan);alerts(r);csvLinks();gauges($('live'),r.live,L);odometer($('odo'),r.kpi_today.cost);
+ $('pulse').classList.toggle('on',r.live.length>0);$('autoap').checked=!!r.auto_apply;plan(r.plan);alerts(r);csvLinks();gauges($('live'),r.live,L);odometer($('odo'),r.kpi_today.cost);
  const tt0=r.kpi_today,k=r.kpi_range;
  $('todaysub').innerHTML=t('today_sub',{tok:tok(tt0.tokens),n:tt0.prompts,c:usd(k.cost)});
  {const p=r.pace;$('pace').innerHTML=p&&p.month>0.01?t('pace',{m:usd(p.month),p:usd(p.proj)})+(p.last_month>0.01?t('pace_last',{l:usd(p.last_month)}):''):''}$('gen').textContent=t('updated',{t:r.generated.slice(11,16)});
@@ -2957,7 +3525,7 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
   [t('subagents'),(k.cost?100*k.sub_cost/k.cost:0).toFixed(0)+'%',t('of_cost'),'help_sub'],
   [t('cache_write'),usd(k.c_cw),t('pct_cost_comp',{p:(k.cost?100*k.c_cw/k.cost:0).toFixed(0),n:k.compacts}),'help_cw'],[t('over_k',{n:tok(L.ctx)}),'~'+usd(k.over),t('over_sub',{p:(k.cost?100*k.over/k.cost:0).toFixed(0),n:tok(L.ctx)}),'help_over']].map(x=>'<div class="k" title="'+esc(t(x[3],{n:tok(L.ctx)}))+'"><span>'+x[0]+'</span><b>'+x[1]+'</b><span>'+x[2]+'</span></div>').join('');
  const keys=[{k:'c_cr',n:t('cache_read'),c:'--b'},{k:'c_cw',n:t('cache_write'),c:'--c'},{k:'c_inp',n:t('input_nc'),c:'--e'},{k:'c_out',n:t('output_think'),c:'--d'}];
- DROWS=r.daily;DKEYS=keys;drawDaily();FIRST=false;
+ DROWS=r.daily;DKEYS=keys;drawDaily();FIRST=false;loadYear(c,my);
  tbl($('models'),r.models,[{h:t('model'),v:x=>x.model,f:esc},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('tokens'),v:x=>x.tokens,f:tok},{h:t('turns'),v:x=>x.turns,f:v=>v}]);
  if(r.branches.length)tbl($('branches'),r.branches,[{h:t('branch'),v:x=>x.branch,f:(v,x)=>'<b>'+esc(x.task||v)+'</b>'+(x.task?' <span class="mut">'+esc(v)+'</span>':'')+'<br><span class="mut">'+esc(x.repos.join(', '))+(x.clients.length?' · '+esc(x.clients.join(', ')):'')+'</span>'},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('sessions'),v:x=>x.sessions,f:v=>v},{h:t('last_day'),v:x=>x.last,f:v=>esc(v)}]);
  else $('branches').innerHTML='<p class="empty">'+t('no_branches')+'</p>';
@@ -2974,7 +3542,7 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
  tbl($('sessions'),rows,[{h:t('session'),v:x=>x,f:(x)=>'<b>'+esc(x.title||x.session.slice(0,8))+'</b><br><span class="mut">'+short(x.project)+' · '+esc((x.first||'').slice(0,16).replace('T',' '))+'</span>'},
   {h:t('cost'),v:x=>x,s:cv,f:sbar,bar:false},{h:t('best_model'),help:t('help_best'),v:x=>x,s:x=>x.fit?x.fit.save:-1,f:fit},{h:t('went_on'),help:t('help_went'),v:x=>x,f:fue},{h:t('top_tool'),v:x=>x,f:tt},{h:t('messages_h'),help:t('help_msgs'),v:x=>x.prompts,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('over_k',{n:tok(L.ctx)}),help:t('help_over',{n:tok(L.ctx)}),v:x=>x.over,f:v=>v>0.5?'~'+usd(v):'-'},{h:t('compact_h'),help:t('help_compact'),v:x=>x.compacts,f:v=>v},{h:t('subagents'),v:x=>x,s:x=>x.cost?x.sub_cost/x.cost:0,f:x=>x.cost?(100*x.sub_cost/x.cost).toFixed(0)+'%':'-'}],{click:openSession})};SDRAW();
  const stl={todo:t('st_todo'),warn:t('st_warn'),ok:t('st_ok'),info:t('st_info')};
- const openK=new Set([...document.querySelectorAll('#recs details[open],#recs_more details[open]')].map(d=>d.dataset.k));
+ const openK=new Set([...document.querySelectorAll('#recs details[open],#recs_more details[open],#saved details[open]')].map(d=>d.dataset.k));
  const dm=d=>d?d.slice(8,10)+'-'+d.slice(5,7):'';
  const fm=v=>v==null?'-':(Math.round(v*10)/10).toLocaleString(LOC());
  RECS=r.recs;const FILE=(r.recs_file||'').replace(/^\/home\/[^/]+/,'~');
@@ -2987,16 +3555,21 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
   const tr=x.trend&&x.trend.m!=null&&x.metric!=null?(x.trend.m==x.metric?t('same_as',{d:dm(x.trend.d)}):(x.trend.m>x.metric?'▼':'▲')+' '+t('trend',{a:fm(x.trend.m),b:fm(x.metric),d:dm(x.trend.d)})):'';
   return '<div class="rec st-'+x.status+(chg?' chg':'')+'"><h3><span>'+esc(x.title)+'<span class="badge">'+(short?t('observing'):stl[x.status])+'</span></span>'+(x.impact?'<span class="imp'+(x.status=='ok'?' mut':'')+'" title="'+esc(x.impact_note)+'">'+(x.status=='ok'?t('before_approx'):'≈')+usd(x.impact)+'</span>':'')+'</h3>'+
   '<div class="hist">'+(hist?'<span class="sq">'+hist+'</span>':'')+'<span>'+esc([x.metric!=null?fm(x.metric_money?x.metric*CUR.rate:x.metric)+' '+x.metric_label:'',since,tr,short?t('short_sample',{n:x.sample_days}):''].filter(Boolean).join(' · ')||t('hist_start'))+'</span></div>'+
+  (x.benchmark?'<div class="bench b-'+esc(x.benchmark.verdict)+'" title="'+esc(t('bm_tip'))+'"><b>'+t('bm')+'</b> '+esc(x.benchmark.text)+'</div>':'')+
   '<dl><dt>'+t('evidence')+'</dt><dd>'+esc(x.evidence)+'</dd><dt>'+t('what_to_do')+'</dt><dd>'+esc(x.action)+'</dd>'+
   ((x.tools||[]).length?'<dt>'+t('with_')+'</dt><dd class="tools">'+x.tools.map(o=>'<span><b>'+esc(o.n)+'</b> <em>'+esc(o.k)+'</em> '+esc(o.why)+' <em>· '+esc(o.cost)+'</em></span>').join('')+'</dd>':'')+
   '<dt>'+t('check')+'</dt><dd>'+esc(x.verify)+'</dd></dl>'+
   (x.can_apply?'<div class="pr ap-row"><span>'+t('apply_hint',{c:'<code>'+esc(x.change)+'</code>'})+'</span><button type="button" class="ap" data-id="'+esc(x.id)+'">'+t('apply')+'</button></div>':'')+
-  (x.applied?'<div class="pr ap-row"><span>'+t('applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:fm(x.metric_money?x.applied.before*CUR.rate:x.applied.before),b:fm(x.metric_money?x.applied.after*CUR.rate:x.applied.after),n:x.applied.days}):' '+t('applied_wait'))+'</span><button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button></div>':'')+
+  (x.applied?'<div class="pr ap-row"><span>'+t(x.applied.auto?'applied_auto':'applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:fm(x.metric_money?x.applied.before*CUR.rate:x.applied.before),b:fm(x.metric_money?x.applied.after*CUR.rate:x.applied.after),n:x.applied.days}):' '+t('applied_wait'))+'</span><button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button></div>':'')+
   (x.prompt?'<div class="pr"><span>'+t('prompt_for')+' <code>'+esc(FILE)+'</code></span><button type="button" class="cp" data-i="'+ix+'">'+t('copy_prompt')+'</button></div>':'')+
   '<details data-k="d-'+x.id+'"'+(openK.has('d-'+x.id)?' open':'')+'><summary>'+t('tradeoff_h')+'</summary><dl><dt>'+t('tradeoff')+'</dt><dd>'+esc(x.tradeoff)+'</dd>'+(x.impact_note?'<dt>'+t('calc')+'</dt><dd>'+esc(x.impact_note)+'</dd>':'')+'<dt>'+t('confidence')+'</dt><dd>'+esc(x.confidence)+'</dd></dl></details>'+(x.status=='todo'?'<button type="button" class="dm" data-id="'+esc(x.id)+'" title="'+esc(t('dismiss_tip'))+'">'+t('dismiss')+'</button>':'')+'</div>'}).join('')||'<p class="mut">'+(ST.length?t('nothing_yet',{n:ST.length}):t('nothing'))+'</p>';
  const mo=(k,h,hint,list,row)=>list.length?'<details class="more" data-k="'+k+'"'+(openK.has(k)?' open':'')+'><summary>'+h+'</summary><p class="mut">'+hint+'</p><ul>'+list.map(row).join('')+'</ul></details>':'';
  $('recs_more').innerHTML=mo('m-study',t('study_h',{n:ST.length}),t('study_hint'),ST,x=>'<li><b>'+esc(x.title)+'</b>'+(x.impact?' <span class="mut">≈'+usd(x.impact)+'</span>':'')+'<br><span class="mut">'+esc((x.missing||[]).join(' · '))+'</span></li>')+
   mo('m-dismissed',t('dismissed_h',{n:DM.length}),t('dismissed_hint'),DM,x=>'<li><b>'+esc(x.title)+'</b> <button type="button" class="rs" data-id="'+esc(x.id)+'">'+t('restore')+'</button></li>');
+ const V=r.savings;
+ $('saved').innerHTML=V?(V.total>0?'<b>'+t('saved_h',{x:usd(V.total)})+'</b> <span class="mut">'+t('saved_since',{d:dm(V.since),r:usd(V.per_day)})+'</span>':V.items.length?(V.waiting?'':'<span class="mut">'+t('saved_none')+'</span>'):'<span class="mut">'+t('saved_first')+'</span>')+
+  (V.waiting?' <span class="mut">'+t('saved_wait',{n:V.waiting})+'</span>':'')+
+  mo('m-saved',t('saved_list'),t('saved_hint'),V.items,x=>'<li><b>'+esc(x.title)+'</b><br><span class="mut">'+(x.verdict=='better'?'≈'+usd(x.total)+' · '+t('saved_day',{r:usd(x.per_day),d:dm(x.day)}):dm(x.day)+' · '+t(`saved_v_${x.verdict}`))+'</span></li>'):'';
  const B=r.compare.before,A=r.compare.after;
  const dl=(a,b,good)=>{if(!b)return '';const v=100*(a-b)/b;return '<span style="color:'+css(Math.abs(v)<0.5?'--mut':((v<0)==good)?'--b':'--f')+'">'+(v>0?'+':'')+v.toFixed(0)+'%</span>'};
  const cr=[[t('cost_day'),x=>x.cost_day,usd,1],[t('cost_msg'),x=>x.cost_per_prompt,usd,1],[t('turns_msg'),x=>x.turns_per_prompt,v=>num(v,1),1],
@@ -3005,12 +3578,15 @@ async function load(){const d=$('days').value,c=$('client').value,my=++SEQ;let r
  tbl($('agents'),r.agents,[{h:t('subagent'),v:x=>x,f:x=>'<b>'+esc(x.description||x.agent.slice(0,10))+'</b><br><span class="mut">'+esc(x.type||'?')+' · '+sess(x.title,x.session)+' · '+esc((x.first||'').slice(0,16).replace('T',' '))+'</span>'},
   {h:t('cost'),v:x=>x.cost,f:usd},{h:t('model'),v:x=>x.models,f:v=>esc((v||'').replace(/claude-/g,''))},{h:t('turns'),v:x=>x.turns,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('tools'),v:x=>x,s:x=>x.chars,f:x=>x.calls+' <span class="mut">~'+tok((x.chars||0)/4)+'</span>'}]);
 }
+const CUR_OF_LANG=l=>l==='es'?'EUR':'USD';
 let CURSEL='';try{CURSEL=localStorage.getItem('tk-cur')||''}catch(e){}
+if(!CURSEL&&LANGSEL)CURSEL=CUR_OF_LANG(LANGSEL);
 $('cur').onchange=()=>{CURSEL=$('cur').value;try{localStorage.setItem('tk-cur',CURSEL)}catch(e){};load()};
 $('theme').value=document.documentElement.dataset.theme||'system';
 $('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=v;try{v==='system'?localStorage.removeItem('tk-theme'):localStorage.setItem('tk-theme',v)}catch(e){};load()};
 try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(!document.documentElement.dataset.theme)load()})}catch(e){}
-$('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;try{localStorage.setItem('tk-lang',LANGSEL)}catch(e){};applyI18n();load()};
+$('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;CURSEL=CUR_OF_LANG(LANG);
+ try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();load()};
 ['days','client','cut'].forEach(i=>$(i).onchange=load);$('re').onclick=async()=>{$('re').classList.add('busy');$('re').textContent=t('refreshing');try{await load()}finally{$('re').classList.remove('busy');$('re').textContent=t('refresh')}};
 applyI18n();
 {const d=new Date();$('month').value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');$('month').max=$('month').value;$('month').onchange=csvLinks}
@@ -3027,8 +3603,8 @@ legClick($('leg'),()=>DSEL,v=>DSEL=v,drawDaily);legClick($('sleg'),()=>SSEL,v=>S
   links.forEach(a=>a===cur?a.setAttribute('aria-current','true'):a.removeAttribute('aria-current'));
   if(cur){const n=$('nav'),l=cur.offsetLeft-n.offsetLeft;if(l<n.scrollLeft||l+cur.offsetWidth>n.scrollLeft+n.clientWidth)n.scrollLeft=l-16}};
  const ask=()=>{if(!tick)tick=requestAnimationFrame(mark)};addEventListener('scroll',ask,{passive:true});addEventListener('resize',ask);mark()}
-// the minute refresh waits while you have a session open or are moving through a table with the keyboard
-setInterval(()=>{const a=document.activeElement;if(!document.querySelector('tr.det')&&!(a&&a.closest&&a.closest('table,.pager')))load()},60000);
+// the minute refresh waits while you have a session open or are moving through a table or the calendar with the keyboard
+setInterval(()=>{const a=document.activeElement;if(!document.querySelector('tr.det')&&!(a&&a.closest&&a.closest('table,.pager,#heat')))load()},60000);
 </script></body></html>"""
 
 
@@ -3066,7 +3642,8 @@ class H(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not ok or (origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1")):
             return self.send_error(403)
-        act = {"/api/apply": apply_rec, "/api/undo": undo_rec, "/api/dismiss": dismiss_rec, "/api/restore": restore_rec}
+        act = {"/api/apply": apply_rec, "/api/undo": undo_rec, "/api/dismiss": dismiss_rec, "/api/restore": restore_rec,
+               "/api/auto-apply": set_auto_apply}
         if u.path not in act:
             return self.send_error(404)
         try:
@@ -3075,12 +3652,17 @@ class H(BaseHTTPRequestHandler):
             act[u.path](str(rid))
             self._send(json.dumps({"ok": True}), "application/json")
         except (ValueError, OSError, AttributeError) as e:
-            self.send_response(400)
-            b = json.dumps({"ok": False, "error": str(e)}).encode()
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(b)))
-            self.end_headers()
-            self.wfile.write(b)
+            self._json_error(400, str(e))
+        except Exception as e:  # e.g. a database error: answer anyway, so the page shows it instead of hanging
+            self._json_error(500, str(e)[:200])
+
+    def _json_error(self, code, msg):
+        b = json.dumps({"ok": False, "error": msg}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
 
     def do_GET(self):
         if not self._local():
@@ -3182,6 +3764,8 @@ def update_info():
     how = {"plugin": "claude plugin update tokenometro@tokenometro",
            "pipx": "pipx upgrade tokenometro && tokenometro install",
            "git": "git pull && python3 install.py"}.get(via, "git pull && python3 install.py")
+    if _ver(c["latest"]) >= _ver(RUST_FROM):
+        how = RUST_HOW
     return {"latest": c["latest"], "current": VERSION, "url": c.get("url") or f"https://github.com/{REPO}/releases", "how": how}
 
 
@@ -3189,7 +3773,7 @@ def loop():
     last_snap = 0
     while True:
         try:
-            ingest()
+            maybe_ingest(INGEST_EVERY)  # skips when the panel's refresh just did it
         except Exception as e:
             print("ingest error:", e, file=sys.stderr)
         if time.time() - last_snap > 3600:
@@ -3265,11 +3849,6 @@ def main():
         d = date.fromisoformat(day) if day else date.today() - timedelta(days=7)
         sys.stdout.flush()
         sys.stdout.buffer.write(digest(d - timedelta(days=d.weekday()), "--json" in sys.argv[2:]).encode("utf-8"))
-        return
-    if cmd == "backfill":
-        t0 = time.time()
-        n = backfill()
-        print(tr(f"{n} calls completed in {time.time()-t0:.0f}s", f"{n} llamadas completadas en {time.time()-t0:.0f}s"))
         return
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)  # bind first: a second copy fails here and leaves .control alone
     write_control()

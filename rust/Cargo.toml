@@ -1,0 +1,32 @@
+[package]
+name = "tokenometro"
+version = "0.9.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Local Claude Code token tracker"
+license = "MIT"
+
+[lib]
+name = "tokenometro"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tokenometro"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = "1.0"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+fancy-regex = "0.21.0"
+regex = "1.13.2"
+chrono = "0.4.46"
+tiny_http = "0.12.0"
+ureq = "3.6.0"
+getrandom = "0.4.4"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+strip = false

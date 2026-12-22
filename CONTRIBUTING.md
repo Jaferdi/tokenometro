@@ -13,19 +13,18 @@ Neither `main` nor `develop` accept direct pushes: everything goes through a pul
 1. `git switch develop && git pull`
 2. `git switch -c feature/<topic>`
 3. Small commits, in English, saying what changes and why.
-4. Before opening the PR:
+4. Before opening the PR, from `rust/`:
    ```bash
-   python3 -m unittest discover -s tests    # standard library only, uses temporary folders
-   bash -n install.sh start.sh
-   claude plugin validate .                 # if you touched .claude-plugin/ or hooks/
-   python3 demo.py                          # look at the dashboard with made-up data
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test
    ```
-   Check the dashboard loads with no errors in the browser console, in both languages and both themes. CI runs the same tests on Python 3.8 to 3.13, Linux, macOS and Windows, plus the installer in a throwaway HOME.
-5. Pull request to `develop` with what changes, how it was tested and, if it touches the dashboard, a screenshot without personal data (take it from `demo.py`).
+   Check the dashboard loads with no errors in the browser console, in both languages and both themes. CI runs the same checks on Linux, macOS and Windows, plus an install smoke test in a throwaway HOME and a check that `prices.json` is valid.
+5. Pull request to `develop` with what changes, how it was tested and, if it touches the dashboard, a screenshot without personal data.
 
 ## Releases
 
-When `develop` is stable: pull request from `develop` to `main`, merge, and tag `vX.Y.Z` with a GitHub release summarising the changes.
+When `develop` is stable: pull request from `develop` to `main`, merge, and tag `vX.Y.Z`. The release workflow builds the five executables, writes `SHA256SUMS` and opens a draft release; read the notes and publish the draft. The tag must match `version` in `rust/Cargo.toml`.
 
 ## Prices
 
@@ -33,4 +32,4 @@ If you change `prices.json`, link the official Anthropic pricing page you used i
 
 ## Translations
 
-Dashboard texts live in the `I18N` dictionary inside `tracker.py` (`en` and `es`), and server-side texts use `tr(en, es)`. Add both languages in the same change.
+Dashboard texts live in the `I18N` dictionary inside `rust/assets/page.html` (`en` and `es`), and server-side texts use `tr(app, "en", "es")` in the Rust sources. Add both languages in the same change.

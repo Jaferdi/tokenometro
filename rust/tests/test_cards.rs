@@ -1,0 +1,1372 @@
+mod support;
+
+use chrono::Duration;
+use serde_json::{json, Value};
+use support::*;
+use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::data::{data, CTX_LIMIT};
+use tokenometro::db;
+use tokenometro::ingest::ingest;
+use tokenometro::obj;
+use tokenometro::prices::{cost_expr, load_prices};
+use tokenometro::pyfmt::*;
+use tokenometro::recs;
+
+fn rec_by_id<'a>(res: &'a Obj, id: &str) -> Option<&'a Obj> {
+    res.get("recs")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|r| str_of(r, "id") == id)
+}
+
+fn data_all(app: &App, days: i64) -> Obj {
+    data(app, &Ctx::new(), days, ALL, &app.cut_default).unwrap()
+}
+
+fn rec_for(app: &App, rid: &str) -> Option<Obj> {
+    let r = data_all(app, 30);
+    rec_by_id(&r, rid).cloned()
+}
+
+fn ctx_today_plus(days: i64) -> String {
+    (tokenometro::timeutil::today_local() + Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+// ---------------------------------------------------------------- PausesCardTest
+
+const GAP_HOOK: &str = r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 x.py"}]}]}}"#;
+
+fn gaps_card(env: &Env, app: &App, hook: bool, since: Option<i64>) -> Vec<Obj> {
+    env.write_settings(if hook { GAP_HOOK } else { "{}" });
+    ingest(app).unwrap();
+    if let Some(days) = since {
+        let con = db::connect(app).unwrap();
+        db::exec(
+            &con,
+            "INSERT OR REPLACE INTO seen(key, ts) VALUES ('gap_hook', ?)",
+            &[db::s(&now_ts(days * 1440))],
+        )
+        .unwrap();
+    }
+    let r = data_all(app, 90);
+    r["recs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_object())
+        .filter(|x| str_of(x, "id") == "gaps")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn test_without_the_hook_it_is_pending_and_offers_the_prompt() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &paused("s1", 3));
+    let cards = gaps_card(&env, &app, false, None);
+    let c = &cards[0];
+    assert_eq!(
+        (str_of(c, "status"), i_of(c, "metric")),
+        ("todo".to_string(), 1)
+    );
+    assert!(!str_of(c, "prompt").is_empty() && !c["tools"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_a_new_hook_is_under_review_for_a_week_and_earlier_pauses_today_do_not_count() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = paused("s1", 3);
+    lines.extend(paused("s2", 0));
+    env.write("a.jsonl", &lines);
+    let cards = gaps_card(&env, &app, true, None);
+    let c = &cards[0];
+    assert_eq!(str_of(c, "status"), "warn");
+    assert_eq!(i_of(c, "metric"), 0);
+    assert_eq!(str_of(c, "prompt"), "");
+    assert!(c["tools"].as_array().unwrap().is_empty());
+    assert!(str_of(c, "evidence").contains(&ctx_today_plus(7)));
+}
+
+#[test]
+fn test_after_a_week_with_cheaper_pauses_it_is_done() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = paused("s1", 20);
+    lines.extend(paused("s2", 15));
+    lines.extend(paused("s3", 12));
+    env.write("a.jsonl", &lines);
+    let cards = gaps_card(&env, &app, true, Some(10));
+    assert_eq!(
+        (str_of(&cards[0], "status"), i_of(&cards[0], "metric")),
+        ("ok".to_string(), 0)
+    );
+}
+
+#[test]
+fn test_after_a_week_with_the_same_pauses_it_stays_under_review() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = paused("s1", 20);
+    lines.extend(paused("s2", 15));
+    lines.extend(paused("s3", 5));
+    lines.extend(paused("s4", 3));
+    env.write("a.jsonl", &lines);
+    let cards = gaps_card(&env, &app, true, Some(10));
+    assert_eq!(
+        (str_of(&cards[0], "status"), i_of(&cards[0], "metric")),
+        ("warn".to_string(), 2)
+    );
+}
+
+#[test]
+fn test_removing_the_hook_goes_back_to_pending() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &paused("s1", 3));
+    gaps_card(&env, &app, true, Some(10));
+    let cards = gaps_card(&env, &app, false, None);
+    assert_eq!(cards[0]["status"], "todo");
+    let con = db::connect(&app).unwrap();
+    assert!(db::q(&con, "SELECT ts FROM seen WHERE key='gap_hook'", &[])
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn test_the_hook_is_judged_by_pauses_share_of_the_spend_not_dollars_per_week() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = paused("b1", 20);
+    lines.extend(paused("b2", 16));
+    lines.extend(paused("b3", 13));
+    for i in 0..10 {
+        lines.push(record(
+            "pad",
+            &now_ts(15 * 1440 + i),
+            &format!("pad{}", i),
+            "claude-opus-5-5",
+            5_000_000,
+            0,
+            0,
+            "/work/demo",
+        ));
+    }
+    lines.extend(paused("a1", 5));
+    env.write("a.jsonl", &lines);
+    let cards = gaps_card(&env, &app, true, Some(10));
+    let c = &cards[0];
+    assert_eq!(
+        (str_of(c, "status"), i_of(c, "metric")),
+        ("warn".to_string(), 1)
+    );
+    let ev = str_of(c, "evidence");
+    assert!(ev.contains("50%"), "{}", ev);
+    assert!(ev.contains("12%"), "{}", ev);
+}
+
+// ---------------------------------------------------------------- ReadsCardTest
+
+const READ_HOOK: &str = r#"{"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "python3 x.py"}]}]}}"#;
+
+fn big_read(sid: &str, days_ago: i64) -> Vec<String> {
+    let mid = format!("{}_r", sid);
+    vec![
+        req(
+            sid,
+            &mid,
+            days_ago * 1440,
+            50_000,
+            1_000,
+            "claude-opus-5-5",
+            &[("Read", json!({"file_path": "/w/a.py"}))],
+            false,
+            None,
+        ),
+        result(&format!("{}_0", mid), 50_000, false),
+    ]
+}
+
+fn reads_card(env: &Env, app: &App, hook: bool, since: Option<i64>) -> Obj {
+    env.write_settings(if hook { READ_HOOK } else { "{}" });
+    ingest(app).unwrap();
+    if let Some(days) = since {
+        let con = db::connect(app).unwrap();
+        db::exec(
+            &con,
+            "INSERT OR REPLACE INTO seen(key, ts) VALUES ('read_guard', ?)",
+            &[db::s(&now_ts(days * 1440))],
+        )
+        .unwrap();
+    }
+    let r = data_all(app, 30);
+    rec_by_id(&r, "reads").expect("reads card").clone()
+}
+
+#[test]
+fn test_without_the_hook_it_asks_for_it() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &big_read("s1", 3));
+    let c = reads_card(&env, &app, false, None);
+    assert_eq!(
+        (str_of(&c, "status"), i_of(&c, "metric")),
+        ("todo".to_string(), 1)
+    );
+    assert!(!str_of(&c, "prompt").is_empty());
+}
+
+#[test]
+fn test_with_the_hook_and_no_big_reads_since_it_is_done() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &big_read("s1", 20));
+    let c = reads_card(&env, &app, true, Some(10));
+    assert_eq!(
+        (
+            str_of(&c, "status"),
+            i_of(&c, "metric"),
+            str_of(&c, "prompt")
+        ),
+        ("ok".to_string(), 0, String::new())
+    );
+    assert!(!str_of(&c, "action").contains("PreToolUse"));
+    assert!(str_of(&c, "evidence").contains(&ctx_today_plus(-10)));
+}
+
+#[test]
+fn test_with_the_hook_big_reads_since_keep_it_under_review() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = big_read("s1", 20);
+    lines.extend(big_read("s2", 3));
+    env.write("a.jsonl", &lines);
+    let c = reads_card(&env, &app, true, Some(10));
+    assert_eq!(
+        (
+            str_of(&c, "status"),
+            i_of(&c, "metric"),
+            str_of(&c, "prompt")
+        ),
+        ("warn".to_string(), 1, String::new())
+    );
+    assert!(!str_of(&c, "action").contains("PreToolUse"));
+}
+
+#[test]
+fn test_with_the_hook_and_nothing_big_in_the_period_the_card_stays_and_says_it_works() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &big_read("s1", 40));
+    let c = reads_card(&env, &app, true, Some(10));
+    assert_eq!(
+        (str_of(&c, "status"), i_of(&c, "metric")),
+        ("ok".to_string(), 0)
+    );
+    assert!(!str_of(&c, "evidence").contains("every reply"));
+}
+
+// ---------------------------------------------------------------- OpusAgentsCardTest
+
+fn plugin(env: &Env, agents: &[&str], copies: &[&str]) {
+    let cl = std::path::Path::new(&env.home).join(".claude");
+    std::fs::create_dir_all(cl.join("agents")).unwrap();
+    std::fs::write(
+        env.settings(),
+        json!({"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}, "enabledPlugins": {"tools@market": true}}).to_string(),
+    )
+    .unwrap();
+    let pdir = cl
+        .join("plugins")
+        .join("cache")
+        .join("market")
+        .join("tools")
+        .join("1.0.0")
+        .join("agents");
+    std::fs::create_dir_all(&pdir).unwrap();
+    for name in agents {
+        std::fs::write(
+            pdir.join(format!("{}.md", name)),
+            format!(
+                "---\nname: {}\ndescription: x\nmodel: opus\n---\nbody\n",
+                name
+            ),
+        )
+        .unwrap();
+    }
+    for name in copies {
+        std::fs::write(
+            cl.join("agents").join(format!("{}-sonnet.md", name)),
+            format!("---\nname: {}-sonnet\nmodel: sonnet\n---\nbody\n", name),
+        )
+        .unwrap();
+    }
+}
+
+fn spend(env: &Env, agent_type: &str, agent: &str) {
+    let metadir = std::path::Path::new(&env.proj())
+        .join("s1")
+        .join("subagents");
+    std::fs::create_dir_all(&metadir).unwrap();
+    std::fs::write(
+        metadir.join(format!("agent-{}.meta.json", agent)),
+        json!({"agentType": agent_type, "description": "x"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        metadir.join(format!("agent-{}.jsonl", agent)),
+        format!("{}\n", subagent("s1", "m1", agent, 60, 1_000_000)),
+    )
+    .unwrap();
+}
+
+fn opus_card(env: &Env, app: &App) -> Option<Obj> {
+    ingest(app).unwrap();
+    let _ = env;
+    let r = data_all(app, 30);
+    rec_by_id(&r, "opus-agents").cloned()
+}
+
+#[test]
+fn test_an_agent_already_copied_as_sonnet_is_not_asked_for_again() {
+    let _g = lock();
+    let env = Env::new();
+    plugin(&env, &["reviewer"], &["reviewer"]);
+    let app = App::new();
+    assert!(opus_card(&env, &app).is_none());
+    spend(&env, "general-purpose", "ag1");
+    let c = opus_card(&env, &app).expect("opus-agents card");
+    assert_eq!(c["status"], "todo");
+    let text = format!("{}{}", str_of(&c, "evidence"), str_of(&c, "prompt"));
+    assert!(!text.contains("reviewer"));
+    assert!(!str_of(&c, "evidence").contains("These agents set model: opus"));
+    assert!(!str_of(&c, "prompt").is_empty());
+}
+
+#[test]
+fn test_an_agent_without_its_copy_is_listed_in_evidence_and_prompt() {
+    let _g = lock();
+    let env = Env::new();
+    plugin(&env, &["reviewer", "simplifier"], &["simplifier"]);
+    let app = App::new();
+    let c = opus_card(&env, &app).expect("opus-agents card");
+    assert_eq!(c["status"], "info");
+    let ev = str_of(&c, "evidence");
+    assert!(ev.contains("tools:reviewer"), "{}", ev);
+    assert!(!ev.contains("simplifier"), "{}", ev);
+    assert!(str_of(&c, "prompt").contains("tools:reviewer"));
+    assert!(ev.contains("These agents set model: opus"), "{}", ev);
+}
+
+// ---------------------------------------------------------------- FunnelTest
+
+fn hist(app: &App, rid: &str, days: i64, impact: f64, status: &str) {
+    let con = db::connect(app).unwrap();
+    for d in 0..days {
+        let day = (tokenometro::timeutil::today_local() - Duration::days(d))
+            .format("%Y-%m-%d")
+            .to_string();
+        db::exec(
+            &con,
+            "INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric) VALUES(?,?,?,?,?)",
+            &[
+                db::s(&day),
+                db::s(rid),
+                db::s(status),
+                db::f(impact),
+                db::f(1.0),
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn funnel_rec(rid: &str, impact: Option<f64>, status: &str) -> Obj {
+    let mut m = Obj::new();
+    m.insert("id".into(), val_s(rid));
+    m.insert("status".into(), val_s(status));
+    m.insert("impact".into(), impact.map(val_f).unwrap_or(Value::Null));
+    m
+}
+
+fn run_funnel(
+    app: &App,
+    recs: &mut [Obj],
+    span: f64,
+    week_cost: f64,
+) -> std::collections::HashMap<String, (String, Vec<Value>)> {
+    let con = db::connect(app).unwrap();
+    recs::funnel(&con, &Ctx::new(), app, recs, span, week_cost).unwrap();
+    recs.iter()
+        .map(|x| {
+            (
+                str_of(x, "id"),
+                (
+                    str_of(x, "stage"),
+                    x.get("missing")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn test_new_findings_wait_until_they_repeat_on_three_days() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    hist(&app, "a", 2, 10.0, "todo");
+    hist(&app, "b", 3, 10.0, "todo");
+    let mut recs = vec![
+        funnel_rec("a", Some(5.0), "todo"),
+        funnel_rec("b", Some(5.0), "todo"),
+        funnel_rec("c", Some(5.0), "todo"),
+    ];
+    let got = run_funnel(&app, &mut recs, 7.0, 100.0);
+    assert_eq!(got["a"].0, "study");
+    assert!(got["a"].1[0].as_str().unwrap().contains("2"));
+    assert_eq!(got["b"], ("shown".to_string(), vec![]));
+    assert_eq!(got["c"].0, "study");
+}
+
+#[test]
+fn test_the_bar_is_relative_to_each_users_spend() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    hist(&app, "x", 7, 10.0, "todo");
+    let run = |impact: f64, week_cost: f64| {
+        let mut recs = vec![funnel_rec("x", Some(impact), "todo")];
+        run_funnel(&app, &mut recs, 7.0, week_cost)["x"].0.clone()
+    };
+    assert_eq!(run(0.5, 20.0), "shown");
+    assert_eq!(run(0.5, 1000.0), "study");
+    assert_eq!(run(0.05, 2.0), "study");
+    assert_eq!(run(3.0, 1000.0), "shown");
+}
+
+#[test]
+fn test_cards_without_an_amount_only_need_to_repeat() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    hist(&app, "q", 4, 10.0, "todo");
+    let mut recs = vec![funnel_rec("q", None, "todo")];
+    assert_eq!(
+        run_funnel(&app, &mut recs, 7.0, 100.0)["q"],
+        ("shown".to_string(), vec![])
+    );
+}
+
+#[test]
+fn test_a_detector_can_ask_for_enough_sessions() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    hist(&app, "s", 7, 10.0, "todo");
+    let mut recs = vec![
+        {
+            let mut r = funnel_rec("s", Some(5.0), "todo");
+            r.insert("sample".into(), json!({"sessions": 2, "days": 1}));
+            r
+        },
+        {
+            let mut r = funnel_rec("s2", Some(5.0), "todo");
+            r.insert("sample".into(), json!({"sessions": 5, "days": 3}));
+            r
+        },
+    ];
+    let got = run_funnel(&app, &mut recs, 7.0, 100.0);
+    assert_eq!(got["s"].0, "study");
+    hist(&app, "s2", 7, 10.0, "todo");
+    let mut recs = vec![{
+        let mut r = funnel_rec("s2", Some(5.0), "todo");
+        r.insert("sample".into(), json!({"sessions": 5, "days": 3}));
+        r
+    }];
+    assert_eq!(run_funnel(&app, &mut recs, 7.0, 100.0)["s2"].0, "shown");
+}
+
+#[test]
+fn test_applied_cards_are_always_shown() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let mut recs = vec![
+        funnel_rec("w", Some(5.0), "warn"),
+        funnel_rec("o", Some(5.0), "ok"),
+    ];
+    let got = run_funnel(&app, &mut recs, 7.0, 100.0);
+    assert_eq!(
+        (got["w"].0.clone(), got["o"].0.clone()),
+        ("shown".to_string(), "shown".to_string())
+    );
+}
+
+#[test]
+fn test_dismissed_until_its_cost_doubles() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    hist(&app, "d", 7, 10.0, "todo");
+    recs::dismiss_rec(&app, "d").unwrap();
+    let mut recs = vec![funnel_rec("d", Some(5.0), "todo")];
+    assert_eq!(run_funnel(&app, &mut recs, 7.0, 100.0)["d"].0, "dismissed");
+    hist(&app, "d", 1, 19.0, "todo");
+    let mut recs = vec![funnel_rec("d", Some(5.0), "todo")];
+    assert_eq!(run_funnel(&app, &mut recs, 7.0, 100.0)["d"].0, "dismissed");
+    hist(&app, "d", 1, 25.0, "todo");
+    let mut recs = vec![funnel_rec("d", Some(5.0), "todo")];
+    assert_eq!(run_funnel(&app, &mut recs, 7.0, 100.0)["d"].0, "shown");
+    recs::dismiss_rec(&app, "d").unwrap();
+    recs::restore_rec(&app, "d").unwrap();
+    let mut recs = vec![funnel_rec("d", Some(5.0), "todo")];
+    assert_eq!(run_funnel(&app, &mut recs, 7.0, 100.0)["d"].0, "shown");
+}
+
+#[test]
+fn test_only_plain_ids_can_be_dismissed() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    for bad in ["", "../x", "A B", &"x".repeat(41)] {
+        assert!(recs::dismiss_rec(&app, bad).is_err(), "{}", bad);
+    }
+}
+
+#[test]
+fn test_the_dashboard_data_carries_the_stage() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &paused("s1", 3));
+    let r = data_all(&app, 30);
+    let recs = r["recs"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    for x in recs {
+        let x = x.as_object().unwrap();
+        let st = str_of(x, "stage");
+        assert!(
+            ["shown", "study", "dismissed"].contains(&st.as_str()),
+            "{}",
+            st
+        );
+        assert!(x["missing"].is_array());
+    }
+}
+
+// ---------------------------------------------------------------- PaceTest
+
+fn pace_days(env: &Env, app: &App, spec: &[(i64, i64)]) -> Obj {
+    let mut lines = Vec::new();
+    for (d, n) in spec {
+        for i in 0..*n {
+            lines.push(rec(
+                &format!("s{}", d),
+                &now_ts(d * 1440),
+                &format!("m{}_{}", d, i),
+            ));
+        }
+    }
+    env.write("a.jsonl", &lines);
+    data_all(app, 30)["pace"].as_object().unwrap().clone()
+}
+
+fn model_cost(app: &App, model: &str) -> f64 {
+    let con = db::connect(app).unwrap();
+    let prices = load_prices(&app.paths);
+    let c = cost_expr(&prices);
+    let rows = db::q(
+        &con,
+        &format!("SELECT SUM({}) s FROM msgs WHERE model=?", c),
+        &[db::s(model)],
+    )
+    .unwrap();
+    f_of(&rows[0], "s")
+}
+
+#[test]
+fn test_month_end_follows_the_last_seven_days() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let p = pace_days(&env, &app, &[(1, 2), (3, 5)]);
+    assert!((f_of(&p, "rate") - model_cost(&app, "claude-opus-5-5") / 7.0).abs() < 1e-9);
+    assert!(f_of(&p, "proj") >= f_of(&p, "month"));
+    assert!(p["odd"].is_null());
+}
+
+#[test]
+fn test_unusual_day_is_flagged_with_its_session() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut spec: Vec<(i64, i64)> = (8..28).map(|d| (d, 1)).collect();
+    spec.push((2, 6));
+    let p = pace_days(&env, &app, &spec);
+    let odd = p["odd"].as_object().expect("odd day");
+    assert!((f_of(odd, "ratio") - 6.0).abs() < 1e-3, "{}", odd["ratio"]);
+    assert_eq!(str_of(odd, "session"), "s2");
+}
+
+#[test]
+fn test_a_normal_week_is_not_flagged() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let spec: Vec<(i64, i64)> = (0..28).map(|d| (d, 1)).collect();
+    assert!(pace_days(&env, &app, &spec)["odd"].is_null());
+}
+
+// ---------------------------------------------------------------- NewDetectorsTest
+
+fn detect(env: &Env, app: &App, lines: &[String], rid: &str) -> Option<Obj> {
+    env.write("a.jsonl", lines);
+    ingest(app).unwrap();
+    rec_for(app, rid)
+}
+
+fn tools_list(names: &[&str]) -> Vec<(&'static str, Value)> {
+    let mut v = Vec::new();
+    for n in names {
+        let leaked: &'static str = match *n {
+            "Bash" => "Bash",
+            "Read" => "Read",
+            _ => "Bash",
+        };
+        v.push((leaked, json!({})));
+    }
+    v
+}
+
+#[test]
+fn test_cache_rebuilt_without_a_pause_is_found_with_its_cause() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            200_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s1",
+            "a2",
+            29,
+            205_000,
+            5_000,
+            "claude-sonnet-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s2",
+            "b1",
+            30,
+            800_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s2",
+            "b2",
+            29,
+            700_000,
+            690_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s3",
+            "c1",
+            30,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s3",
+            "c2",
+            29,
+            101_000,
+            100_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s4",
+            "d1",
+            30,
+            800_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s4",
+            "d2",
+            29,
+            50_000,
+            45_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s5",
+            "e1",
+            300,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s5",
+            "e2",
+            200,
+            101_000,
+            100_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s6",
+            "f1",
+            30,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s6",
+            "f2",
+            29,
+            103_000,
+            3_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+    ];
+    let r = detect(&env, &app, &lines, "cache-miss").expect("cache-miss");
+    assert_eq!(i_of(&r, "metric"), 2);
+    assert_eq!(r["sample"], json!({"sessions": 2, "days": 1}));
+    assert!(f_of(&r, "impact") > 0.0);
+}
+
+#[test]
+fn test_switching_model_is_named_as_the_cause() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            200_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s1",
+            "a2",
+            29,
+            205_000,
+            200_000,
+            "claude-sonnet-5-5",
+            &[],
+            false,
+            None,
+        ),
+    ];
+    let r = detect(&env, &app, &lines, "cache-miss").expect("cache-miss");
+    assert_eq!(i_of(&r, "metric"), 1);
+    assert!(str_of(&r, "evidence").contains("model"));
+}
+
+#[test]
+fn test_the_reason_logged_by_claude_code_wins_over_the_guess() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s1",
+            "a2",
+            29,
+            101_000,
+            100_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            Some("tools_changed"),
+        ),
+    ];
+    let r = detect(&env, &app, &lines, "cache-miss").expect("cache-miss");
+    assert_eq!(i_of(&r, "metric"), 1);
+    assert!(str_of(&r, "evidence").contains("MCP"));
+    assert!(str_of(&r, "confidence").contains("Claude Code"));
+    let con = db::connect(&app).unwrap();
+    assert_eq!(
+        db::q(&con, "SELECT miss FROM msgs WHERE id='a2'", &[]).unwrap()[0]["miss"],
+        "tools_changed"
+    );
+}
+
+#[test]
+fn test_cache_dropped_by_the_server_is_left_out_of_the_impact() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s1",
+            "a2",
+            29,
+            101_000,
+            100_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            Some("previous_message_not_found"),
+        ),
+    ];
+    assert!(detect(&env, &app, &lines, "cache-miss").is_none());
+}
+
+#[test]
+fn test_cache_dropped_by_the_server_is_mentioned_but_not_counted() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s1",
+            "a2",
+            29,
+            101_000,
+            100_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            Some("previous_message_not_found"),
+        ),
+        req(
+            "s2",
+            "b1",
+            30,
+            100_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s2",
+            "b2",
+            29,
+            101_000,
+            100_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            Some("system_changed"),
+        ),
+    ];
+    let r = detect(&env, &app, &lines, "cache-miss").expect("cache-miss");
+    assert_eq!(i_of(&r, "metric"), 1);
+    assert!(str_of(&r, "evidence").contains("server had already dropped"));
+}
+
+#[test]
+fn test_unavailable_reason_falls_back_to_the_guess() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            200_000,
+            2_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+        req(
+            "s1",
+            "a2",
+            29,
+            205_000,
+            200_000,
+            "claude-sonnet-5-5",
+            &[],
+            false,
+            Some("unavailable"),
+        ),
+    ];
+    let r = detect(&env, &app, &lines, "cache-miss").expect("cache-miss");
+    assert!(str_of(&r, "evidence").contains("model"));
+    assert!(str_of(&r, "confidence").contains("medium"));
+}
+
+type ReadStep = Option<(&'static str, &'static str, usize, Option<i64>)>;
+
+fn reads_plan(sid: &str, plan: &[ReadStep]) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut ctx = 50_000i64;
+    for (i, step) in plan.iter().enumerate() {
+        let minutes = 60 - i as i64;
+        match step {
+            Some((tool, path, chars, ctx_over)) => {
+                ctx = ctx_over.unwrap_or(ctx + 1_000);
+                let mid = format!("{}_{}", sid, i);
+                rows.push(req(
+                    sid,
+                    &mid,
+                    minutes,
+                    ctx,
+                    1_000,
+                    "claude-opus-5-5",
+                    &[(tool, json!({"file_path": path}))],
+                    false,
+                    None,
+                ));
+                rows.push(result(&format!("{}_0", mid), *chars, false));
+            }
+            None => {
+                ctx += 1_000;
+                rows.push(req(
+                    sid,
+                    &format!("{}_{}", sid, i),
+                    minutes,
+                    ctx,
+                    1_000,
+                    "claude-opus-5-5",
+                    &[],
+                    false,
+                    None,
+                ));
+            }
+        }
+    }
+    for i in 0..10 {
+        rows.push(req(
+            sid,
+            &format!("{}_q{}", sid, i),
+            40 - i as i64,
+            ctx + 1_000 * i as i64,
+            1_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ));
+    }
+    rows
+}
+
+#[test]
+fn test_reading_the_same_file_again_is_priced() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let plan = vec![Some(("Read", "/w/a.py", 40_000, None)); 4];
+    let r = detect(&env, &app, &reads_plan("s1", &plan), "reread").expect("reread");
+    assert_eq!(i_of(&r, "metric"), 3);
+    assert!(f_of(&r, "impact") > 0.0);
+    assert_eq!(r["sample"], json!({"sessions": 1, "days": 1}));
+    assert!(str_of(&r, "evidence").contains("a.py ×4"));
+}
+
+#[test]
+fn test_rereads_after_an_edit_a_compaction_of_images_or_small_are_fine() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut plan: Vec<ReadStep> = vec![
+        Some(("Read", "/w/a.py", 40_000, None)),
+        Some(("Edit", "/w/a.py", 100, None)),
+        Some(("Read", "/w/a.py", 40_000, None)),
+        Some(("Read", "/w/b.py", 40_000, Some(800_000))),
+        Some(("Read", "/w/b.py", 40_000, Some(50_000))),
+    ];
+    for _ in 0..5 {
+        plan.push(Some(("Read", "/w/shot.png", 6_000, None)));
+    }
+    for _ in 0..5 {
+        plan.push(Some(("Read", "/w/c.py", 1_000, None)));
+    }
+    assert!(detect(&env, &app, &reads_plan("s1", &plan), "reread").is_none());
+}
+
+#[test]
+fn test_different_files_are_not_rereads() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let names: Vec<String> = (0..6).map(|i| format!("/w/{}.py", i)).collect();
+    let mut rows = Vec::new();
+    let mut ctx = 50_000i64;
+    for (i, p) in names.iter().enumerate() {
+        ctx += 1_000;
+        let mid = format!("s1_{}", i);
+        rows.push(req(
+            "s1",
+            &mid,
+            60 - i as i64,
+            ctx,
+            1_000,
+            "claude-opus-5-5",
+            &[("Read", json!({"file_path": p}))],
+            false,
+            None,
+        ));
+        rows.push(result(&format!("{}_0", mid), 40_000, false));
+    }
+    for i in 0..10 {
+        rows.push(req(
+            "s1",
+            &format!("s1_q{}", i),
+            40 - i as i64,
+            ctx + 1_000 * i as i64,
+            1_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ));
+    }
+    assert!(detect(&env, &app, &rows, "reread").is_none());
+}
+
+#[test]
+fn test_huge_tool_outputs_are_priced_by_the_turns_that_carry_them() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            50_000,
+            1_000,
+            "claude-opus-5-5",
+            &tools_list(&["Bash", "Read"]),
+            false,
+            None,
+        ),
+        result("a1_0", 80_000, false),
+        result("a1_1", 80_000, false),
+    ];
+    for i in 2..12 {
+        lines.push(req(
+            "s1",
+            &format!("a{}", i),
+            30 - i,
+            70_000 + i,
+            1_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ));
+    }
+    let r = detect(&env, &app, &lines, "tool-output").expect("tool-output");
+    assert_eq!(i_of(&r, "metric"), 1);
+    assert!(str_of(&r, "evidence").contains("Bash"));
+    assert!(f_of(&r, "impact") > 0.0);
+    assert!(!r["tools"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_nothing_to_say_when_outputs_are_small() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let lines = vec![
+        req(
+            "s1",
+            "a1",
+            30,
+            50_000,
+            1_000,
+            "claude-opus-5-5",
+            &tools_list(&["Bash"]),
+            false,
+            None,
+        ),
+        result("a1_0", 3_000, false),
+        req(
+            "s1",
+            "a2",
+            29,
+            51_000,
+            1_000,
+            "claude-opus-5-5",
+            &[],
+            false,
+            None,
+        ),
+    ];
+    env.write("a.jsonl", &lines);
+    ingest(&app).unwrap();
+    let r = data_all(&app, 30);
+    assert!(rec_by_id(&r, "tool-output").is_none());
+    assert!(rec_by_id(&r, "cache-miss").is_none());
+}
+
+#[test]
+fn test_five_minute_cache_rebuilt_after_short_pauses_suggests_one_hour() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut rows = Vec::new();
+    for s in 0..3 {
+        for i in 0..5 {
+            rows.push(req(
+                &format!("s{}", s),
+                &format!("s{}_{}", s, i),
+                200 - 20 * i,
+                300_000 + i,
+                if i > 0 { 300_000 } else { 2_000 },
+                "claude-opus-5-5",
+                &[],
+                false,
+                None,
+            ));
+        }
+    }
+    let r = detect(&env, &app, &rows, "ttl-1h").expect("ttl-1h");
+    assert_eq!(
+        (
+            str_of(&r, "status"),
+            i_of(r["sample"].as_object().unwrap(), "sessions")
+        ),
+        ("todo".to_string(), 3)
+    );
+    assert!(f_of(&r, "impact") > 0.0);
+    assert_eq!(
+        tokenometro::settings::apply_items("ttl-1h").unwrap(),
+        vec![("promptCacheTtl", val_s("1h"))]
+    );
+}
+
+#[test]
+fn test_one_hour_cache_without_pauses_suggests_five_minutes() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let rows: Vec<String> = (0..20)
+        .map(|i| {
+            req(
+                "s1",
+                &format!("a{}", i),
+                100 - i,
+                100_000 + 1_000 * i,
+                20_000,
+                "claude-opus-5-5",
+                &[],
+                true,
+                None,
+            )
+        })
+        .collect();
+    env.write("a.jsonl", &rows);
+    ingest(&app).unwrap();
+    let r = rec_for(&app, "ttl-5m").expect("ttl-5m");
+    assert_eq!(r["status"], "todo");
+    assert!(str_of(&r, "evidence").contains("1-hour"));
+    assert!(rec_for(&app, "ttl-1h").is_none());
+}
+
+#[test]
+fn test_one_hour_cache_that_pays_off_says_nothing() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut rows = Vec::new();
+    for s in 0..3 {
+        for i in 0..5 {
+            rows.push(req(
+                &format!("s{}", s),
+                &format!("s{}_{}", s, i),
+                200 - 20 * i,
+                300_000 + i,
+                2_000,
+                "claude-opus-5-5",
+                &[],
+                true,
+                None,
+            ));
+        }
+    }
+    env.write("a.jsonl", &rows);
+    ingest(&app).unwrap();
+    assert!(rec_for(&app, "ttl-5m").is_none());
+    assert!(rec_for(&app, "ttl-1h").is_none());
+}
+
+#[test]
+fn test_runs_of_three_failures_of_the_same_tool_are_counted() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut rows = Vec::new();
+    for i in 0..4 {
+        rows.push(req(
+            "s1",
+            &format!("a{}", i),
+            30 - i,
+            50_000,
+            1_000,
+            "claude-opus-5-5",
+            &tools_list(&["Bash"]),
+            false,
+            None,
+        ));
+        rows.push(result(&format!("a{}_0", i), 100, true));
+    }
+    rows.push(req(
+        "s1",
+        "b0",
+        20,
+        50_000,
+        1_000,
+        "claude-opus-5-5",
+        &tools_list(&["Bash"]),
+        false,
+        None,
+    ));
+    rows.push(result("b0_0", 100, false));
+    for i in 0..2 {
+        rows.push(req(
+            "s2",
+            &format!("c{}", i),
+            30 - i,
+            50_000,
+            1_000,
+            "claude-opus-5-5",
+            &tools_list(&["Read"]),
+            false,
+            None,
+        ));
+        rows.push(result(&format!("c{}_0", i), 100, true));
+    }
+    let r = detect(&env, &app, &rows, "error-loops").expect("error-loops");
+    assert_eq!(i_of(&r, "metric"), 1);
+    assert_eq!(r["sample"], json!({"sessions": 1, "days": 1}));
+    assert!(str_of(&r, "evidence").contains("Bash: 1 (4 tries"));
+    assert!(!str_of(&r, "evidence").contains("Read"));
+}
+
+#[test]
+fn test_heavy_global_claude_md_is_flagged_and_light_one_is_not() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let ctx = Ctx::new();
+    let mut fx = obj! {
+        "parts" => Value::Array(vec![obj!{"k" => val_s("claude_md"), "tokens" => val_i(6_000)}]),
+        "base" => val_i(30_000), "cost" => val_f(30.0), "sessions" => val_i(10)
+    }
+    .as_object()
+    .unwrap()
+    .clone();
+    let r = recs::claude_md_rec(&ctx, &app, &fx).expect("claude-md");
+    assert!((f_of(&r, "impact") - 30.0 * 4_000.0 / 30_000.0 * 0.5).abs() < 1e-9);
+    assert_eq!(i_of(&r, "metric"), 6_000);
+    fx["parts"] = Value::Array(vec![
+        obj! {"k" => val_s("claude_md"), "tokens" => val_i(2_000)},
+    ]);
+    assert!(recs::claude_md_rec(&ctx, &app, &fx).is_none());
+    let _ = CTX_LIMIT;
+}

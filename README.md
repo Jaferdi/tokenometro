@@ -2,12 +2,12 @@
 
 <p align="center">
   <b>See what your Claude Code sessions cost, where the tokens go, and what to change to spend less.</b><br>
-  One Python file · no dependencies · your data stays on your machine · English &amp; Spanish · light &amp; dark
+  One executable · no dependencies · your data stays on your machine · English &amp; Spanish · light &amp; dark
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-3B55CF"></a>
-  <img alt="Python 3.8+" src="https://img.shields.io/badge/python-3.8%2B-0A7A67">
+  <img alt="Rust" src="https://img.shields.io/badge/built%20with-Rust-0A7A67">
   <img alt="No dependencies" src="https://img.shields.io/badge/dependencies-none-8A5C00">
   <img alt="Linux, macOS, WSL and Windows" src="https://img.shields.io/badge/runs%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20WSL%20%C2%B7%20Windows-6D49D6">
   <br><a href="README.es.md">Leer en español</a>
@@ -17,15 +17,6 @@
   <img alt="Tokenometro: today's spend rolling up, open sessions with their context size, plan usage and session details" src="docs/demo.gif" width="880">
 </p>
 
-## Try it in 10 seconds
-
-```bash
-git clone https://github.com/Jaferdi/tokenometro.git && cd tokenometro
-python3 demo.py        # opens http://127.0.0.1:7879 with a month of made-up sessions
-```
-
-The demo runs in a temporary folder with invented data: it doesn't read your logs, doesn't touch `~/.claude` and deletes everything when you press Ctrl+C. When you like it, [install it](#install).
-
 ## What you get
 
 | | |
@@ -33,8 +24,9 @@ The demo runs in a temporary folder with invented data: it doesn't read your log
 | **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
 | **Your plan** | % of the 5-hour window and of the week, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. |
 | **Recommended improvements** | Cards built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
+| **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
 | **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. |
-| **By branch / task** | Cost per git branch. If the branch name carries a ticket (`feature/7067`, `fix/ABC-123`), all the repos you touched for it add up into one task; if not, you still get cost per branch. |
+| **By branch / task** | Cost per git branch. If the branch name carries a ticket (`feature/7067`, `fix/ABC-123`), all the repos you touched for it add up into one task; if not, you still get cost per branch. Sessions opened in a folder that holds several repos take the branch from the git commands they ran (`switch`, `checkout -b`, `push`). |
 | **Month pace** | Under today's spend: this month so far, where it ends at the pace of the last 7 days, and last month. A chip warns about an unusual day (over twice your median day and your 90th percentile) and names the session behind it. |
 | **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, your CLAUDE.md, memory and skills. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used. |
 | **Weekly summary** | Every Monday a Markdown file in `~/.claude/reports/` with last week's spend against the week before, top sessions and tasks, fixed cost and recommendations that changed. |
@@ -58,51 +50,41 @@ The demo runs in a temporary folder with invented data: it doesn't read your log
   </tr>
 </table>
 
-The top bar picks period, client, currency (€ or $), language (English or Spanish) and theme. Click a session for its details.
+The top bar picks period, client, currency (€ or $), language (English or Spanish) and theme. Changing the language also changes the currency (Spanish shows €, English shows $); you can still pick the other one by hand. Click a session for its details.
 
 > Not affiliated with Anthropic. Claude and Claude Code are trademarks of Anthropic.
 
 ## Install
 
-Needs Python 3.8 or later and nothing else. Linux, macOS, WSL or Windows.
+Needs nothing else: it is a single executable (no Python, no Node). Linux (x86_64, aarch64), macOS (Intel, Apple Silicon) and Windows (x86_64).
 
-**As a Claude Code plugin** (any OS), inside Claude Code:
-
-```
-/plugin marketplace add Jaferdi/tokenometro
-/plugin install tokenometro@tokenometro
-```
-
-The plugin starts the dashboard with every session and keeps its code up to date in the data folder. Plugins can't set the statusLine, so to see plan usage % add it yourself (see [Plan usage](#plan-usage-5-hours-and-week)).
-
-**With the installer**:
+1. Download the archive for your system from the [latest release](https://github.com/Jaferdi/tokenometro/releases/latest) and check it against `SHA256SUMS`.
+2. Unpack it and run, from the unpacked folder:
 
 ```bash
-git clone https://github.com/Jaferdi/tokenometro.git && cd tokenometro
-python3 install.py               # installs, registers auto-start and launches it (on Windows: py install.py)
-python3 install.py --statusline  # also uses statusline.py to see plan usage %
+./tokenometro install               # installs the hook and launches it (on Windows: .\tokenometro.exe install)
+./tokenometro install --statusline  # also shows plan usage % in the statusLine
 ```
 
-`bash install.sh` still works and does the same. The installer:
+To try it first without installing anything, `./tokenometro demo` opens the dashboard with a year of made-up sessions. It does not read or change your data, and it deletes everything when you stop it with Ctrl+C.
 
-1. Copies the files to `~/.local/share/tokenometro` (on Windows, `%LOCALAPPDATA%\tokenometro`).
+The installer:
+
+1. Copies the executable and `prices.json` to `~/.local/share/tokenometro` (on Windows, `%LOCALAPPDATA%\tokenometro`).
 2. Adds a `SessionStart` hook to `~/.claude/settings.json` that starts the dashboard when you open Claude Code. It backs up the file first: `settings.json.bak-tokenometro-<date>`.
 3. Reads your history (the first run takes a while) and starts the server at http://127.0.0.1:7878.
 
-**With pipx**:
+The `tokenometro` command also does `open`, `restart`, `report`, `digest` and `uninstall` (`tokenometro help`).
 
-```bash
-pipx install git+https://github.com/Jaferdi/tokenometro
-tokenometro install              # same as install.py; add --statusline for plan usage %
-```
+**On Windows you can double-click `tokenometro.exe`**: it does the same as `install` (without `--statusline`), opens the dashboard in your browser and closes its own console. It only stays open if something fails.
 
-The `tokenometro` command also does `open`, `restart`, `report`, `digest`, `demo` and `uninstall` (`tokenometro help`).
+**Coming from the Python version** (git clone, pipx or plugin): download the executable and run `tokenometro install`. It replaces the old hooks without duplicating them, stops the running Python server if it finds it on the port and reuses your `usage.db`. Then remove the old copy (`pipx uninstall tokenometro` or `/plugin uninstall tokenometro@tokenometro`).
 
-**Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release, with the command for the way you installed it: `claude plugin update tokenometro@tokenometro`, `git pull && python3 install.py` or `pipx upgrade tokenometro && tokenometro install`. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
+**Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or open it with right click → Open. You can always check the download against `SHA256SUMS`.
 
-If you had the earlier version in `~/.local/share/claude-tokens`, it copies your data and settings and swaps the hook.
+**Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
 
-To remove it: `python3 ~/.local/share/tokenometro/install.py --uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
+To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
 
 ## Privacy
 
@@ -126,12 +108,18 @@ Each card comes from a rule that crosses your data for the period with your actu
 - **Impact**: rough amount for the period and how it was calculated.
 - **Metric and history**: every hour a daily snapshot of all cards is saved (`recs_hist`). That feeds the squares for the last 14 days, "to do since…" or "good since…", and the trend versus 7 days ago. If a card changes while the dashboard is open, it flashes.
 - **Before / after**: some rules compare against the cut-off date. Until there are 7 days since the cut-off the card shows "Under observation", because with fewer days the kind of task weighs more than the change.
+- **Pauses**: the long-pauses card compares what share of your spend goes to pauses, not dollars per week (dollars mislead when total spend changes a lot). With the hook in place it counts as working a week later if pauses weigh less than half of what they weighed before, or under 1 % of your spend.
 - **With what**: existing tools or settings that are worth it to fix it.
 - **Apply**: when the fix is a single setting (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`), the card has an *Apply* button. It saves a dated backup of `~/.claude/settings.json`, changes only that key and, from the next day on, shows the card's metric before and after. *Undo* puts back the previous value, unless you changed it by hand since.
+- **Benchmark**: automatic for every applied card (it left *pending*, by hand or with *Apply*). It compares the card's impact (the money it says is being wasted) in the 14 days before the change against the days since, using the daily snapshots; the change day is the day it was applied or the first day it stopped being pending. Lower is better: after 7 days it reads *working* (down 25 % or more), *no clear change* or *not improving*; before that, *measuring*. The line appears on the card, in the improvements file and in the weekly digest. Nothing to check by hand.
+- **Estimated savings**: the *Period summary* adds up what the changes applied from the dashboard have saved. For each one the benchmark says is working, it is a seventh of the weekly drop times the days since the change, whatever period or client is picked. Changes still being measured add nothing, and the ones that made things worse are listed but not subtracted.
+- **Autopilot (optional, off by default)**: turn it on with the switch in the *Recommended improvements* card, or `TOKENOMETRO_AUTO_APPLY=1` as the default until the switch is touched. It applies by itself the one-click fixes (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`) once they pass the *Under study* filter, one at a time: nothing new while something was applied in the last 7 days. The benchmark decides: what improves is kept; what does not (*no clear change* or *not improving*) is undone and not tried again. Undoing one by hand is respected. Turn it off at any time; what it already applied stays until you undo it.
 - **Only what holds up**: a finding is recommended once it shows up on 3 of the last 7 days and saves enough for *your* spend (1% of it a week, between 0.25 and 2 USD). Until then it waits under *Under study*, saying what it is missing. *Not for me* hides a card until its cost doubles; *Restore* brings it back.
 - **Prompt**: the text to ask Claude to do it is saved to `~/.claude/reports/improvements-YYYY-MM-DD.md` (`mejoras-…` in Spanish) and copied with "Copy prompt".
 
-Current rules: oversized context and compactions, resuming sessions after long pauses (rewrites the cache), subagents running on Opus, reading huge files, showing context in the status line (only if you don't already have a statusLine or a plugin showing it), model output (only above 25% of cost), cost-effective model, MCP servers loaded but barely used, the cache rebuilt without a pause (by cause: model switch, context trimmed near the limit, or no visible cause) huge tool outputs carried turn after turn, whether the 5-minute or the 1-hour cache pays off for how you pause (simulated on your own requests, can be applied with one click), a tool failing three or more times in a row, and a global CLAUDE.md that is too heavy for something read on every turn.
+Current rules: oversized context and compactions, resuming sessions after long pauses (rewrites the cache), subagents running on Opus, reading huge files, showing context in the status line (only if you don't already have a statusLine or a plugin showing it), model output (only above 25% of cost), cost-effective model, MCP servers loaded but barely used, the cache rebuilt without a pause (by cause: model switch, context trimmed near the limit, or no visible cause) huge tool outputs carried turn after turn, whether the 5-minute or the 1-hour cache pays off for how you pause (simulated on your own requests, can be applied with one click), a tool failing three or more times in a row, a global CLAUDE.md that is too heavy for something read on every turn, and the same big file read again in one session.
+
+Plus a **dynamic scan**, not a fixed rule: slices of your own data (project, branch, client) whose cost per main turn stands out against the rest become cards, saying which cost component (cache writes, cache reads, output, uncached input) explains the gap and carrying the usual benchmark (last 7 days against the 21 before). Which slices show up depends on your data and changes as it changes; the card id is stable per slice, so the study filter, the history and *Not for me* work as with any other card.
 
 Limits: these are heuristics over your logs. They can't tell whether a session really needed more context or a bigger model; they tell you where to look.
 
@@ -153,13 +141,13 @@ Edits to documentation (`.md`, `.json`, `.yaml`…) don't count as code. The sav
 Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-hour or weekly limits, so this card just shows what was spent. The % is not in the logs. Claude Code receives it from Anthropic and only passes it to the statusLine and to plugins. Tokenometro reads it from:
 
 1. **The sub-meter plugin**, if you have it: it saves its last reading in `~/.claude/plugins/store/sub-meter_*.json`.
-2. **`statusline.py`**, included here: it reads the JSON Claude Code sends to the statusLine (`rate_limits`) and saves it to `~/.local/share/tokenometro/plan.json`. Enable it with `install.py --statusline`, or by hand in `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "python3 \"$HOME/.local/share/tokenometro/statusline.py\""}`. If you already have a statusLine, chain it:
+2. **`tokenometro statusline`**, included here: it reads the JSON Claude Code sends to the statusLine (`rate_limits`) and saves it to `~/.local/share/tokenometro/plan.json`. Enable it with `tokenometro install --statusline`, or by hand in `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}`. If you already have a statusLine, chain it:
 
    ```
-   python3 "$HOME/.local/share/tokenometro/statusline.py" --tee | <your current command>
+   "$HOME/.local/share/tokenometro/tokenometro" statusline --tee | <your current command>
    ```
 
-On its own, `statusline.py` prints `5h 46%  week 20%`, and adds `· runs out 16:40` when, at the pace since the window opened, you would hit 100% before it resets (`TOKENOMETRO_LANG=es` prints it in Spanish).
+On its own, `tokenometro statusline` prints `5h 46%  week 20%`, and adds `· runs out 16:40` when, at the pace since the window opened, you would hit 100% before it resets (`TOKENOMETRO_LANG=es` prints it in Spanish).
 
 It uses whichever reading is newer. With neither, the dashboard only shows what was spent in the last 5 hours and 7 days.
 
@@ -176,11 +164,17 @@ Groups sessions by client based on the folder you worked in (the first matching 
 - `clients`: name → list of path fragments.
 - `cut` (optional): YYYY-MM-DD date of the change you want to measure in "Before / after". Defaults to 7 days ago.
 
-The Spanish names from earlier versions (`clientes.json`, `clientes`, `corte`) still work.
-
 ### `prices.json`
 
 Price per million tokens in dollars (official API rates) for current and previous models (Fable, Mythos, Opus, Sonnet and Haiku): input, output, cache read, and cache write at 5 minutes and 1 hour. The name is matched inside the model id and the longest match wins, so `claude-opus-5` isn't confused with `claude-opus-5-5`, and Bedrock or Vertex prefixes work. `_default` applies to models not in the list. Review it when Anthropic changes prices or releases models.
+
+`prices.json` belongs to Tokenometro and is replaced on every update, so new models and price changes reach you. Put your own prices in `prices.local.json`, next to it: it always wins, field by field, so give only what differs:
+
+```json
+{"claude-opus-5-5": {"input": 4.5}, "_currency": {"eur_per_usd": 0.95}}
+```
+
+When you update from a version without `prices.local.json`, whatever you had changed in `prices.json` is moved there by itself.
 
 `_currency` controls euros:
 
@@ -188,7 +182,7 @@ Price per million tokens in dollars (official API rates) for current and previou
 "_currency": {"default": "USD", "eur_per_usd": 0.91, "date": "2026-11-19"}
 ```
 
-Update the rate by hand: Tokenometro does not fetch exchange rates. If your `prices.json` comes from an earlier version without this block, the dashboard only offers dollars; copy it from the repo.
+Update the rate by hand, in `prices.local.json`: Tokenometro does not fetch exchange rates.
 
 ### Environment variables
 
@@ -203,16 +197,13 @@ Update the rate by hand: Tokenometro does not fetch exchange rates. If your `pri
 | `TOKENOMETRO_PRICE_REFRESH` | `0` to never take a missing model's price from LiteLLM | `1` |
 | `TOKENOMETRO_NO_START` | `1` so the installer doesn't start it | |
 
-The old `CLAUDE_TOKENS_*` names still work.
-
 ## Command line
 
 ```bash
-python3 ~/.local/share/tokenometro/tracker.py            # server (what the hook runs)
-python3 ~/.local/share/tokenometro/tracker.py ingest     # read new logs and print a summary
-python3 ~/.local/share/tokenometro/tracker.py backfill   # fill in tool data for old history (once)
-python3 ~/.local/share/tokenometro/tracker.py report 2026-11 --by client --cur EUR   # monthly CSV to stdout
-python3 ~/.local/share/tokenometro/tracker.py digest 2026-11-17   # weekly summary of the week holding that day
+tokenometro serve      # server (what the hook runs)
+tokenometro ingest     # read new logs and print a summary
+tokenometro report 2026-11 --by client --cur EUR   # monthly CSV to stdout
+tokenometro digest 2026-11-17   # weekly summary of the week holding that day
 ```
 
 `report` takes `[YYYY-MM]` (this month by default), `--by session|client`, `--client NAME`, `--cur USD|EUR` and `--json` (the same rows as JSON, for scripts). The same CSV is in the dashboard, in the *By client* card. `digest` prints the Markdown summary of a week (Monday to Sunday; last week by default), or JSON with `--json`. The server also writes last week's one by itself, once, as `~/.claude/reports/tokenometro-week-YYYY-Www.md` (`tokenometro-semana-…` in Spanish).
@@ -220,30 +211,26 @@ python3 ~/.local/share/tokenometro/tracker.py digest 2026-11-17   # weekly summa
 Restart the server (it only stops it if it is Tokenometro):
 
 ```bash
-python3 ~/.local/share/tokenometro/start.py --restart
+tokenometro restart
 ```
 
 ## Troubleshooting
 
-- **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `python3 ~/.local/share/tokenometro/start.py`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
-- **"Your plan" is missing.** It needs a reading of plan usage: enable `statusline.py` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
-- **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.json` and restart.
+- **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `tokenometro start`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
+- **"Your plan" is missing.** It needs a reading of plan usage: enable `tokenometro statusline` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
+- **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.local.json` and restart.
+- **"N file(s) could not be ingested" / `ingest error:` in `tracker.log`.** The database rejected a transcript; the panel shows a red notice with the first file and the error. Nothing is lost: those files are retried on every refresh and their data is missing from the dashboard until it works. The usual cause is a `usage.db` written by another version of Tokenometro: update to the newest version, or delete `usage.db` to rebuild it from your logs.
 - **The numbers don't match my bill.** On a subscription you pay the plan, not these amounts; on the API, see [what "$ eq." means](#what--eq-means).
-- **I edited `clients.json` or `prices.json` and nothing changed.** Restart: `python3 ~/.local/share/tokenometro/start.py --restart`.
+- **I edited `clients.json` or `prices.local.json` and nothing changed.** Restart: `tokenometro restart`.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `tracker.py` | Reader, database, rules and dashboard (HTML included) |
-| `start.py` | Starts it in the background unless it's already running (`start.sh` calls it) |
-| `statusline.py` | Optional statusLine that records plan usage |
-| `install.py` | Install, update and uninstall (`install.sh` calls it) |
-| `.claude-plugin/`, `hooks/` | Claude Code plugin |
-| `demo.py` | Try it with made-up data, without installing anything |
-| `cli.py`, `pyproject.toml` | The `tokenometro` command when installed with pipx |
+| `tokenometro` | The executable: reader, database, rules, dashboard, hook and statusLine |
+| `prices.json` | Prices per model (`prices.local.json` overrides them) |
 | `usage.db` | Data (rebuilt from the logs if you delete it) |
-| `plan.json` | Last plan reading from `statusline.py` |
+| `plan.json` | Last plan reading from `tokenometro statusline` |
 | `tracker.log` | Server log |
 
 ## License

@@ -1,0 +1,957 @@
+//! `tokenometro demo`: the dashboard with a year of made-up sessions. Everything lives in a temporary
+//! folder with a fake home, and a child process serves it, so neither ~/.claude nor the real database
+//! is touched.
+use crate::config::{App, Ctx, ALL};
+use crate::db;
+use crate::db::SqlArg as Sql;
+use crate::paths;
+use crate::timeutil::{add_days, today_local};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+use std::thread::sleep;
+use std::time::Duration as Wait;
+
+pub const SEED: u64 = 7;
+const DAYS: i64 = 365;
+/// The last days are busy; the older ones only feed the views that look back a year.
+const BUSY_DAYS: i64 = 30;
+const COMPACT_AT: i64 = 300_000;
+/// The compaction limit is the recommendation the demo already applied, so there are savings to show.
+const APPLIED: &str = "ctx";
+const APPLIED_DAYS: i64 = 20;
+/// What it wasted every 7 days before that, in dollars.
+const WASTED_BEFORE: f64 = 6.0;
+const COMPACTIONS_BEFORE: f64 = 2.0;
+const PREFIX: &str = "tokenometro-demo-";
+/// Command the child runs. It is not in the help and refuses to run outside a demo.
+pub const CHILD: &str = "demo-serve";
+
+const OPUS: &str = "claude-opus-5-5";
+const SONNET: &str = "claude-sonnet-5-5";
+const HAIKU: &str = "claude-haiku-5-5";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Code,
+    Docs,
+    Chat,
+}
+
+const PROJECTS: [(&str, u64, &str, Kind); 5] = [
+    ("/home/demo/code/acme/checkout-api", 5, OPUS, Kind::Code),
+    ("/home/demo/code/acme/web-store", 4, OPUS, Kind::Code),
+    (
+        "/home/demo/code/blue-harbor/mobile-app",
+        3,
+        SONNET,
+        Kind::Code,
+    ),
+    ("/home/demo/code/blue-harbor/docs", 2, OPUS, Kind::Docs),
+    ("/home/demo/notes", 1, HAIKU, Kind::Chat),
+];
+
+const FILES: [&str; 7] = [
+    "src/orders/service.ts",
+    "src/payments/stripe.ts",
+    "src/cart/totals.ts",
+    "src/auth/oauth.ts",
+    "tests/payments.spec.ts",
+    "src/search/index.ts",
+    "app/screens/Settings.tsx",
+];
+const DOC_FILES: [&str; 2] = ["docs/api.md", "README.md"];
+const COMMANDS: [&str; 8] = [
+    "npm test",
+    "npm run lint",
+    "git status",
+    "git diff --stat",
+    "npm run build",
+    "pytest -q",
+    "docker compose up -d db",
+    "npx tsc --noEmit",
+];
+const PROMPTS: [&str; 7] = [
+    "Let's continue",
+    "Can you check the failing test?",
+    "Now add tests for it",
+    "Why is this slow?",
+    "Ship it",
+    "Explain this function",
+    "Tidy this up",
+];
+const AGENTS: [(&str, &str); 6] = [
+    ("Explore", "Find where orders are created"),
+    ("Explore", "Map the payment flow"),
+    ("general-purpose", "Check test coverage of cart"),
+    ("Plan", "Plan the OAuth migration"),
+    ("Explore", "List endpoints without auth"),
+    ("general-purpose", "Compare caching libraries"),
+];
+
+impl Kind {
+    fn titles(self) -> &'static [&'static str] {
+        match self {
+            Kind::Code => &[
+                "Fix flaky payment tests",
+                "Add refund endpoint",
+                "Migrate auth to OAuth",
+                "Speed up product search",
+                "Cart totals rounding bug",
+                "Refactor order service",
+                "Dark mode for settings",
+                "Upgrade framework",
+                "Push notifications",
+                "Offline cache for catalogue",
+                "Rate limiting middleware",
+                "CSV export of orders",
+            ],
+            Kind::Docs => &[
+                "Write API reference",
+                "Release notes 2.4",
+                "Onboarding guide",
+                "Review README",
+            ],
+            Kind::Chat => &[
+                "Plan the week",
+                "Summarise meeting notes",
+                "Compare hosting options",
+            ],
+        }
+    }
+
+    fn branches(self) -> &'static [&'static str] {
+        match self {
+            Kind::Code => &[
+                "feature/PAY-142-refunds",
+                "feature/PAY-157-oauth",
+                "fix/1287-cart-rounding",
+                "feature/search-speed",
+                "main",
+                "feature/PAY-160-rate-limit",
+            ],
+            Kind::Docs => &["docs/release-2.4", "main"],
+            Kind::Chat => &[],
+        }
+    }
+
+    fn tools(self) -> &'static [&'static str] {
+        match self {
+            Kind::Code => &["Read", "Read", "Edit", "Bash", "Bash", "Grep"],
+            Kind::Docs => &["Read", "Edit", "Grep", "WebSearch"],
+            Kind::Chat => &[],
+        }
+    }
+}
+
+/// xorshift64: the same seed gives the same year on every system.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Both ends included.
+    fn int(&mut self, a: i64, b: i64) -> i64 {
+        a + ((self.next() >> 16) % (b - a + 1) as u64) as i64
+    }
+
+    fn chance(&mut self, percent: i64) -> bool {
+        self.int(0, 99) < percent
+    }
+
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.int(0, of.len() as i64 - 1) as usize]
+    }
+
+    fn sid(&mut self) -> String {
+        let (a, b) = (self.next(), self.next());
+        format!(
+            "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+            a >> 32,
+            (a >> 16) & 0xffff,
+            a & 0xfff,
+            b >> 52,
+            b & 0xffff_ffff_ffff
+        )
+    }
+}
+
+fn iso(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+#[derive(Default)]
+struct Options {
+    title: Option<&'static str>,
+    pause_at: Option<i64>,
+    subagent: Option<&'static str>,
+    huge_read: bool,
+}
+
+/// Lines with their time, so what would fall in the future can be left out.
+type Lines = Vec<(DateTime<Utc>, Value)>;
+
+struct Session<'a> {
+    rnd: &'a mut Rng,
+    sid: String,
+    cwd: &'static str,
+    model: &'static str,
+    kind: Kind,
+    branch: Option<&'static str>,
+    t: DateTime<Utc>,
+    turns: i64,
+    ctx: i64,
+    n: u32,
+    /// Longest tool result written to disk: a year of full-size ones would make the start slow.
+    text_cap: i64,
+}
+
+impl<'a> Session<'a> {
+    fn new(
+        rnd: &'a mut Rng,
+        cwd: &'static str,
+        model: &'static str,
+        kind: Kind,
+        t: DateTime<Utc>,
+        turns: i64,
+    ) -> Self {
+        let sid = rnd.sid();
+        let branch = match kind.branches() {
+            [] => None,
+            b => Some(rnd.pick(b)),
+        };
+        Session {
+            rnd,
+            sid,
+            cwd,
+            model,
+            kind,
+            branch,
+            t,
+            turns,
+            ctx: 18_000,
+            n: 0,
+            text_cap: i64::MAX,
+        }
+    }
+
+    fn id(&mut self, prefix: &str) -> String {
+        self.n += 1;
+        format!("{}_{}{:05}", prefix, &self.sid[..8], self.n)
+    }
+
+    fn tick(&mut self, a: i64, b: i64) {
+        self.t += Duration::seconds(self.rnd.int(a, b));
+    }
+
+    /// The api-request-shape record Claude Code logs: system prompt and tool definitions, no conversation.
+    fn shape(&mut self) -> Value {
+        let tool = |name: String, size: usize| json!({"name": name, "description": "x".repeat(size), "input_schema": {"type": "object"}});
+        let mut tools: Vec<Value> = [
+            "Bash", "Read", "Edit", "Write", "Grep", "Glob", "Agent", "WebFetch",
+        ]
+        .iter()
+        .map(|n| tool(n.to_string(), 4_000))
+        .collect();
+        // most sessions load a docs MCP server they rarely use
+        if self.rnd.chance(70) {
+            tools.extend(
+                ["search", "fetch", "list", "outline"]
+                    .iter()
+                    .map(|n| tool(format!("mcp__docs-search__{}", n), 3_500)),
+            );
+        }
+        for n in ["events", "create"] {
+            let mut t = tool(format!("mcp__calendar__{}", n), 50);
+            t["defer_loading"] = json!(true);
+            tools.push(t);
+        }
+        json!({"type": "api-request-shape", "sessionId": self.sid, "timestamp": iso(self.t), "version": "2.1.0",
+               "shapeHash": &self.sid[..12],
+               "shape": {"system": [{"type": "text", "text": "x".repeat(9_000)}], "tools": tools}})
+    }
+
+    fn record(&mut self, typ: &str, extra: Value) -> (DateTime<Utc>, Value) {
+        let mut d = json!({"type": typ, "sessionId": self.sid, "cwd": self.cwd, "timestamp": iso(self.t), "uuid": self.id("u")});
+        if let Some(b) = self.branch {
+            d["gitBranch"] = json!(b);
+        }
+        if let (Some(d), Value::Object(extra)) = (d.as_object_mut(), extra) {
+            d.extend(extra);
+        }
+        (self.t, d)
+    }
+
+    fn assistant(
+        &mut self,
+        tools: Vec<Value>,
+        side: Option<(&str, &str)>,
+    ) -> (DateTime<Utc>, Value) {
+        let fresh = self.rnd.int(600, 5_000);
+        let written = self.rnd.int(1_500, 9_000);
+        let content = if tools.is_empty() {
+            json!([{"type": "text", "text": "Done."}])
+        } else {
+            Value::Array(tools)
+        };
+        let mut extra = json!({"message": {
+            "id": self.id("msg"),
+            "model": side.map_or(self.model, |(model, _)| model),
+            "usage": {
+                "input_tokens": self.rnd.int(3, 40),
+                "cache_read_input_tokens": self.ctx,
+                "cache_creation_input_tokens": written,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": written},
+                "output_tokens": self.rnd.int(250, 2_400),
+            },
+            "content": content,
+        }});
+        if let Some((_, agent)) = side {
+            extra["isSidechain"] = json!(true);
+            extra["agentId"] = json!(agent);
+        }
+        self.ctx += fresh + written / 3;
+        self.record("assistant", extra)
+    }
+
+    fn tool_use(&mut self, name: &str, input: Value) -> Value {
+        json!({"type": "tool_use", "id": self.id("toolu"), "name": name, "input": input})
+    }
+
+    fn any_tool(&mut self) -> Value {
+        let name = self.rnd.pick(self.kind.tools());
+        let file = if self.kind == Kind::Docs {
+            self.rnd.pick(&DOC_FILES)
+        } else {
+            self.rnd.pick(&FILES)
+        };
+        let input = match name {
+            "Bash" => json!({"command": self.rnd.pick(&COMMANDS)}),
+            "Grep" => json!({"pattern": "TODO", "path": self.cwd}),
+            "WebSearch" => json!({"query": format!("best practices {}", file)}),
+            _ => json!({"file_path": format!("{}/{}", self.cwd, file)}),
+        };
+        self.tool_use(name, input)
+    }
+
+    /// The session's lines and, if it used a subagent, its id and lines.
+    fn build(&mut self, mut o: Options) -> (Lines, Option<(String, Lines)>) {
+        let title = match o.title {
+            Some(t) => t,
+            None => self.rnd.pick(self.kind.titles()),
+        };
+        let mut out = vec![(
+            self.t,
+            json!({"type": "custom-title", "sessionId": self.sid, "customTitle": title}),
+        )];
+        let shape = self.shape();
+        out.push((self.t, shape));
+        let mut agent = None;
+        for turn in 0..self.turns {
+            if o.pause_at == Some(turn) {
+                // resumed later: the cache has to be written again
+                self.t += Duration::hours(self.rnd.int(3, 9));
+            }
+            let prompt = self.rnd.pick(&PROMPTS);
+            out.push(self.record(
+                "user",
+                json!({"message": {"role": "user", "content": prompt}}),
+            ));
+            self.tick(2, 6);
+            for _ in 0..self.rnd.int(1, 5) {
+                let tool = (self.kind != Kind::Chat).then(|| self.any_tool());
+                out.push(self.assistant(tool.iter().cloned().collect(), None));
+                self.tick(4, 50);
+                if let Some(tool) = tool {
+                    let mut size = self.rnd.int(400, 9_000);
+                    if o.huge_read && tool["name"] == "Read" && turn >= 1 {
+                        size = 240_000;
+                        o.huge_read = false;
+                    }
+                    let failed = tool["name"] == "Bash" && self.rnd.chance(12);
+                    let text = "x".repeat(size.min(self.text_cap) as usize);
+                    out.push(self.record(
+                        "user",
+                        json!({"message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": tool["id"], "is_error": failed,
+                         "content": [{"type": "text", "text": text}]}]}}),
+                    ));
+                    self.ctx += size / 4;
+                    self.tick(1, 20);
+                }
+                if self.ctx > COMPACT_AT {
+                    out.push(self.record(
+                        "system",
+                        json!({"subtype": "compact_boundary", "content": "Conversation compacted"}),
+                    ));
+                    self.ctx = self.rnd.int(25_000, 45_000);
+                }
+            }
+            if let (Some(model), true) = (o.subagent, turn == self.turns / 2) {
+                let aid = format!("a{}", self.sid[..12].replace('-', ""));
+                let mut lines = Vec::new();
+                for _ in 0..self.rnd.int(6, 14) {
+                    let tool =
+                        self.tool_use("Grep", json!({"pattern": "export", "path": self.cwd}));
+                    lines.push(self.assistant(vec![tool], Some((model, &aid))));
+                    self.tick(2, 12);
+                }
+                agent = Some((aid, lines));
+            }
+            self.tick(30, 240);
+        }
+        (out, agent)
+    }
+}
+
+fn write_lines(path: &Path, lines: &Lines, until: DateTime<Utc>) -> std::io::Result<()> {
+    let mut f = BufWriter::new(fs::File::create(path)?);
+    for (_, line) in lines.iter().filter(|(t, _)| *t <= until) {
+        serde_json::to_writer(&mut f, line)?;
+        f.write_all(b"\n")?;
+    }
+    f.flush()
+}
+
+/// Writes a year of made-up sessions under `home` the way Claude Code would, and returns how many.
+/// Same seed and same `now`, same files.
+pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<usize> {
+    // xorshift gets stuck at 0
+    let mut rnd = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+    let root = home.join(".claude").join("projects");
+    // nothing may look as if it happened after opening the demo
+    let until = now - Duration::minutes(2);
+    let mut total = 0;
+
+    let mut save = |s: &mut Session, o: Options| -> std::io::Result<()> {
+        let (lines, agent) = s.build(o);
+        let dir = root.join(s.cwd.replace('/', "-"));
+        fs::create_dir_all(&dir)?;
+        write_lines(&dir.join(format!("{}.jsonl", s.sid)), &lines, until)?;
+        if let Some((aid, lines)) = agent.filter(|(_, l)| l[0].0 <= until) {
+            let dir = dir.join(&s.sid).join("subagents");
+            fs::create_dir_all(&dir)?;
+            write_lines(&dir.join(format!("agent-{}.jsonl", aid)), &lines, until)?;
+            let (kind, description) = s.rnd.pick(&AGENTS);
+            fs::write(
+                dir.join(format!("agent-{}.meta.json", aid)),
+                json!({"agentType": kind, "description": description}).to_string(),
+            )?;
+        }
+        total += 1;
+        Ok(())
+    };
+
+    for ago in (0..DAYS).rev() {
+        let day = now - Duration::days(ago);
+        let light = ago > BUSY_DAYS;
+        let weekend = day.weekday().num_days_from_monday() >= 5;
+        let empty = match (weekend, light) {
+            (true, _) => 70,
+            (false, true) => 25,
+            (false, false) => 0,
+        };
+        let sessions = if rnd.chance(empty) {
+            0
+        } else if light {
+            rnd.int(1, 3)
+        } else {
+            rnd.int(2, 6)
+        };
+        for _ in 0..sessions {
+            let mut at = rnd.int(1, PROJECTS.iter().map(|p| p.1 as i64).sum());
+            let (cwd, _, mut model, kind) = *PROJECTS
+                .iter()
+                .find(|p| {
+                    at -= p.1 as i64;
+                    at <= 0
+                })
+                .unwrap_or(&PROJECTS[0]);
+            if kind == Kind::Code && model == OPUS && rnd.chance(25) {
+                model = SONNET;
+            }
+            let (hour, minute) = (rnd.int(8, 18) as u32, rnd.int(0, 59) as u32);
+            let mut start = day
+                .with_hour(hour)
+                .and_then(|d| d.with_minute(minute))
+                .unwrap_or(day);
+            if start > now - Duration::minutes(50) {
+                start = now - Duration::minutes(rnd.int(50, 240));
+            }
+            let mut turns = match kind {
+                Kind::Code => rnd.int(6, 28),
+                Kind::Docs => rnd.int(4, 12),
+                Kind::Chat => rnd.int(2, 6),
+            };
+            if light {
+                turns = (turns / 2).max(2);
+            }
+            let o = Options {
+                title: None,
+                pause_at: (turns > 4 && rnd.chance(20)).then(|| rnd.int(2, turns - 1)),
+                subagent: rnd.chance(35).then(|| rnd.pick(&[OPUS, SONNET, HAIKU])),
+                huge_read: !light && rnd.chance(10),
+            };
+            let mut s = Session::new(&mut rnd, cwd, model, kind, start, turns);
+            if light {
+                s.text_cap = 200;
+            }
+            save(&mut s, o)?;
+        }
+    }
+    // two sessions still open, so "Right now" has something to show
+    for (cwd, model, ago, title) in [
+        (PROJECTS[0].0, OPUS, 95, "Add refund endpoint"),
+        (PROJECTS[2].0, SONNET, 40, "Offline cache for catalogue"),
+    ] {
+        let start = now - Duration::minutes(ago);
+        let mut s = Session::new(&mut rnd, cwd, model, Kind::Code, start, 40);
+        save(
+            &mut s,
+            Options {
+                title: Some(title),
+                ..Options::default()
+            },
+        )?;
+    }
+    Ok(total)
+}
+
+/// The demo's folder. Dropping it deletes it, whatever the way out.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Result<Folder, String> {
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| e.to_string())?;
+        let path = std::env::temp_dir().join(format!("{}{:016x}", PREFIX, u64::from_le_bytes(id)));
+        fs::create_dir(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        Ok(Folder(path))
+    }
+
+    fn home(&self) -> PathBuf {
+        self.0.join("home")
+    }
+
+    fn app(&self) -> PathBuf {
+        self.0.join("app")
+    }
+
+    /// Tells `remove_stale` that this demo is still running.
+    fn mark_alive(&self) {
+        let _ = fs::write(self.0.join("alive"), b"");
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // Windows may take a moment to let go of the files of a process that has just ended
+        for _ in 0..30 {
+            match fs::remove_dir_all(&self.0) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => sleep(Wait::from_millis(100)),
+                _ => return,
+            }
+        }
+        eprintln!("Could not delete {}", self.0.display());
+    }
+}
+
+/// Folders left behind by a demo that was killed or lost its power, with no sign of life for a day.
+fn remove_stale(temp: &Path) {
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(PREFIX) {
+            continue;
+        }
+        let seen = fs::metadata(e.path().join("alive"))
+            .or_else(|_| e.metadata())
+            .and_then(|m| m.modified());
+        let old = seen
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d > Wait::from_secs(24 * 3600));
+        if old {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+fn fill(folder: &Folder, prices: &str, now: DateTime<Utc>) -> std::io::Result<usize> {
+    let (home, app) = (folder.home(), folder.app());
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(&app)?;
+    fs::copy(prices, app.join("prices.json"))?;
+    fs::write(
+        home.join(".claude").join("settings.json"),
+        json!({"autoCompactWindow": COMPACT_AT}).to_string(),
+    )?;
+    let cut = add_days(today_local(), -10).format("%Y-%m-%d").to_string();
+    fs::write(
+        app.join("clients.json"),
+        json!({"clients": {"acme": ["/code/acme/"], "blue-harbor": ["/code/blue-harbor/"]}, "cut": cut}).to_string(),
+    )?;
+    fs::write(
+        app.join("plan.json"),
+        json!({"at": now.timestamp_millis(), "limits": [
+            {"kind": "five_hour", "percentUsed": 46, "resetsAt": iso(now + Duration::minutes(130))},
+            {"kind": "seven_day", "percentUsed": 61, "resetsAt": iso(now + Duration::hours(53))}]})
+        .to_string(),
+    )?;
+    generate(&home, SEED, now)
+}
+
+struct Args {
+    port: u16,
+    lang: String,
+    currency: String,
+    open: bool,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let (mut port, mut lang, mut currency, mut open) = (7879, "en".to_string(), None, true);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--no-open" {
+            open = false;
+            continue;
+        }
+        let v = it.next().map(String::as_str).unwrap_or("");
+        match (a.as_str(), v) {
+            ("--port", v) => {
+                port = v
+                    .parse()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or("--port needs a number from 1 to 65535")?
+            }
+            ("--lang", "en" | "es") => lang = v.to_string(),
+            ("--lang", _) => return Err("--lang must be en or es".into()),
+            ("--currency", "USD" | "EUR") => currency = Some(v.to_string()),
+            ("--currency", _) => return Err("--currency must be USD or EUR".into()),
+            _ => return Err(format!("Unknown option: {}", a)),
+        }
+    }
+    // same pairing as the language button of the page
+    let currency = currency.unwrap_or_else(|| if lang == "es" { "EUR" } else { "USD" }.to_string());
+    Ok(Args {
+        port,
+        lang,
+        currency,
+        open,
+    })
+}
+
+/// A fake home on every system. CLAUDE_CONFIG_DIR and the WSL variables would lead to the real folders,
+/// and the user's own TOKENOMETRO_* must not reach the demo.
+fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy().to_uppercase();
+        if name == "CLAUDE_CONFIG_DIR"
+            || name.starts_with("WSL_")
+            || name.starts_with("TOKENOMETRO_")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    let home = folder.home();
+    cmd.env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("LOCALAPPDATA", home.join("AppData").join("Local"))
+        .env("TOKENOMETRO_HOME", folder.app())
+        .env("TOKENOMETRO_DEMO", "1")
+        .env("TOKENOMETRO_PORT", a.port.to_string())
+        .env("TOKENOMETRO_LANG", &a.lang)
+        .env("TOKENOMETRO_CURRENCY", &a.currency)
+        .env("TOKENOMETRO_UPDATE_CHECK", "0")
+        .env("TOKENOMETRO_PRICE_REFRESH", "0");
+}
+
+/// Ctrl+C reaches parent and child alike. The parent must outlive it to delete the folder.
+mod interrupt {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    pub static ASKED: AtomicBool = AtomicBool::new(false);
+    #[cfg(windows)]
+    static CLEAN: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(windows)]
+    pub fn catch() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: unsafe extern "system" fn(u32) -> i32,
+                add: i32,
+            ) -> i32;
+        }
+        const CTRL_BREAK_EVENT: u32 = 1;
+        unsafe extern "system" fn handler(event: u32) -> i32 {
+            ASKED.store(true, SeqCst);
+            // closing the window ends the process as soon as this returns, or after about 5 seconds
+            if event > CTRL_BREAK_EVENT {
+                while !CLEAN.load(SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            1
+        }
+        unsafe {
+            SetConsoleCtrlHandler(handler, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn catch() {
+        extern "C" {
+            fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        extern "C" fn handler(_: i32) {
+            ASKED.store(true, SeqCst);
+        }
+        const SIGHUP: i32 = 1;
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        for s in [SIGHUP, SIGINT, SIGTERM] {
+            unsafe {
+                signal(s, handler);
+            }
+        }
+    }
+
+    pub fn asked() -> bool {
+        ASKED.load(SeqCst)
+    }
+
+    pub fn clean() {
+        #[cfg(windows)]
+        CLEAN.store(true, SeqCst);
+    }
+}
+
+/// Closing its stdin asks the child to stop; it is killed only if it does not.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        for _ in 0..20 {
+            if !matches!(self.0.try_wait(), Ok(None)) {
+                return;
+            }
+            sleep(Wait::from_millis(50));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn serve_until_stopped(a: &Args, open_browser: fn(&str)) -> Result<(), String> {
+    let port = a.port.to_string();
+    if crate::start::listening(&port) {
+        return Err(format!(
+            "Port {} is already in use: try  tokenometro demo --port {}",
+            port,
+            if a.port == u16::MAX {
+                a.port - 1
+            } else {
+                a.port + 1
+            }
+        ));
+    }
+    let prices = paths::join(&paths::base_dir(), "prices.json");
+    if !paths::is_file(&prices) {
+        return Err(format!(
+            "{} is missing: keep prices.json next to the program",
+            prices
+        ));
+    }
+    remove_stale(&std::env::temp_dir());
+    println!("Preparing a year of made-up sessions...");
+    let folder = Folder::new()?;
+    folder.mark_alive();
+    let sessions = fill(&folder, &prices, crate::timeutil::utc_now())
+        .map_err(|e| format!("Could not write the demo data: {}", e))?;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg(CHILD).stdin(Stdio::piped()).stdout(Stdio::null());
+    isolate(&mut cmd, &folder, a);
+    // declared after the folder, so it is dropped first: the server ends before its files go
+    let mut server = Server(
+        cmd.spawn()
+            .map_err(|e| format!("Could not start the demo: {}", e))?,
+    );
+
+    let mut ready = false;
+    let mut ticks = 0u32;
+    while !interrupt::asked() {
+        if let Ok(Some(status)) = server.0.try_wait() {
+            // the same Ctrl+C may have reached the child first
+            sleep(Wait::from_millis(200));
+            if interrupt::asked() || status.success() {
+                break;
+            }
+            return Err(format!("The demo server stopped ({})", status));
+        }
+        if !ready && crate::start::listening(&port) {
+            ready = true;
+            let url = format!("http://127.0.0.1:{}", port);
+            println!(
+                "Demo with {} made-up sessions: {}  (Ctrl+C to stop; nothing is kept)",
+                sessions, url
+            );
+            if a.open {
+                open_browser(&url);
+            }
+        }
+        ticks += 1;
+        if ticks % 600 == 0 {
+            folder.mark_alive();
+        }
+        sleep(Wait::from_millis(100));
+    }
+    Ok(())
+}
+
+pub fn run(args: &[String], open_browser: fn(&str)) -> Result<(), String> {
+    let a = parse(args)?;
+    interrupt::catch();
+    let r = serve_until_stopped(&a, open_browser);
+    interrupt::clean();
+    r
+}
+
+/// A real install builds this hourly. The demo fakes a week of it so the cards have passed the study,
+/// except the cheapest one, left under study to show what that looks like. The one already applied also gets
+/// the photos from before the change.
+fn seed_history(app: &App) -> Result<(), String> {
+    let con = db::connect(app)?;
+    let since = add_days(today_local(), -APPLIED_DAYS)
+        .format("%Y-%m-%d")
+        .to_string();
+    db::exec(
+        &con,
+        "INSERT OR REPLACE INTO applied(id, at, day, prev, backup) VALUES(?,?,?,?,'')",
+        &[
+            db::s(APPLIED),
+            db::s(&format!("{since}T10:00:00")),
+            db::s(&since),
+            db::s(&json!({"autoCompactWindow": crate::settings::absent()}).to_string()),
+        ],
+    )?;
+    let mut ctx = Ctx::new();
+    ctx.set_lang(&app.lang_default, app);
+    let r = crate::data::data(app, &ctx, 7, ALL, &app.cut_default)?;
+    let mut recs: Vec<&Map<String, Value>> = r
+        .get("recs")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    let impact = |x: &Map<String, Value>| x.get("impact").and_then(Value::as_f64).unwrap_or(0.0);
+    recs.sort_by(|a, b| impact(a).total_cmp(&impact(b)));
+    for (i, x) in recs.iter().enumerate() {
+        let applied = x.get("id").and_then(Value::as_str) == Some(APPLIED);
+        let days = if applied {
+            APPLIED_DAYS + 1 + 14
+        } else if i == 0 && recs.len() > 1 {
+            1
+        } else {
+            7
+        };
+        let col = |k: &str| x.get(k).map_or(Sql::Null, db::from_json);
+        for d in 0..days {
+            let before = applied && d > APPLIED_DAYS;
+            let day = add_days(today_local(), -d).format("%Y-%m-%d").to_string();
+            db::exec(
+                &con,
+                "INSERT OR REPLACE INTO recs_hist(day, id, status, impact, metric) VALUES(?,?,?,?,?)",
+                &[
+                    Sql::Text(day),
+                    col("id"),
+                    if before {
+                        db::s("todo")
+                    } else {
+                        col("status")
+                    },
+                    if before {
+                        Sql::Real(WASTED_BEFORE)
+                    } else {
+                        col("impact")
+                    },
+                    if before {
+                        Sql::Real(COMPACTIONS_BEFORE)
+                    } else {
+                        col("metric")
+                    },
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows' antivirus checks every new file the first time it is opened, some 7 ms each: one by one that is
+/// most of the start.
+fn read_ahead(app: &App) {
+    let mut files = Vec::new();
+    for d in &app.paths.projects_dirs {
+        crate::ingest::walk_jsonl(d, &mut files);
+    }
+    let size = files.len().div_ceil(8).max(1);
+    std::thread::scope(|s| {
+        for part in files.chunks(size) {
+            s.spawn(move || {
+                for f in part {
+                    let _ = fs::read(f);
+                }
+            });
+        }
+    });
+}
+
+/// What the child runs, already inside the fake home.
+pub fn serve() -> Result<(), String> {
+    if !is_demo() {
+        return Err("Use: tokenometro demo".into());
+    }
+    let app = Arc::new(App::new());
+    // if the parent was killed nobody else will delete the folder; the name check keeps a hand-made
+    // environment from pointing this at someone's data
+    let _folder = Path::new(&paths::tenv("HOME", ""))
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(PREFIX))
+        })
+        .map(|p| Folder(p.to_path_buf()));
+    let orphan = Arc::new(AtomicBool::new(false));
+    let (watched, gone) = (app.clone(), orphan.clone());
+    std::thread::spawn(move || {
+        // ends when the parent closes the pipe or dies, however it dies
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        gone.store(true, SeqCst);
+        watched.stop.store(true, SeqCst);
+    });
+    read_ahead(&app);
+    crate::ingest::ingest(&app)?;
+    seed_history(&app)?;
+    if orphan.load(SeqCst) {
+        return Ok(());
+    }
+    crate::server::run_server(app)
+}
+
+pub fn is_demo() -> bool {
+    paths::tenv("DEMO", "0") == "1"
+}

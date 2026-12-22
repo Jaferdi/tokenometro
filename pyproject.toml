@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokenometro"
-version = "0.7.0"
+version = "0.8.0"
 description = "Local dashboard of what your Claude Code sessions cost and what to change to spend less"
 readme = "README.md"
 license = {text = "MIT"}
@@ -32,4 +32,4 @@ package-dir = {"tokenometro" = "."}
 include-package-data = false
 
 [tool.setuptools.package-data]
-tokenometro = ["prices.json", "clients.example.json", "start.sh", "install.sh", "README.md", "README.es.md", "LICENSE"]
+tokenometro = ["prices.json", "clients.example.json", "README.md", "README.es.md", "LICENSE"]
