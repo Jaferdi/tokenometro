@@ -108,19 +108,33 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
         .expect("the demo prints its address");
     let (_, headers, _) = support::http(port, "GET", &printed, &[], b"");
     let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
-    let body = ureq::get(format!("http://127.0.0.1:{}/api/data?days=30", port))
-        .header("Cookie", &cookie)
-        .call()
-        .unwrap()
-        .body_mut()
-        .read_to_string()
-        .unwrap();
-    let r: Value = serde_json::from_str(&body).unwrap();
+    let data = |src: &str| -> Value {
+        let url = format!("http://127.0.0.1:{port}/api/data?days=30&src={src}");
+        let mut answer = ureq::get(url).header("Cookie", &cookie).call().unwrap();
+        serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap()
+    };
+    let r = data("all");
     assert_eq!(r["demo"], true);
     assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
     assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);
-    assert!(!r["recs"].as_array().unwrap().is_empty());
+    let card = |id: &str| {
+        let recs = r["recs"].as_array().unwrap();
+        recs.iter().any(|x| x["id"] == id)
+    };
+    assert!(card("unused-skills"), "{}", r["recs"]);
+    // every agent that logs what it loads has its breakdown, and it adds up to the size of the start
+    for src in ["claude", "codex"] {
+        let fixed = &data(src)["fixed"];
+        let parts = fixed["parts"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p["k"] == "skills"), "{fixed}");
+        assert_eq!(fixed["listed"], fixed["sessions"], "{fixed}");
+        let sum: i64 = parts.iter().map(|p| p["tokens"].as_i64().unwrap()).sum();
+        assert!(
+            (sum - fixed["base"].as_i64().unwrap()).abs() < 20,
+            "{fixed}"
+        );
+    }
     let saved = r["savings"]["total"].as_f64().unwrap();
     let items = r["savings"]["items"].as_array().unwrap();
     let sum: f64 = items.iter().map(|x| x["total"].as_f64().unwrap()).sum();

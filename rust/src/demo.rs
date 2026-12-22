@@ -88,11 +88,38 @@ const PROMPTS: [&str; 7] = [
 const AGENTS: [(&str, &str); 6] = [
     ("Explore", "Find where orders are created"),
     ("Explore", "Map the payment flow"),
-    ("general-purpose", "Check test coverage of cart"),
+    ("test-writer", "Check test coverage of cart"),
     ("Plan", "Plan the OAuth migration"),
     ("Explore", "List endpoints without auth"),
     ("general-purpose", "Compare caching libraries"),
 ];
+
+/// Skills and agents on offer in every session, with the size of their descriptions. Of all of them only
+/// the agent that writes tests is ever used.
+const SKILLS: [(&str, usize); 10] = [
+    ("release-notes", 720),
+    ("brand-voice", 1_060),
+    ("db-migrations", 940),
+    ("load-testing", 860),
+    ("pdf-report", 1_180),
+    ("incident-report", 790),
+    ("design-review", 1_100),
+    ("translate-docs", 640),
+    ("ab-tests", 880),
+    ("legal-check", 970),
+];
+const OWN_AGENTS: [(&str, usize); 3] = [
+    ("test-writer", 620),
+    ("security-auditor", 1_240),
+    ("accessibility-checker", 930),
+];
+const CODEX_SKILLS: [(&str, usize); 3] =
+    [("commit", 260), ("release-notes", 640), ("pdf-report", 900)];
+
+fn on_offer(list: &[(&str, usize)]) -> Vec<String> {
+    let line = |(name, size): &(&str, usize)| format!("- {name}: {}", "x".repeat(*size));
+    list.iter().map(line).collect()
+}
 
 impl Kind {
     fn titles(self) -> &'static [&'static str] {
@@ -286,7 +313,7 @@ impl<'a> Session<'a> {
             "Bash", "Read", "Edit", "Write", "Grep", "Glob", "Agent", "WebFetch",
         ]
         .iter()
-        .map(|n| tool(n.to_string(), 4_000))
+        .map(|n| tool(n.to_string(), 2_200))
         .collect();
         // most sessions load a docs MCP server they rarely use
         if self.rnd.chance(70) {
@@ -303,7 +330,21 @@ impl<'a> Session<'a> {
         }
         json!({"type": "api-request-shape", "sessionId": self.sid, "timestamp": iso(self.t), "version": "2.1.0",
                "shapeHash": &self.sid[..12],
-               "shape": {"system": [{"type": "text", "text": "x".repeat(9_000)}], "tools": tools}})
+               "shape": {"system": [{"type": "text", "text": "x".repeat(6_000)}], "tools": tools}})
+    }
+
+    /// The lists and instructions Claude Code logs before the first message.
+    fn startup(&mut self) -> Lines {
+        let names = |list: &[(&'static str, usize)]| list.iter().map(|x| x.0).collect::<Vec<_>>();
+        let file = |kind: &str, size: usize| json!({"type": kind, "content": "x".repeat(size)});
+        [
+            json!({"type": "skill_listing", "content": on_offer(&SKILLS).join("\n"), "names": names(&SKILLS)}),
+            json!({"type": "agent_listing_delta", "addedTypes": names(&OWN_AGENTS), "addedLines": on_offer(&OWN_AGENTS)}),
+            json!({"type": "instructions", "files": [file("User", 1_400), file("Project", 1_000), file("AutoMem", 500)]}),
+        ]
+        .into_iter()
+        .map(|a| self.record("attachment", json!({"attachment": a})))
+        .collect()
     }
 
     fn record(&mut self, typ: &str, extra: Value) -> (DateTime<Utc>, Value) {
@@ -381,6 +422,7 @@ impl<'a> Session<'a> {
         )];
         let shape = self.shape();
         out.push((self.t, shape));
+        out.extend(self.startup());
         let mut agent = None;
         for turn in 0..self.turns {
             if o.pause_at == Some(turn) {
@@ -578,7 +620,30 @@ fn rollout(
         meta["parent_thread_id"] = json!(p);
         meta["thread_source"] = json!("guardian_review");
     }
-    let mut lines = vec![rollout_line(at, "session_meta", meta)];
+    meta["base_instructions"] = json!({"text": "x".repeat(18_000)});
+    let block = |tag: &str, text: String| {
+        let content = json!([{"type": "input_text", "text": format!("<{tag}>{text}</{tag}>")}]);
+        json!({"type": "message", "role": "developer", "content": content})
+    };
+    let tool = |name: &str, size: usize| json!({"name": name, "description": "x".repeat(size)});
+    let skills = format!(
+        "\n### Available skills\n{}\n",
+        on_offer(&CODEX_SKILLS).join("\n")
+    );
+    let mut lines = vec![
+        rollout_line(at, "session_meta", meta),
+        rollout_line(
+            at,
+            "response_item",
+            json!({"type": "additional_tools", "tools": [tool("exec", 10_000), tool("mcp__browser__open", 2_600)]}),
+        ),
+        rollout_line(
+            at,
+            "response_item",
+            block("permissions instructions", "x".repeat(1_300)),
+        ),
+        rollout_line(at, "response_item", block("skills_instructions", skills)),
+    ];
     let (mut context, mut cached) = (rnd.int(9_000, 14_000), 0);
     for n in 0..turns {
         let turn = format!("{sid}-{n}");
