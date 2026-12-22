@@ -237,7 +237,7 @@ def child_env(home, port, lang, currency):
     """Environment for the demo's child processes: a fake ~ on every OS. On Windows expanduser('~') reads
     USERPROFILE, not HOME; CLAUDE_CONFIG_DIR and the WSL variables would point the tracker at the real folders;
     and the TOKENOMETRO_* set by the user must not leak into the demo."""
-    drop = ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")
+    drop = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "WSL_DISTRO_NAME", "WSL_INTEROP")
     env = {k: v for k, v in os.environ.items()
            if k not in drop and not k.startswith("TOKENOMETRO_")}
     env.update(HOME=home, USERPROFILE=home, LOCALAPPDATA=os.path.join(home, "AppData", "Local"),

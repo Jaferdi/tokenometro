@@ -114,7 +114,7 @@ class InstallerTest(unittest.TestCase):
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(os.path.join(self.home, ".claude", "projects"))
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("CLAUDE_CONFIG_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")
+                    if k not in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "WSL_DISTRO_NAME", "WSL_INTEROP")
                     and not k.startswith("TOKENOMETRO_")}
         self.env.update(HOME=self.home, USERPROFILE=self.home, LOCALAPPDATA=os.path.join(self.home, "AppData"),
                         TOKENOMETRO_NO_START="1", TOKENOMETRO_PORT="7998", PYTHONIOENCODING="utf-8")

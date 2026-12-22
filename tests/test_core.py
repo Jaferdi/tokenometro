@@ -210,7 +210,9 @@ class PriceRefreshTest(Base):
 
     def test_unsafe_names_and_values_are_dropped(self):
         table = self.t._from_litellm(self.LITELLM)
-        self.assertEqual(set(table), {"claude-future-9", "claude-opus-5-5"})
+        self.assertEqual(set(table), {"claude-future-9", "claude-opus-5-5", "gpt-9"})
+        # OpenAI: reading the cache at a tenth of input unless listed, writing it at no extra cost
+        self.assertEqual((table["gpt-9"]["cache_read"], table["gpt-9"]["cache_write_5m"], table["gpt-9"]["cache_write_1h"]), (0.1, 1.0, 1.0))
 
     def test_asks_once_a_day_only_when_needed_and_can_be_turned_off(self):
         self.use("claude-opus-5-5")
