@@ -440,6 +440,49 @@ fn test_quit_needs_the_token() {
     assert_eq!(body, b"bye");
 }
 
+#[test]
+fn test_a_starting_server_is_not_taken_for_another_accounts() {
+    let _g = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |file: &str| dir.path().join(file).to_string_lossy().into_owned();
+    let port = free_port();
+    let _server = FakeServer::start(port, "tiny-http (Rust)", Some("key"), Some(at(".control")));
+    let ask = |file: &str| start::dashboard_url(&port.to_string(), &at(file));
+    let url = ask(".control").unwrap();
+    assert!(url.ends_with("/login?code=abc"), "{url}");
+    let other = ask("another/.control").unwrap_err();
+    assert!(other.contains("belongs to another account"), "{other}");
+}
+
+#[test]
+fn test_a_starting_server_can_be_stopped() {
+    let _g = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_string_lossy().into_owned();
+    let control = paths::join(&d, ".control");
+    let port = free_port();
+    // left behind by a server that died with the computer
+    std::fs::write(&control, json!({"port": port, "token": "old"}).to_string()).unwrap();
+    let _server = FakeServer::start(port, "tiny-http (Rust)", Some("key"), Some(control));
+    assert_eq!(start::stop(&d, &port.to_string()), "stopped");
+    assert_eq!(start::stop(&d, &port.to_string()), "none");
+}
+
+#[test]
+fn test_a_program_that_never_answers_is_waited_for_only_once() {
+    use std::io::Read;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port().to_string();
+    let dirs = ["ours".to_string(), "python".to_string()];
+    assert_eq!(start::stop_dirs(&dirs, &port), "unknown");
+    silent.set_nonblocking(true).unwrap();
+    let mut asked = String::new();
+    while let Ok((mut stream, _)) = silent.accept() {
+        stream.read_to_string(&mut asked).unwrap();
+    }
+    assert_eq!(asked.matches("GET ").count(), 1, "{asked}");
+}
+
 // ---------------------------------------------------------------- InstallerTest (price migration 0.7->0.8 cases excluded)
 
 struct FakeServer {
@@ -449,7 +492,13 @@ struct FakeServer {
 }
 
 impl FakeServer {
-    fn start(port: u16, header: &'static str, token: Option<&'static str>) -> FakeServer {
+    /// control: write it just before the first answer, like a server that is still starting.
+    fn start(
+        port: u16,
+        header: &'static str,
+        token: Option<&'static str>,
+        control: Option<String>,
+    ) -> FakeServer {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -475,6 +524,11 @@ impl FakeServer {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
+                // listening() connects and sends nothing: that is not a request to answer
+                if let Some(file) = control.as_ref().filter(|_| !buf.is_empty()) {
+                    let mine = json!({"port": port, "token": token}).to_string();
+                    std::fs::write(file, mine).unwrap();
+                }
                 let text = String::from_utf8_lossy(&buf);
                 let path = text
                     .lines()
@@ -490,13 +544,15 @@ impl FakeServer {
                         None
                     }
                 });
-                let (status, ctype, body): (&str, &str, &str) = if path.starts_with("/api/quit") {
-                    if token.is_some() && tok.as_deref() == token {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        ("200 OK", "text/plain", "bye")
-                    } else {
-                        ("403 Forbidden", "text/html", "no")
-                    }
+                let known = token.is_some() && tok.as_deref() == token;
+                let denied = path.starts_with("/api/") && !known;
+                let (status, ctype, body): (&str, &str, &str) = if denied {
+                    ("403 Forbidden", "text/html", "no")
+                } else if path.starts_with("/api/quit") {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ("200 OK", "text/plain", "bye")
+                } else if path.starts_with("/api/login-code") {
+                    ("200 OK", "text/plain", "abc")
                 } else if path == "/" {
                     ("200 OK", "text/html", "<title>Tokenometro</title>")
                 } else if path.starts_with("/health") {
@@ -782,7 +838,7 @@ fn test_install_stops_a_python_server_started_from_the_hook_folder() {
         })
         .to_string(),
     );
-    let server = FakeServer::start(7998, "BaseHTTP/0.6 Python/3.12", Some("python-token"));
+    let server = FakeServer::start(7998, "BaseHTTP/0.6 Python/3.12", Some("python-token"), None);
     let (rc, out, err) = install_run(&src, &env, &[]);
     assert_eq!(rc, 0, "{}", err);
     assert!(!out.contains("another program"), "{}", out);
@@ -807,7 +863,7 @@ fn test_install_leaves_a_foreign_server_on_the_port_alone() {
     let _g = lock();
     let env = installer_env();
     let src = installer_src(&env);
-    let server = FakeServer::start(7998, "nginx/1.27", None);
+    let server = FakeServer::start(7998, "nginx/1.27", None, None);
     let (rc, out, err) = install_run(&src, &env, &[]);
     // M-35: not a success, and nothing is left half installed
     assert_eq!(rc, 1, "{}", out);
