@@ -438,7 +438,7 @@ fn command_code_counts_the_cache_apart_from_the_input() {
                 0,
                 0,
                 60,
-                0.0,
+                null,
                 "/work/shop",
                 "commandcode"
             ]
@@ -514,6 +514,40 @@ fn a_model_without_a_price_costs_what_the_agent_says() {
     db::exec(&con, "UPDATE msgs SET usd=NULL WHERE inp=400", &[]).unwrap();
     let r = by_src(&app, "pi");
     assert_eq!(r["unpriced"][0]["model"], "acme-9");
+}
+
+#[test]
+fn a_cost_of_zero_only_counts_for_a_model_named_free() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    // Pi writes zero for a model of the user's own provider without a price too
+    let of = |s: i64, model: &str| {
+        let mut r = reply("a", s, usage(1000, 0, 0, 0, 0.0), json!([]));
+        r["message"]["model"] = json!(model);
+        r
+    };
+    save(
+        &pi_file(&env, MAIN),
+        &[header(MAIN), of(1, "acme-9"), of(2, "acme-9:free")],
+    );
+    let mut lines = cmd_session(FORK);
+    lines.last_mut().unwrap()["model"] = json!("MiniMax-M9-Free");
+    save(&cmd_file(&env, &format!("{FORK}.jsonl")), &lines);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT model, usd FROM msgs ORDER BY src, model"),
+        json!([
+            ["MiniMax-M9-Free", 0.0],
+            ["moonshotai/Kimi-K9", 0.125],
+            ["acme-9", null],
+            ["acme-9:free", 0.0]
+        ])
+    );
+    let r = by_src(&app, ALL);
+    let unpriced = r["unpriced"].as_array().unwrap();
+    assert_eq!(unpriced.len(), 1, "{unpriced:?}");
+    assert_eq!(unpriced[0]["model"], "acme-9");
 }
 
 #[test]

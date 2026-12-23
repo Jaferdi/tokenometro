@@ -239,6 +239,13 @@ impl Msg {
         if u.total() == 0 {
             return Ok(false);
         }
+        // with a subscription, or a price it does not know, the agent writes zero too: that only says "free" of a model
+        // with that name
+        let name = model.to_lowercase();
+        let free = [":free", "-free", "/free"]
+            .iter()
+            .any(|x| name.ends_with(x));
+        let usd = u.usd.filter(|c| *c > 0.0 || free);
         let mut model = model.to_string();
         if model.contains("claude") {
             // some providers write claude-opus-4.5: with dashes it finds its price
@@ -272,7 +279,7 @@ impl Msg {
                 db::i(u.out),
                 db::i(u.think),
                 db::s(self.src),
-                u.usd.map_or(SqlArg::Null, db::f),
+                usd.map_or(SqlArg::Null, db::f),
             ],
         )?;
         Ok(true)
@@ -357,11 +364,6 @@ fn tokens(con: &Connection, m: &Msg, data: &Obj, model: Option<&str>) -> Result<
     let cache = dict(&t, "cache");
     let model = model.unwrap_or("?");
     let think = num(&t, "reasoning");
-    // with a subscription the cost is zero too: that only says "free" of a model with that name
-    let free = [":free", "-free", "/free"]
-        .iter()
-        .any(|x| model.ends_with(x));
-    let cost = data.get("cost").and_then(Value::as_f64);
     m.request(
         con,
         model,
@@ -371,7 +373,7 @@ fn tokens(con: &Connection, m: &Msg, data: &Obj, model: Option<&str>) -> Result<
             cr: num(&cache, "read"),
             out: num(&t, "output") + think,
             think,
-            usd: cost.filter(|c| *c > 0.0 || free),
+            usd: data.get("cost").and_then(Value::as_f64),
             ..Usage::default()
         },
     )
