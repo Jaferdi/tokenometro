@@ -197,6 +197,27 @@ fn a_busy_port_is_an_error_and_leaves_no_folder() {
 }
 
 #[test]
+fn no_address_until_the_server_answers() {
+    let _l = lock();
+    let _env = Env::new();
+    let temp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut child = Running(
+        demo(temp.path(), &["--port", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    // printed once it has seen that the port is free: from here on, something there never answers
+    assert!(lines.next().unwrap().unwrap().starts_with("Preparing"));
+    let _silent = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let printed: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(printed.is_empty(), "{printed:?}");
+    assert!(!child.0.wait().unwrap().success());
+}
+
+#[test]
 fn wrong_options_are_refused() {
     let _l = lock();
     let _env = Env::new();

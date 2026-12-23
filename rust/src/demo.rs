@@ -1290,7 +1290,7 @@ fn serve_until_stopped(a: &Args, open_browser: fn(&str)) -> Result<(), String> {
             }
             return Err(format!("The demo server stopped ({})", status));
         }
-        if !ready && crate::start::listening(&port) {
+        if !ready && crate::start::answers(&port) {
             ready = true;
             let control = folder.app().join(".control");
             let url = crate::start::dashboard_url(&port, &control.to_string_lossy())?;
