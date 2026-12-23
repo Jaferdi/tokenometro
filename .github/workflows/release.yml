@@ -126,7 +126,7 @@ jobs:
           ## Updating from 0.9.0
           1. Download the archive for your system, check it against `SHA256SUMS` and unpack it.
           2. Run `./tokenometro install` from the unpacked folder (on Windows: `.\tokenometro.exe install`). Your data, your prices and your settings stay.
-          3. Open the dashboard once with `./tokenometro open` (on Windows: `.\tokenometro.exe open`). Your bookmark works again from then on in that browser.
+          3. Open the dashboard once with `./tokenometro open` (on Windows: `.\tokenometro.exe open`). Your bookmark to `http://127.0.0.1:7878` works again from then on in that browser.
 
           On Windows, a double click on `tokenometro.exe` does steps 2 and 3.
 
