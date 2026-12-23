@@ -114,21 +114,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<'EOF'
-          Tokenometro is now a single executable: no Python, no pipx and no plugin.
+          ## A new dashboard, and three more agents
 
-          ## What changes
-          - One `tokenometro` executable per platform does everything: ingest, database, dashboard, hook and statusLine.
-          - Your data stays in the same folder and format: `usage.db`, `prices.json`, `prices.local.json`, `clients.json` and `plan.json`.
-          - Plans, tokens, prices and the dashboard are the same as in 0.8.0.
+          - **A new dashboard.** Today's spend rolls on an odometer between two gauges: your 5-hour window and your week. The improvements are a list ordered by amount, the menu is shorter and the tables fit on a phone.
+          - **Pi, Kilo Code and Command Code**, next to Claude Code, Codex and OpenCode, each with its own improvements. They were only tried with made-up sessions: if a figure looks wrong, please open an issue.
+          - **The fixed cost, line by line.** What each session loads before you type: skills, agents, the project's `CLAUDE.md`, rules, memory and hooks. A new improvement lists the skills and agents you never use and how to turn them off.
+          - **Opus 5.6 and Sonnet 5.6 have their own price.** 0.9.0 valued them as Opus 5 and Sonnet 5. For models without a price, the cost their agent wrote down is used when there is one.
+          - **Old plan readings say so.** When the % of your plan stops being updated, the gauges say since when, instead of going on with the last one.
+          - **The dashboard needs a key**, because other accounts of the computer can reach it too: see step 3.
 
-          ## Coming from the Python version
+          ## Updating from 0.9.0
           1. Download the archive for your system, check it against `SHA256SUMS` and unpack it.
-          2. Run `./tokenometro install` from the unpacked folder (on Windows: `.\tokenometro.exe install`).
-             Add `--statusline` if you use the plan usage line in Claude Code.
-          3. The installer replaces the Python hook and statusLine in `~/.claude/settings.json` without duplicating them,
-             stops the running Python server if it finds it on the port and starts the new one. Your `usage.db` is reused.
-          4. Optional cleanup of the old Python copy: `pipx uninstall tokenometro`, `/plugin uninstall tokenometro@tokenometro`
-             or delete the old clone.
+          2. Run `./tokenometro install` from the unpacked folder (on Windows: `.\tokenometro.exe install`). Your data, your prices and your settings stay.
+          3. Open the dashboard once with `./tokenometro open` (on Windows: `.\tokenometro.exe open`). Your bookmark works again from then on in that browser.
+
+          On Windows, a double click on `tokenometro.exe` does steps 2 and 3.
+
+          The update reads your whole history again, so it can take a while. These figures can change, also for past days, because 0.9.0 had them wrong or with less detail:
+          - what you spent on Opus 5.6 and Sonnet 5.6, which goes down;
+          - the fixed cost, which usually goes up;
+          - the messages you wrote, the tools table and some improvements.
+
+          **Coming from 0.8 or older, the Python version?** Follow the steps of the [0.9.0 notes](https://github.com/Jaferdi/tokenometro/releases/tag/v0.9.0) with the files of this release, and then step 3.
 
           ## Where the data lives
           - Linux/macOS/WSL: `~/.local/share/tokenometro/`
