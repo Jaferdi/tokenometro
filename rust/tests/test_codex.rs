@@ -1128,6 +1128,33 @@ fn the_newest_codex_reading_wins_and_other_quotas_do_not_count() {
 }
 
 #[test]
+fn the_limits_a_fork_copies_from_its_parent_are_not_new() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let plan_of = |pct: f64| json!({"limit_id": "codex", "primary": window(pct, 10_080, 900)});
+    let meta = |payload: Value| {
+        json!({"timestamp": now_ts(3), "type": "session_meta", "payload": payload}).to_string()
+    };
+    rollout(&env, "a", &open_session(&[reading(19, plan_of(40.0))]));
+    rollout(&env, "b", &[reading(10, plan_of(70.0))]);
+    let fork = rollout(
+        &env,
+        "c",
+        &[
+            meta(json!({"id": "fork", "forked_from_id": MAIN})),
+            meta(json!({"id": MAIN})),
+            reading(3, plan_of(40.0)),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(codex_plan(&app)["windows"][0]["pct"], 70.0);
+    append(&fork, &[reading(1, plan_of(71.0))]);
+    ingest(&app).unwrap();
+    assert_eq!(codex_plan(&app)["windows"][0]["pct"], 71.0);
+}
+
+#[test]
 fn a_codex_window_that_has_reset_keeps_no_percentage() {
     let _g = lock();
     let env = Env::new();

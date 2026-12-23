@@ -7,7 +7,7 @@ use crate::ingest::{
 };
 use crate::pyfmt::{clen, dumps_ascii, py_str_value, py_truthy, Obj};
 use crate::timeutil::{local, parse_iso_keep_offset};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
@@ -226,6 +226,19 @@ fn keep_limits(con: &Connection, limits: Option<&Value>, ts: &str) -> Result<(),
     Ok(())
 }
 
+/// A fork starts by copying the lines of its parent, all at once and with the time of the copy: a limit there
+/// looks new and is not.
+fn is_copied(st: &Obj, ts: &str) -> bool {
+    let since = st.get("copied").and_then(Value::as_str);
+    match (
+        since.and_then(parse_iso_keep_offset),
+        parse_iso_keep_offset(ts),
+    ) {
+        (Some(since), Some(at)) => at - since < Duration::seconds(5),
+        _ => false,
+    }
+}
+
 /// One line of a Codex rollout. `st` carries what earlier lines said (thread, model, cwd) across reads.
 /// Newer versions write a token_usage_record per response; older ones only the running token_count.
 fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HErr> {
@@ -261,6 +274,9 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
                     &[db::from_json(&session), db::from_json(&ts), db::i(system as i64)],
                 )?;
             }
+            if forked || own != thread {
+                st.insert("copied".into(), json!(ts_s));
+            }
             st.insert("thread".into(), thread);
             st.insert("session".into(), session);
             st.insert("sub".into(), json!(sub));
@@ -292,7 +308,9 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             usage(con, app, st, &mid, &ts, Some(&u))?;
         }
         "event_msg" if kind == "token_count" => {
-            keep_limits(con, p.get("rate_limits"), &ts_s)?;
+            if !is_copied(st, &ts_s) {
+                keep_limits(con, p.get("rate_limits"), &ts_s)?;
+            }
             let info = p.get("info").and_then(Value::as_object);
             let total = info
                 .and_then(|i| i.get("total_token_usage"))
