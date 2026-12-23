@@ -613,13 +613,25 @@ fn rollout_line(at: DateTime<Utc>, kind: &str, payload: Value) -> (DateTime<Utc>
     )
 }
 
+/// The limits Codex writes after a turn: 5 hours since the thread started, and a week that resets in 31 hours.
+fn codex_limits(at: DateTime<Utc>, start: DateTime<Utc>, now: DateTime<Utc>) -> Value {
+    let mut week = now + Duration::hours(31);
+    while week - Duration::days(7) > at {
+        week -= Duration::days(7);
+    }
+    let gone = (at - (week - Duration::days(7))).num_hours() * 2 / 5;
+    let window = |pct: i64, minutes: i64, reset: DateTime<Utc>| json!({"used_percent": pct, "window_minutes": minutes, "resets_at": reset.timestamp()});
+    json!({"limit_id": "codex", "plan_type": "plus", "secondary": window(gone, 10_080, week),
+        "primary": window(((at - start).num_minutes() / 2 + 3).min(100), 300, start + Duration::hours(5))})
+}
+
 /// One Codex thread. With `parent`, the automatic review Codex opens on that thread.
 fn rollout(
     rnd: &mut Rng,
     sid: &str,
     parent: Option<&str>,
     (cwd, model): (&str, &str),
-    start: DateTime<Utc>,
+    (start, now): (DateTime<Utc>, DateTime<Utc>),
     turns: i64,
 ) -> Lines {
     let mut at = start;
@@ -698,6 +710,11 @@ fn rollout(
             cached = context;
             context += out + chars / 4;
         }
+        lines.push(rollout_line(
+            at,
+            "event_msg",
+            json!({"type": "token_count", "info": null, "rate_limits": codex_limits(at, start, now)}),
+        ));
     }
     lines
 }
@@ -735,14 +752,21 @@ fn generate_codex(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> std::io::Re
         let model = rnd.pick(&CODEX_MODELS);
         let turns = if light { rnd.int(2, 6) } else { rnd.int(4, 16) };
         let sid = rnd.sid();
-        let lines = rollout(rnd, &sid, None, (cwd, model), start, turns);
+        let lines = rollout(rnd, &sid, None, (cwd, model), (start, now), turns);
         let end = lines[lines.len() - 1].0;
         save(&sid, start, &lines)?;
         let title = json!({"id": sid, "thread_name": rnd.pick(&CODEX_TITLES)});
         titles.push_str(&format!("{title}\n"));
         if rnd.chance(30) && end < until {
             let review = rnd.sid();
-            let lines = rollout(rnd, &review, Some(&sid), (cwd, CODEX_REVIEWER), end, 1);
+            let lines = rollout(
+                rnd,
+                &review,
+                Some(&sid),
+                (cwd, CODEX_REVIEWER),
+                (end, now),
+                1,
+            );
             save(&review, end, &lines)?;
         }
         total += 1;

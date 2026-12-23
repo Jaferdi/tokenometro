@@ -118,6 +118,11 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
     assert_eq!(distinct(week, "src"), agents, "{week}");
     let r = data(30, "all");
     assert_eq!(r["demo"], true);
+    let codex = r["plan"]["codex"]["windows"].as_array().unwrap();
+    assert!(
+        codex.iter().any(|w| w["pct"].as_f64() > Some(0.0)),
+        "{codex:?}"
+    );
     assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
     assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);
