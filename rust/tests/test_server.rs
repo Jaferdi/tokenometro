@@ -478,6 +478,8 @@ fn test_a_program_that_never_answers_is_waited_for_only_once() {
     silent.set_nonblocking(true).unwrap();
     let mut asked = String::new();
     while let Ok((mut stream, _)) = silent.accept() {
+        // Windows and macOS hand it over in the listener's mode, and its end may still be on the way
+        stream.set_nonblocking(false).unwrap();
         stream.read_to_string(&mut asked).unwrap();
     }
     assert_eq!(asked.matches("GET ").count(), 1, "{asked}");
