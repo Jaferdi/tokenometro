@@ -1695,32 +1695,21 @@ pub fn ttl_rec(
         .collect();
     // one row at most: applying one of the two closes the other
     let since = done_rows.first().and_then(|r| local(r.get("at")?));
-    let mut replied_since = false;
     let mut one = Acc::default();
     let mut five = Acc::default();
     // the longer cache is wasted most where there are no pauses: every session that paid it counts
     let mut paid_long = Acc::default();
     let mut parts: Vec<&[ChainRow]> = Vec::new();
     for (_, rows) in chain {
-        // the setting reaches open sessions too, so what each one wrote before and after is judged apart
-        let cut = since.map_or(rows.len(), |at| {
-            rows.partition_point(|r| r.t.is_none_or(|t| t < at))
+        // after applying, only what happened since says whether the setting works, also in open sessions
+        let from = since.map_or(0, |at| {
+            let cut = rows.partition_point(|r| r.t.is_none_or(|t| t < at));
+            // the first reply after the change may have been asked for before it
+            cut + cut.min(1)
         });
-        let (before, after) = rows.split_at(cut);
-        // the first reply after the change may have been asked for before it
-        let after = after.get(before.len().min(1)..).unwrap_or_default();
-        replied_since |= !after.is_empty();
-        // after applying, only what happened since says whether the setting works
-        let applied_as = if long_cache(before) {
-            "ttl-5m"
-        } else {
-            "ttl-1h"
-        };
-        if !done.contains_key(applied_as) {
-            parts.push(before);
-        }
-        parts.push(after);
+        parts.extend(rows.get(from..).filter(|p| !p.is_empty()));
     }
+    let replied_since = !parts.is_empty();
     for rows in parts {
         let h1 = long_cache(rows);
         for r in rows {
@@ -1796,8 +1785,9 @@ pub fn ttl_rec(
     // a pause or two prove nothing: for a week the applied card stays, instead of giving way to the opposite one
     let today = timeutil::today_local();
     let on_trial = done_rows.first().filter(|r| {
-        parse_date(&str_of(r, "day"))
-            .is_some_and(|day| timeutil::days_between(today, day) < BENCH_DAYS)
+        settings::in_force(app, &str_of(r, "id"))
+            && parse_date(&str_of(r, "day"))
+                .is_some_and(|day| timeutil::days_between(today, day) < BENCH_DAYS)
     });
     let rid = &on_trial.map_or(advice.to_string(), |r| str_of(r, "id"));
     let applied_day = done.get(rid).cloned().flatten().filter(|x| !x.is_empty());
@@ -1843,8 +1833,8 @@ pub fn ttl_rec(
                 } else {
                     ctx.tr(
                         app,
-                        " The setting is working, but with less than a week of data it is too soon to change it back.",
-                        " El ajuste funciona, pero con menos de una semana de datos es pronto para cambiarlo.",
+                        " With less than a week of data it is too soon to change it back.",
+                        " Con menos de una semana de datos es pronto para cambiarlo.",
                     )
                 });
                 &evidence
@@ -1853,8 +1843,8 @@ pub fn ttl_rec(
             } else {
                 ctx.tr(
                     app,
-                    "No replies since then in this period to check it with.",
-                    "Desde entonces no hay respuestas en este periodo para comprobarlo.",
+                    "Not enough replies since then in this period to check it with.",
+                    "Desde entonces no hay respuestas suficientes en este periodo para comprobarlo.",
                 )
             };
     }

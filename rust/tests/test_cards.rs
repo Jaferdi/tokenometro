@@ -1225,8 +1225,8 @@ fn test_one_hour_cache_without_pauses_suggests_five_minutes() {
     assert!(rec_for(&app, "ttl-1h").is_none());
 }
 
-/// The cards with the 5-minute cache applied that many minutes ago: (minutes ago, 1-hour cache) of each reply.
-fn ttl_applied(applied_ago: i64, replies: &[(i64, bool)]) -> Obj {
+/// The 5-minute cache applied that many minutes ago: (minutes ago, 1-hour cache) of each reply.
+fn ttl_apply(applied_ago: i64, replies: &[(i64, bool)]) -> (Env, App) {
     let env = Env::new();
     let app = App::new();
     let rows: Vec<String> = replies
@@ -1262,6 +1262,11 @@ fn ttl_applied(applied_ago: i64, replies: &[(i64, bool)]) -> Obj {
         ],
     )
     .unwrap();
+    (env, app)
+}
+
+fn ttl_applied(applied_ago: i64, replies: &[(i64, bool)]) -> Obj {
+    let (_env, app) = ttl_apply(applied_ago, replies);
     data_all(&app, 30)
 }
 
@@ -1288,7 +1293,7 @@ fn test_a_reply_asked_for_before_applying_the_cache_setting_does_not_count_again
     assert_eq!(f_of(r, "impact"), 0.0);
     // with nothing to check it with, it does not say it works either
     assert_eq!(str_of(r, "status"), "warn");
-    assert!(str_of(r, "evidence").contains("No replies since then"));
+    assert!(str_of(r, "evidence").contains("Not enough replies since then"));
 }
 
 #[test]
@@ -1323,6 +1328,55 @@ fn test_a_pause_in_the_first_week_does_not_swap_the_applied_cache_card_for_the_o
     let res = ttl_applied(8 * 1440, &[vec![(9 * 1440, true)], since.to_vec()].concat());
     assert!(rec_by_id(&res, "ttl-5m").is_none());
     assert_eq!(rec_by_id(&res, "ttl-1h").unwrap()["status"], "todo");
+}
+
+#[test]
+fn test_pauses_from_before_applying_the_cache_setting_say_nothing_about_it() {
+    let _g = lock();
+    let old = [300, 280, 260, 240, 220].map(|ago| (ago, false)).to_vec();
+    let res = ttl_applied(30, &[old.clone(), minutes(26..30, true)].concat());
+    let ev = str_of(rec_by_id(&res, "ttl-5m").unwrap(), "evidence");
+    assert!(ev.contains("not taking effect"), "{}", ev);
+    let res = ttl_applied(30, &[old, minutes(26..30, false)].concat());
+    let r = rec_by_id(&res, "ttl-5m").unwrap();
+    assert_eq!(str_of(r, "status"), "ok", "{}", str_of(r, "evidence"));
+    assert_eq!(f_of(r, "impact"), 0.0);
+}
+
+#[test]
+fn test_the_cache_card_does_not_say_it_works_while_another_session_ignores_it() {
+    let _g = lock();
+    let since = [119, 100, 80, 60].map(|ago| (ago, false)).to_vec();
+    let (env, app) = ttl_apply(120, &[vec![(130, true)], since].concat());
+    let ignores_it = req(
+        "s2",
+        "b0",
+        50,
+        100_000,
+        20_000,
+        "claude-opus-5-5",
+        &[],
+        true,
+        None,
+    );
+    env.write("b.jsonl", &[ignores_it]);
+    ingest(&app).unwrap();
+    let res = data_all(&app, 30);
+    let ev = str_of(rec_by_id(&res, "ttl-5m").unwrap(), "evidence");
+    assert!(ev.contains("too soon"), "{}", ev);
+    assert!(!ev.contains("is working"), "{}", ev);
+}
+
+#[test]
+fn test_a_cache_setting_removed_by_hand_is_no_longer_on_trial() {
+    let _g = lock();
+    let (_env, app) = ttl_apply(30, &[(32, true), (29, false), (28, false), (10, false)]);
+    std::fs::write(&app.paths.settings, "{}").unwrap();
+    let res = data_all(&app, 30);
+    assert!(rec_by_id(&res, "ttl-5m").is_none());
+    let r = rec_by_id(&res, "ttl-1h").unwrap();
+    assert_eq!(str_of(r, "status"), "todo");
+    assert_eq!(r["can_apply"], true);
 }
 
 #[test]
