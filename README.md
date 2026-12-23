@@ -173,7 +173,7 @@ Edits to documentation (`.md`, `.json`, `.yaml`…) don't count as code. The sav
 
 Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-hour or weekly limits, so there are no gauges, only what was spent. The % is not in the logs. Claude Code receives it from Anthropic and only passes it to the statusLine and to plugins. Tokenometro reads it from:
 
-1. **The sub-meter plugin**, if you have it: it saves its last reading in `~/.claude/plugins/store/sub-meter_*.json`.
+1. **The [sub-meter](https://github.com/midudev/better-claude) plugin**, by Miguel Ángel Durán (midudev), if you have it: it saves its last reading in `~/.claude/plugins/store/sub-meter_*.json`.
 2. **`tokenometro statusline`**, included here: it reads the JSON Claude Code sends to the statusLine (`rate_limits`) and saves it to `~/.local/share/tokenometro/plan.json`. Enable it with `tokenometro install --statusline`, or by hand in `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}`. If you already have a statusLine, chain it:
 
    ```

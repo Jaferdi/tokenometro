@@ -78,6 +78,9 @@ pub fn label(lang: &str, kind: &str, pct: f64, end: Option<chrono::DateTime<Utc>
     text
 }
 
+/// Claude Code calls the statusLine several times per reply: the file is not written again for each one.
+const SEEN_EVERY_MS: i64 = 5 * 60 * 1000;
+
 pub fn main(args: &[String]) {
     // Paths::new() looks for Claude's folders, which on WSL means walking the Windows disks
     let out_path = join(&crate::paths::base_dir(), "plan.json");
@@ -144,10 +147,14 @@ pub fn main(args: &[String]) {
             reset,
         });
     }
-    let stored: Vec<Value> = std::fs::read_to_string(&out_path)
+    let old: Value = std::fs::read_to_string(&out_path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("limits").and_then(|l| l.as_array()).cloned())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let stored: Vec<Value> = old
+        .get("limits")
+        .and_then(Value::as_array)
+        .cloned()
         .unwrap_or_default();
     // an idle session still reports what it last saw: within one window usage only grows
     let mut arr = stored.clone();
@@ -172,12 +179,28 @@ pub fn main(args: &[String]) {
             arr[i] = new;
         }
     }
-    if arr != stored {
-        let at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let payload = obj! {"limits" => Value::Array(arr), "at" => val_i(at_ms)};
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let old_ms = |k: &str| old.get(k).and_then(Value::as_i64);
+    let changed = arr != stored;
+    let same = limits.iter().any(|x| {
+        x.reset > Utc::now()
+            && arr.iter().any(|o| {
+                o.get("kind").and_then(Value::as_str) == Some(x.kind.as_str())
+                    && o.get("resetsAt").and_then(Value::as_str) == Some(x.reset_text.as_str())
+                    && o.get("percentUsed").and_then(py_float) == py_float(&x.percent_used)
+            })
+    });
+    let seen = old_ms("seen").or(old_ms("at")).unwrap_or(0);
+    // the same % again is also a reading, or a plan that hardly moves would look like a source that stopped.
+    // `at` stays: each one is a row of plan_hist, and the same % with more spent would raise the estimated cap
+    if changed || (same && now_ms - seen >= SEEN_EVERY_MS) {
+        let at_ms = old_ms("at").filter(|_| !changed).unwrap_or(now_ms);
+        let payload = obj! {
+            "limits" => Value::Array(arr), "at" => val_i(at_ms), "seen" => val_i(now_ms)
+        };
         let text = dumps_ascii(&payload);
         if let Some(parent) = std::path::Path::new(&out_path).parent() {
             let name = format!(".plan-{}.tmp", token_hex16());

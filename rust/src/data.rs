@@ -1949,12 +1949,40 @@ pub fn plan_info(
     } else {
         "sub-meter"
     };
-    let age_min = ((now - at.with_timezone(&Utc))
+    // `tokenometro statusline` keeps `at` while the % does not move, and leaves in `seen` when it last got it
+    let seen = d
+        .get("seen")
+        .and_then(num_f)
+        .and_then(|ms| Utc.timestamp_millis_opt(ms as i64).single())
+        .map_or(at, |x| utc_to_off(x).max(at));
+    let age_min = ((now - seen.with_timezone(&Utc))
         .num_microseconds()
         .unwrap_or(0) as f64
         / 1e6
         / 60.0)
         .floor() as i64;
+    // a working source reads the plan with every reply: an hour of them without a new reading means it stopped
+    let stale = !db::q(
+        con,
+        "SELECT 1 FROM msgs WHERE src='claude' AND ts > ? LIMIT 1",
+        &[s(&iso_off(&(seen + Duration::hours(1))))],
+    )?
+    .is_empty();
+    let off = stale
+        && crate::settings::read_settings(&app.paths.settings).is_ok_and(|st| {
+            if source == "statusLine" {
+                return !st.contains_key("statusLine");
+            }
+            st.get("enabledPlugins")
+                .and_then(Value::as_object)
+                .is_some_and(|m| {
+                    let any = |v| {
+                        m.iter()
+                            .any(|(k, on)| k.starts_with("sub-meter@") && on.as_bool() == Some(v))
+                    };
+                    any(false) && !any(true)
+                })
+        });
     let mut windows: Vec<Value> = Vec::new();
     let limits = match d.get("limits") {
         Some(Value::Array(a)) => a.clone(),
@@ -2152,9 +2180,19 @@ pub fn plan_info(
     out.insert("source".to_string(), val_s(source));
     out.insert(
         "at".to_string(),
-        val_s(&timeutil::to_local(at).format("%H:%M").to_string()),
+        val_s(&timeutil::to_local(seen).format("%H:%M").to_string()),
+    );
+    out.insert(
+        "read".to_string(),
+        val_s(
+            &timeutil::to_local(seen)
+                .format("%Y-%m-%dT%H:%M")
+                .to_string(),
+        ),
     );
     out.insert("age_min".to_string(), val_i(age_min));
+    out.insert("stale".to_string(), Value::Bool(stale));
+    out.insert("off".to_string(), Value::Bool(off));
     out.insert("windows".to_string(), Value::Array(windows));
     Ok(out)
 }

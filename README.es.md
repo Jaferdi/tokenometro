@@ -173,7 +173,7 @@ Las ediciones de documentación (`.md`, `.json`, `.yaml`…) no cuentan como có
 
 El % del plan solo existe con suscripción (Pro, Max, Team…): con API no hay límites de 5 horas ni semanales y no salen los relojes, solo lo gastado. El % no está en los registros. Claude Code lo recibe de Anthropic y solo se lo pasa a la statusLine y a los plugins. El tokenómetro lo toma de:
 
-1. **El plugin sub-meter**, si lo tienes: guarda su última lectura en `~/.claude/plugins/store/sub-meter_*.json`.
+1. **El plugin [sub-meter](https://github.com/midudev/better-claude)**, de Miguel Ángel Durán (midudev), si lo tienes: guarda su última lectura en `~/.claude/plugins/store/sub-meter_*.json`.
 2. **`tokenometro statusline`**, incluido aquí: lee el JSON que Claude Code manda a la statusLine (`rate_limits`) y lo deja en `~/.local/share/tokenometro/plan.json`. Se activa con `tokenometro install --statusline`, o a mano en `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}`. Si ya tienes otra statusLine, encadénala:
 
    ```
