@@ -1,7 +1,7 @@
 <h1 align="center"><img alt="Tokenómetro" src="docs/banner.es.svg" width="880"></h1>
 
 <p align="center">
-  <b>Mira cuánto cuestan tus sesiones de Claude Code, Codex y OpenCode, en qué se van los tokens y qué cambiar para gastar menos.</b><br>
+  <b>Mira cuánto cuestan tus sesiones de Claude Code, Codex, OpenCode, Kilo Code, Pi y Command Code, en qué se van los tokens y qué cambiar para gastar menos.</b><br>
   Un solo ejecutable · sin dependencias · tus datos no salen de tu equipo · inglés y español · claro y oscuro
 </p>
 
@@ -68,7 +68,7 @@
 | **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
 | **Por rama / tarea** | Coste por rama de git. Si el nombre de la rama lleva un ticket (`feature/7067`, `fix/ABC-123`), todos los repos que tocaste para él suman una sola tarea; si no, igualmente ves el coste por rama. Las sesiones abiertas en una carpeta que contiene varios repos toman la rama de los comandos git que lanzaron (`switch`, `checkout -b`, `push`). |
 | **Ritmo del mes** | Bajo el gasto de hoy: lo que llevas este mes, dónde acabará al ritmo de los últimos 7 días y el mes pasado. Un aviso señala un día fuera de lo normal (más del doble de tu día mediano y por encima de tu percentil 90) y nombra la sesión que lo provocó. |
-| **Coste fijo por sesión** | Lo que lleva cada sesión antes de que escribas nada: prompt de sistema, herramientas integradas, cada servidor MCP, skills, agentes, tu CLAUDE.md, el del proyecto, reglas, memoria y lo que añaden tus hooks. Cuánto costó en el periodo, y una tarjeta cuando un servidor MCP se carga en todas partes pero casi no se usa, o cuando hay skills y agentes que no usas. Para Claude Code y Codex; OpenCode no registra lo que carga, así que solo sale su total. |
+| **Coste fijo por sesión** | Lo que lleva cada sesión antes de que escribas nada: prompt de sistema, herramientas integradas, cada servidor MCP, skills, agentes, tu CLAUDE.md, el del proyecto, reglas, memoria y lo que añaden tus hooks. Cuánto costó en el periodo, y una tarjeta cuando un servidor MCP se carga en todas partes pero casi no se usa, o cuando hay skills y agentes que no usas. Para Claude Code, Codex y Pi; OpenCode, Kilo Code y Command Code no registran lo que cargan, así que solo sale su total. |
 | **Resumen semanal** | Cada lunes un Markdown en `~/.claude/reports/` con el gasto de la semana pasada frente a la anterior, las sesiones y tareas más caras, el coste fijo y las recomendaciones que cambiaron. |
 | **Informes** | Un CSV mensual por sesión o por cliente, para compartirlo o repercutirlo a un cliente, desde el panel o por consola. |
 | **Antes / después** | Elige la fecha de un cambio (un ajuste nuevo, una costumbre nueva) y compara el coste por mensaje, el contexto y las compactaciones a cada lado. |
@@ -121,7 +121,10 @@ Para quitarlo: `tokenometro uninstall` (quita el hook y nuestra statusLine; los 
 - Solo lee `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` si existe, o las carpetas de `CLAUDE_CONFIG_DIR` (separadas por comas). Para sus recomendaciones lee además `settings.json`, `CLAUDE.md` y lo que este importa, los hooks y agentes de tus plugins, y qué más trae cada plugin (solo qué ficheros tiene y las claves de su manifiesto). Dentro de WSL lee también la de Windows (`C:\Users\<tú>\.claude`) si solo un usuario de Windows la tiene. Y, si existe, la última lectura del plugin sub-meter.
 - Si también usas Codex, lee sus sesiones de `~/.codex/sessions` y `~/.codex/archived_sessions` (o de `CODEX_HOME`; dentro de WSL también el `.codex` de Windows con la misma regla), los títulos de los hilos de `session_index.jsonl` y tres claves de primer nivel de `config.toml` (`model`, `model_reasoning_effort`, `model_auto_compact_token_limit`), nunca sus tablas.
 - Si también usas OpenCode, lee sus sesiones de `opencode.db` y `opencode-*.db` en `~/.local/share/opencode` (o de `XDG_DATA_HOME`, o del fichero de `OPENCODE_DB`; dentro de WSL también la de Windows con la misma regla). Los abre en solo lectura y solo consulta las tablas de sesiones, mensajes y sus partes, nunca las de credenciales ni `auth.json`. No lee las versiones de OpenCode que guardaban cada sesión en ficheros JSON.
-- El filtro de agente muestra Claude Code, Codex, OpenCode o todos, cada uno con sus tarjetas de mejoras; `report --agent codex` o `--agent opencode` hace lo mismo en el CSV.
+- Si también usas Kilo Code, lee del mismo modo sus sesiones de `kilo.db`, `kilo-*.db` y `opencode-*.db` en `~/.local/share/kilo`, con `KILO_DB` en lugar de `OPENCODE_DB`. No lee las tareas de la extensión antigua de VS Code: Kilo Code las trasladó sin sus tokens.
+- Si también usas Pi, lee sus sesiones de `~/.pi/agent/sessions` (o de `PI_CODING_AGENT_DIR`; dentro de WSL también las de Windows con la misma regla) y de la carpeta que indiques en `PI_CODING_AGENT_SESSION_DIR` o como `sessionDir` en su `settings.json`.
+- Si también usas Command Code, lee sus sesiones de `~/.commandcode/projects` (dentro de WSL también las de Windows con la misma regla).
+- El filtro de agente muestra los agentes con sesiones en el periodo, todos juntos o de uno en uno, cada uno con sus tarjetas de mejoras; `report --agent NOMBRE` hace lo mismo en el CSV (`claude`, `codex`, `opencode`, `kilo`, `pi` o `commandcode`).
 - Escucha en `127.0.0.1`: el panel no es accesible desde fuera de tu equipo.
 - Tus datos no salen de tu equipo: todo queda en `~/.local/share/tokenometro/usage.db` (SQLite).
 - Sus peticiones a internet, las dos a GitHub y sin enviar nada tuyo (GitHub ve tu IP, como en cualquier visita):
@@ -131,7 +134,7 @@ Para quitarlo: `tokenometro uninstall` (quita el hook y nuestra statusLine; los 
 
 ## Qué significa «€ eq.»
 
-Es lo que costarían esos tokens a tarifa API (`prices.json`). Con suscripción no pagas eso, pero sirve para comparar sesiones y ver qué pesa. Con API es, aproximadamente, tu factura: no se modelan las búsquedas web, el recargo por inferencia en EE. UU., las iteraciones extra de herramientas del servidor (consejero, respaldos), el modo rápido (cuesta el doble), Batch ni Haiku 5.5 por encima de 100K tokens de prompt. En Bedrock, Vertex o Foundry cada proveedor pone su precio: pon los tuyos en `prices.local.json`. Los cálculos se hacen en dólares, que es la tarifa oficial, y se pasan a euros al mostrarlos con el cambio de `prices.json`.
+Es lo que costarían esos tokens a tarifa API (`prices.json`). Con suscripción no pagas eso, pero sirve para comparar sesiones y ver qué pesa. Con API es, aproximadamente, tu factura: no se modelan las búsquedas web, el recargo por inferencia en EE. UU., las iteraciones extra de herramientas del servidor (consejero, respaldos), el modo rápido (cuesta el doble), Batch ni Haiku 5.5 por encima de 100K tokens de prompt. En Bedrock, Vertex o Foundry cada proveedor pone su precio: pon los tuyos en `prices.local.json`. Un modelo sin precio cuesta lo que su agente apuntó en cada petición, si lo hizo (OpenCode, Kilo Code, Pi y Command Code lo hacen). Los cálculos se hacen en dólares, que es la tarifa oficial, y se pasan a euros al mostrarlos con el cambio de `prices.json`.
 
 ## Mejoras recomendadas: cómo se calculan y cómo evolucionan
 
