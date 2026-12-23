@@ -895,6 +895,72 @@ fn codex_skills_never_used_get_their_own_card() {
 }
 
 #[test]
+fn a_codex_skill_is_also_known_by_its_folder() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let list = |title: &str, row: &str| {
+        let text = format!("<skills_instructions>\n### {title}\n{row}\n</skills_instructions>");
+        line(
+            10,
+            "response_item",
+            json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}),
+        )
+    };
+    let read = |file: &str| {
+        let input = format!("shell({})", json!({"cmd": format!("cat '{file}'")}));
+        line(
+            11,
+            "response_item",
+            json!({"type": "custom_tool_call", "call_id": file, "name": "exec", "input": input}),
+        )
+    };
+    let mut main = main_session();
+    main.extend([
+        // the description can name another file: its own goes last
+        list(
+            "Available skills",
+            "- pdf-tools: see old/SKILL.md (file: r0/pdf/SKILL.md)",
+        ),
+        read(r"C:\Users\x\.codex\skills\pdf\SKILL.md"),
+        list(
+            "Added or updated skills:",
+            "- team:ship: Send it (file: r0/deploy/SKILL.md)",
+        ),
+        read("/h/skills/deploy/SKILL.md"),
+    ]);
+    rollout(&env, "main", &main);
+    let sub = [
+        line(
+            0,
+            "session_meta",
+            json!({"id": SUB, "session_id": MAIN, "cwd": "/work/demo"}),
+        ),
+        list(
+            "Available skills",
+            "- web-search: Find it (file: r0/search/SKILL.md)",
+        ),
+        read("/h/skills/search/SKILL.md"),
+    ];
+    rollout(&env, "sub", &sub);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT name FROM used WHERE src='codex' AND kind='skills' ORDER BY name"
+        ),
+        json!([
+            ["deploy"],
+            ["pdf"],
+            ["pdf-tools"],
+            ["search"],
+            ["team:ship"],
+            ["web-search"]
+        ])
+    );
+}
+
+#[test]
 fn the_weekly_summary_takes_the_fixed_cost_from_claude_only() {
     let _g = lock();
     let env = Env::new();

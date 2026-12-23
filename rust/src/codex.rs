@@ -32,23 +32,39 @@ pub(crate) fn skill_file_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"([^\\/"'\s]+)[\\/]+SKILL\.md\b"#).unwrap())
 }
 
-/// Size of the line of each skill in the list Codex gives the model: `- name: description (file: …)`.
+/// The name in a line of the list of skills Codex gives the model: `- name: description (file: …)`.
+fn skill_name(line: &str) -> Option<&str> {
+    let skill = line.strip_prefix("- ")?;
+    let end = [skill.find(": "), skill.find(" [")]
+        .into_iter()
+        .flatten()
+        .min();
+    Some(&skill[..end.unwrap_or(skill.len())])
+}
+
+/// Size of the line of each skill in that list.
 fn skill_sizes(text: &str) -> Obj {
     let mut sizes = Obj::new();
     let mut listed = false;
     for line in text.lines() {
         if line.starts_with("### ") {
             listed = line.starts_with("### Available");
-        } else if let (true, Some(skill)) = (listed, line.strip_prefix("- ")) {
-            let end = [skill.find(": "), skill.find(" [")]
-                .into_iter()
-                .flatten()
-                .min();
-            let name = &skill[..end.unwrap_or(skill.len())];
+        } else if let (true, Some(name)) = (listed, skill_name(line)) {
             add_to(&mut sizes, name.to_string(), clen(line) as i64 + 1);
         }
     }
     sizes
+}
+
+/// The skills of that list with another name than their folder, which is the last one in the line: folder -> name.
+fn renamed_skills(text: &str) -> Obj {
+    let renamed = text.lines().filter_map(|line| {
+        let name = skill_name(line)?;
+        let folder = &skill_file_re().captures_iter(line).last()?[1];
+        let same = name.rsplit(':').next() == Some(folder);
+        (!same).then(|| (folder.to_string(), json!(name)))
+    });
+    renamed.collect()
 }
 
 /// What Codex adds to the context before the conversation comes as messages, one block after another.
@@ -311,7 +327,7 @@ fn response_item(
                 ],
             )?;
         }
-        ("message", _) if !sub => {
+        ("message", _) => {
             let role = p.get("role").and_then(Value::as_str).unwrap_or("");
             let texts: Vec<String> = p
                 .get("content")
@@ -321,6 +337,18 @@ fn response_item(
                 .filter(|c| c.get("type").and_then(Value::as_str) == Some("input_text"))
                 .map(|c| text_of(Some(c)))
                 .collect();
+            for list in texts
+                .iter()
+                .filter(|x| x.starts_with("<skills_instructions>"))
+            {
+                let skills = st.entry("skills").or_insert_with(|| json!({}));
+                if let Value::Object(skills) = skills {
+                    skills.extend(renamed_skills(list)); // the lists after the first only bring what changes
+                }
+            }
+            if sub {
+                return Ok(());
+            }
             for text in &texts {
                 if let (true, Some((block, names))) = (main, startup_block(role, text)) {
                     let (session, size) = (arg_of(st, "session"), clen(text) as i64);
@@ -380,7 +408,9 @@ fn response_item(
                 ],
             )?;
             for m in skill_file_re().captures_iter(&arg.to_string()) {
+                let name = st.get("skills").and_then(|x| x.get(&m[1]));
                 mark_used(con, "codex", "skills", Some(&m[1]))?;
+                mark_used(con, "codex", "skills", name.and_then(Value::as_str))?;
             }
             if let Value::Array(calls) = st.entry("calls").or_insert_with(|| json!([])) {
                 calls.push(id.clone());
