@@ -1955,6 +1955,25 @@ pub fn plan_info(
         / 1e6
         / 60.0)
         .floor() as i64;
+    // a working source reads the plan with every reply: an hour of them without a new reading means it stopped
+    let stale = !db::q(
+        con,
+        "SELECT 1 FROM msgs WHERE src='claude' AND ts > ? LIMIT 1",
+        &[s(&iso_off(&(at + Duration::hours(1))))],
+    )?
+    .is_empty();
+    let off = stale
+        && crate::settings::read_settings(&app.paths.settings).is_ok_and(|st| {
+            if source == "statusLine" {
+                return !st.contains_key("statusLine");
+            }
+            st.get("enabledPlugins")
+                .and_then(Value::as_object)
+                .is_some_and(|m| {
+                    m.iter()
+                        .any(|(k, on)| k.starts_with("sub-meter@") && on.as_bool() == Some(false))
+                })
+        });
     let mut windows: Vec<Value> = Vec::new();
     let limits = match d.get("limits") {
         Some(Value::Array(a)) => a.clone(),
@@ -2154,7 +2173,13 @@ pub fn plan_info(
         "at".to_string(),
         val_s(&timeutil::to_local(at).format("%H:%M").to_string()),
     );
+    out.insert(
+        "read".to_string(),
+        val_s(&timeutil::to_local(at).format("%Y-%m-%dT%H:%M").to_string()),
+    );
     out.insert("age_min".to_string(), val_i(age_min));
+    out.insert("stale".to_string(), Value::Bool(stale));
+    out.insert("off".to_string(), Value::Bool(off));
     out.insert("windows".to_string(), Value::Array(windows));
     Ok(out)
 }
