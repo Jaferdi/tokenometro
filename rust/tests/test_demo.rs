@@ -108,12 +108,15 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
         .expect("the demo prints its address");
     let (_, headers, _) = support::http(port, "GET", &printed, &[], b"");
     let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
-    let data = |src: &str| -> Value {
-        let url = format!("http://127.0.0.1:{port}/api/data?days=30&src={src}");
+    let data = |days: i64, src: &str| -> Value {
+        let url = format!("http://127.0.0.1:{port}/api/data?days={days}&src={src}");
         let mut answer = ureq::get(url).header("Cookie", &cookie).call().unwrap();
         serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap()
     };
-    let r = data("all");
+    let agents = tokenometro::config::SOURCES.len();
+    let week = &data(7, "all")["sources"];
+    assert_eq!(distinct(week, "src"), agents, "{week}");
+    let r = data(30, "all");
     assert_eq!(r["demo"], true);
     assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
@@ -126,8 +129,8 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
         "the agent that writes tests is the only one in use: {title}"
     );
     // every agent that logs what it loads has its breakdown, and it adds up to the size of the start
-    for src in ["claude", "codex"] {
-        let fixed = &data(src)["fixed"];
+    for src in ["claude", "codex", "pi"] {
+        let fixed = &data(30, src)["fixed"];
         let parts = fixed["parts"].as_array().unwrap();
         assert!(parts.iter().any(|p| p["k"] == "skills"), "{fixed}");
         assert_eq!(fixed["listed"], fixed["sessions"], "{fixed}");
