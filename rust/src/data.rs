@@ -3404,8 +3404,10 @@ pub fn data_by(
             };
             recs.extend(recs::unused_rec(&con, ctx, app, "codex", &fixed, &lists)?);
         }
-        let wx = format!("{} AND src = 'opencode'", w);
-        recs.extend(recs::opencode_recs(&con, ctx, app, &wx, &a, &t)?);
+        for x in ["opencode", "kilo"] {
+            let wx = format!("{} AND src = '{}'", w, x);
+            recs.extend(recs::agent_recs(&con, ctx, app, &wx, &a, &t, x)?);
+        }
     }
 
     let ids: Vec<Value> = sessions

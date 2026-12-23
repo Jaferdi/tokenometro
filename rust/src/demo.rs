@@ -989,8 +989,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// A fake home on every system. CLAUDE_CONFIG_DIR, CODEX_HOME, OpenCode's and the WSL variables would lead to the real
-/// folders, and the user's own TOKENOMETRO_* must not reach the demo.
+/// A fake home on every system. The agents' own variables and the WSL ones would lead to the real folders, and the
+/// user's own TOKENOMETRO_* must not reach the demo.
 fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_uppercase();
@@ -999,6 +999,7 @@ fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
             || name == "XDG_DATA_HOME"
             || name == "XDG_CONFIG_HOME"
             || name == "OPENCODE_DB"
+            || name == "KILO_DB"
             || name.starts_with("WSL_")
             || name.starts_with("TOKENOMETRO_")
         {
@@ -1306,6 +1307,7 @@ mod tests {
             "XDG_DATA_HOME",
             "XDG_CONFIG_HOME",
             "OPENCODE_DB",
+            "KILO_DB",
             "WSL_DISTRO_NAME",
             "WSL_INTEROP",
             "TOKENOMETRO_AUTO_APPLY",

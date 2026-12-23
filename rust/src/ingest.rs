@@ -808,12 +808,17 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
     for index in &app.paths.codex_indexes {
         codex::read_titles(&con, &known, index);
     }
-    for path in opencode::databases(&app.paths.opencode_dirs) {
-        let (n, err) = opencode::ingest_db(&con, app, &path);
-        if let Some(e) = err {
-            errors.push((path, e));
-        } else {
-            n_lines += n;
+    for (agent, dirs) in [
+        (&opencode::OPENCODE, &app.paths.opencode_dirs),
+        (&opencode::KILO, &app.paths.kilo_dirs),
+    ] {
+        for path in opencode::databases(agent, dirs) {
+            let (n, err) = opencode::ingest_db(&con, app, agent, &path);
+            if let Some(e) = err {
+                errors.push((path, e));
+            } else {
+                n_lines += n;
+            }
         }
     }
     {

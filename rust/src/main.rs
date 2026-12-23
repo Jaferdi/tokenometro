@@ -9,8 +9,9 @@ const USAGE: &str = "usage: tokenometro <command> [options]
 
   serve                               ingest periodically and serve the dashboard
   ingest                              read new logs and print a short summary
-  report [YYYY-MM] [--by client] [--client NAME] [--agent claude|codex|opencode] [--cur EUR] [--json]
+  report [YYYY-MM] [--by client] [--client NAME] [--agent NAME] [--cur EUR] [--json]
                                       monthly CSV (or JSON) to stdout
+                                      --agent: claude, codex, opencode or kilo
   digest [YYYY-MM-DD] [--json]        weekly Markdown (or JSON) summary to stdout
   statusline [--tee]                  Claude Code statusLine
   start [--port N] [--restart] [--plugin]   SessionStart hook: start the dashboard in the background
@@ -258,12 +259,13 @@ fn main() {
             ctx.set_currency(&opt(&rest, "--cur", "").to_uppercase(), &app);
             let src = opt(&rest, "--agent", ALL);
             if src != ALL && !SOURCES.contains(&src) {
+                let names = SOURCES.join(", ");
                 eprintln!(
                     "{}",
-                    ctx.tr(
+                    ctx.trf(
                         &app,
-                        "--agent must be one of: claude, codex, opencode",
-                        "--agent tiene que ser uno de: claude, codex, opencode"
+                        format!("--agent must be one of: {names}"),
+                        format!("--agent tiene que ser uno de: {names}")
                     )
                 );
                 std::process::exit(1);

@@ -1,4 +1,5 @@
-//! OpenCode: reading its SQLite databases (`~/.local/share/opencode`) into the same tables as Claude Code, with src='opencode'.
+//! OpenCode and its fork Kilo Code: reading their SQLite databases (`~/.local/share/opencode`, `~/.local/share/kilo`) into
+//! the same tables as Claude Code, with src='opencode' or 'kilo'.
 
 use crate::codex::text_of;
 use crate::config::{client_of, App};
@@ -47,22 +48,47 @@ const VERSIONS: [Tables; 2] = [
     },
 ];
 
-/// OpenCode keeps every session in one SQLite file per release channel; OPENCODE_DB names another one, as in OpenCode.
-pub(crate) fn databases(dirs: &[String]) -> Vec<String> {
-    let name = std::env::var("OPENCODE_DB").unwrap_or_default();
+/// OpenCode, or a fork that keeps its tables.
+pub(crate) struct Agent {
+    src: &'static str,
+    /// The variable that names another database.
+    env: &'static str,
+    file: &'static str,
+    /// How the databases of the other release channels start.
+    channels: &'static [&'static str],
+}
+
+pub(crate) const OPENCODE: Agent = Agent {
+    src: "opencode",
+    env: "OPENCODE_DB",
+    file: "opencode.db",
+    channels: &["opencode-"],
+};
+
+// Kilo Code goes on using the database a channel had before it changed the names
+pub(crate) const KILO: Agent = Agent {
+    src: "kilo",
+    env: "KILO_DB",
+    file: "kilo.db",
+    channels: &["kilo-", "opencode-"],
+};
+
+/// Every session is in one SQLite file per release channel, or in the one the agent's variable names.
+pub(crate) fn databases(agent: &Agent, dirs: &[String]) -> Vec<String> {
+    let name = std::env::var(agent.env).unwrap_or_default();
     let mut found: Vec<String> = Vec::new();
     for dir in dirs {
         if !name.is_empty() {
             found.push(join(dir, &name));
             continue;
         }
-        found.push(join(dir, "opencode.db"));
+        found.push(join(dir, agent.file));
         let mut others: Vec<String> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("opencode-") && n.ends_with(".db"))
+            .filter(|n| n.ends_with(".db") && agent.channels.iter().any(|c| n.starts_with(c)))
             .map(|n| join(dir, &n))
             .collect();
         others.sort();
@@ -461,7 +487,10 @@ fn sessions(
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut rest = Vec::new();
     while let Some(r) = found.next().map_err(db::err_str)? {
-        let Some(id) = text(r, 0) else { continue };
+        // the tasks Kilo Code brings from its old extension come without tokens: their prompts alone would mislead
+        let Some(id) = text(r, 0).filter(|id| !id.starts_with("ses_migrated_")) else {
+            continue;
+        };
         let parent = text(r, 1).filter(|p| !p.is_empty());
         if let (Some(title), None) = (text(r, 3).filter(|t| !t.is_empty()), &parent) {
             db::exec(
@@ -502,6 +531,7 @@ fn sessions(
 fn read(
     con: &Connection,
     app: &App,
+    agent: &Agent,
     src: &Connection,
     t: &Tables,
     has_parts: bool,
@@ -554,7 +584,7 @@ fn read(
         };
         let ts = utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let own = (s.root.as_str(), s.sub.as_deref());
-        let Some(m) = Msg::new(app, "opencode", mid.clone(), &ts, own, &s.cwd) else {
+        let Some(m) = Msg::new(app, agent.src, mid.clone(), &ts, own, &s.cwd) else {
             return Ok(mid);
         };
         let data = object(r, 6);
@@ -605,8 +635,13 @@ fn read(
     Ok(n)
 }
 
-pub(crate) fn ingest_db(con: &Connection, app: &App, path: &str) -> (i64, Option<String>) {
-    match read_db(con, app, path) {
+pub(crate) fn ingest_db(
+    con: &Connection,
+    app: &App,
+    agent: &Agent,
+    path: &str,
+) -> (i64, Option<String>) {
+    match read_db(con, app, agent, path) {
         Ok(n) => (n, None),
         Err(e) => {
             let _ = con.execute_batch("ROLLBACK");
@@ -615,7 +650,7 @@ pub(crate) fn ingest_db(con: &Connection, app: &App, path: &str) -> (i64, Option
     }
 }
 
-fn read_db(con: &Connection, app: &App, path: &str) -> Result<i64, String> {
+fn read_db(con: &Connection, app: &App, agent: &Agent, path: &str) -> Result<i64, String> {
     let state: Option<Option<String>> = con
         .query_row("SELECT state FROM codex_files WHERE path=?", [path], |r| {
             r.get(0)
@@ -647,7 +682,8 @@ fn read_db(con: &Connection, app: &App, path: &str) -> Result<i64, String> {
                 Some(Value::Object(o)) => o.clone(),
                 _ => Obj::new(),
             };
-            n += read(con, app, &src, t, names.contains(t.parts), &mut own)?;
+            let has_parts = names.contains(t.parts);
+            n += read(con, app, agent, &src, t, has_parts, &mut own)?;
             st.insert(t.messages.into(), Value::Object(own));
         }
     }

@@ -173,6 +173,8 @@ pub struct Paths {
     pub codex_indexes: Vec<String>,
     pub opencode_dirs: Vec<String>,
     pub opencode_agents: String,
+    pub kilo_dirs: Vec<String>,
+    pub kilo_agents: String,
     pub db: String,
     pub prices: String,
     pub prices_local: String,
@@ -232,28 +234,29 @@ pub fn codex_homes(home: &str) -> Vec<String> {
     dirs
 }
 
-/// OpenCode's data folder, the same on every system: XDG_DATA_HOME or ~/.local/share, plus the Windows one inside WSL.
-pub fn opencode_dirs(home: &str) -> Vec<String> {
+/// Data folder of OpenCode or its fork Kilo Code, the same on every system: XDG_DATA_HOME or ~/.local/share, plus the
+/// Windows one inside WSL.
+fn opencode_dirs(home: &str, name: &str) -> Vec<String> {
     let env = std::env::var("XDG_DATA_HOME").unwrap_or_default();
     let data = if env.is_empty() {
         let mut d = vec![join3(home, ".local", "share")];
-        d.extend(windows_homes_from_wsl("/mnt", ".local/share", "opencode"));
+        d.extend(windows_homes_from_wsl("/mnt", ".local/share", name));
         d
     } else {
         vec![expanduser(&env, home)]
     };
-    data.iter().map(|d| join(d, "opencode")).collect()
+    data.iter().map(|d| join(d, name)).collect()
 }
 
-/// OpenCode's global rules, in its config folder: XDG_CONFIG_HOME or ~/.config.
-pub fn opencode_agents(home: &str) -> String {
+/// Global rules of OpenCode or Kilo Code, in their config folder: XDG_CONFIG_HOME or ~/.config.
+fn opencode_agents(home: &str, name: &str) -> String {
     let env = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
     let config = if env.is_empty() {
         join(home, ".config")
     } else {
         expanduser(&env, home)
     };
-    join3(&config, "opencode", "AGENTS.md")
+    join3(&config, name, "AGENTS.md")
 }
 
 fn candidate_claude_dirs(home: &str) -> Vec<String> {
@@ -348,8 +351,10 @@ impl Paths {
                 .map(|h| join(h, "session_index.jsonl"))
                 .collect(),
             codex_home: codex[0].clone(),
-            opencode_dirs: opencode_dirs(&home),
-            opencode_agents: opencode_agents(&home),
+            opencode_dirs: opencode_dirs(&home, "opencode"),
+            opencode_agents: opencode_agents(&home, "opencode"),
+            kilo_dirs: opencode_dirs(&home, "kilo"),
+            kilo_agents: opencode_agents(&home, "kilo"),
             claude_home,
             claude_dirs: cd,
             base,

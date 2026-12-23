@@ -1,4 +1,4 @@
-//! OpenCode: its database read into the same tables, once per message, with its own filter and cards.
+//! OpenCode and Kilo Code: their databases read into the same tables, once per message, with their own filter and cards.
 
 mod support;
 
@@ -83,6 +83,14 @@ impl Oc {
         Oc::named(env, "opencode.db")
     }
 
+    fn kilo(env: &Env, name: &str) -> Oc {
+        let dir = PathBuf::from(&env.home).join(".local/share/kilo");
+        std::fs::create_dir_all(&dir).unwrap();
+        Oc {
+            path: dir.join(name),
+        }
+    }
+
     fn con(&self) -> Connection {
         Connection::open(&self.path).unwrap()
     }
@@ -162,7 +170,11 @@ impl Oc {
     }
 
     fn version_1(env: &Env) -> Oc {
-        let oc = Oc::new(env);
+        Oc::new(env).with_version_1()
+    }
+
+    fn with_version_1(self) -> Oc {
+        let oc = self;
         oc.tables(V1);
         oc.con()
             .execute(
@@ -760,6 +772,92 @@ fn cards_with_something_to_improve() {
             status
         );
     }
+}
+
+#[test]
+fn kilo_code_has_its_own_databases_filter_and_cards() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let kilo = Oc::kilo(&env, "kilo.db").with_version_1();
+    // what its new version brings from the old extension: the text, without the tokens
+    let imported = "ses_migrated_1";
+    let con = kilo.con();
+    con.execute(
+        "INSERT INTO session VALUES(?,NULL,'/work/shop','Old task',?)",
+        params![imported, ms(0)],
+    )
+    .unwrap();
+    con.execute(
+        "INSERT INTO message VALUES('msg_migrated_1',?1,?2,?2,?3)",
+        params![imported, ms(1), json!({"role": "user"}).to_string()],
+    )
+    .unwrap();
+    con.execute(
+        "INSERT INTO part VALUES('p','msg_migrated_1',?1,?2,?2,?3)",
+        params![
+            imported,
+            ms(1),
+            json!({"type": "text", "text": "old"}).to_string()
+        ],
+    )
+    .unwrap();
+    drop(con);
+    let other = Oc::new(&env);
+    other.tables(V2);
+    other.session("ses_other", 0, None, "");
+    other.assistant("msg_o", "ses_other", 1, tokens(10, 5, 0, 0, 0), json!([]));
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, src FROM msgs ORDER BY id"),
+        json!([["msg_2", "kilo"], ["msg_o", "opencode"]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT chars, src FROM prompts"),
+        json!([[5, "kilo"]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT id, src, result_chars FROM tools"),
+        json!([["kilo:msg_2:call_1", "kilo", 3]])
+    );
+    let r = by_src(&app, 7, "kilo");
+    assert_eq!(r["kpi_range"]["sessions"], 1);
+    assert_eq!(r["sessions"][0]["title"], "Fix the login");
+    let recs = r["recs"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    for c in recs {
+        assert!(c["id"].as_str().unwrap().starts_with("kilo-"));
+        assert!(!c.to_string().to_lowercase().contains("opencode"), "{c}");
+    }
+}
+
+#[test]
+fn kilo_code_channels_and_a_database_named_by_the_user() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let fill = |oc: Oc, id: &str| {
+        oc.tables(V2);
+        oc.session(id, 0, None, "");
+        oc.assistant(
+            &format!("msg_{id}"),
+            id,
+            1,
+            tokens(1, 1, 0, 0, 0),
+            json!([]),
+        );
+    };
+    fill(Oc::kilo(&env, "kilo-dev.db"), "a");
+    // from before it changed the names
+    fill(Oc::kilo(&env, "opencode-rc.db"), "b");
+    fill(Oc::kilo(&env, "copy.db"), "c");
+    std::env::set_var("KILO_DB", "copy.db");
+    let read = ingest(&app);
+    std::env::remove_var("KILO_DB");
+    read.unwrap();
+    assert_eq!(ids(&app), json!([["msg_c"]]));
+    ingest(&app).unwrap();
+    assert_eq!(ids(&app), json!([["msg_a"], ["msg_b"], ["msg_c"]]));
 }
 
 #[test]
