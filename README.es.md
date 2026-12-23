@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto estoy gastando?</b><br>El gasto de hoy en un cuentakilómetros, lo que llevas de mes y dónde acabará al ritmo actual. Si un día se dispara, te avisa y nombra la sesión que lo provocó.</td>
-    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes.</td>
+    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes. También los límites de tu plan de Codex.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Una lista hecha con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
@@ -62,7 +62,7 @@
 | | |
 |---|---|
 | **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
-| **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. |
+| **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. Si también usas Codex, los límites de su plan salen debajo; al filtrar por Codex pasan a los relojes. |
 | **Mejoras recomendadas** | Una lista hecha con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
 | **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
 | **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
@@ -192,6 +192,8 @@ Usa la lectura más reciente de las dos. Sin ninguna, el panel enseña solo lo g
 Con dos suscripciones en el mismo equipo las lecturas no se distinguen: el % que se ve es el de la última refrescada.
 
 **Techo estimado**: cada lectura se guarda junto a lo gastado en esa ventana. El techo es la mediana de *gastado × 100 / %* (lecturas con al menos un 10 %). Es aproximado: el % incluye lo que uses en claude.ai o en otro equipo, y Anthropic no publica cómo pondera cada modelo.
+
+**Codex** no necesita nada: escribe los límites de su plan en sus propias sesiones con cada respuesta y el tokenómetro enseña los últimos, duren lo que duren (5 horas y una semana, o 30 días en el plan gratuito). Lo que uses en otro equipo sale después de tu próximo mensaje en Codex. Con una clave de API no hay límites, solo lo gastado.
 
 ## Configuración
 

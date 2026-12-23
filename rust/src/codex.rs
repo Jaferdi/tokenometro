@@ -6,7 +6,8 @@ use crate::ingest::{
     add_to, input_head, keep_startup, mark_used, parse_record, save_file_row, HErr, BATCH_LINES,
 };
 use crate::pyfmt::{clen, dumps_ascii, py_str_value, py_truthy, Obj};
-use crate::timeutil::local;
+use crate::timeutil::{local, parse_iso_keep_offset};
+use chrono::{DateTime, Duration, Utc};
 use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
@@ -178,6 +179,66 @@ fn usage(
     Ok(())
 }
 
+/// The usual window a length stands for: Codex may write 299 minutes for its 5 hours.
+fn window_minutes(m: i64) -> i64 {
+    [300, 1_440, 10_080, 43_200]
+        .into_iter()
+        .find(|usual| (m - usual).abs() * 20 <= *usual)
+        .unwrap_or(m)
+}
+
+/// How much of the plan is gone, which Codex writes with every reply: one or two windows, of any length.
+fn keep_limits(con: &Connection, limits: Option<&Value>, ts: &str) -> Result<(), HErr> {
+    let (Some(limits), Some(at)) = (
+        limits.and_then(Value::as_object),
+        parse_iso_keep_offset(ts).map(|t| t.with_timezone(&Utc)),
+    ) else {
+        return Ok(());
+    };
+    // other ids are the quota of one model, apart from the plan
+    let id = limits.get("limit_id").and_then(Value::as_str);
+    if id.is_some_and(|id| !id.eq_ignore_ascii_case("codex")) {
+        return Ok(());
+    }
+    for key in ["primary", "secondary"] {
+        let num = |k: &str| limits.get(key)?.get(k)?.as_f64();
+        let minutes = num("window_minutes").map_or(0, |m| window_minutes(m as i64));
+        // up to 0.46 it was the time left
+        let reset = num("resets_at")
+            .or_else(|| num("resets_in_seconds").map(|left| at.timestamp() as f64 + left));
+        let (Some(pct), Some(reset), true) = (num("used_percent"), reset, minutes > 0) else {
+            continue;
+        };
+        let Some(start) = DateTime::from_timestamp(reset as i64 - minutes * 60, 0) else {
+            continue;
+        };
+        db::exec(
+            con,
+            "INSERT OR REPLACE INTO plan_hist(at, kind, pct, start) VALUES(?,?,?,?)",
+            &[
+                db::s(&at.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                db::s(&format!("codex:{minutes}")),
+                db::f(pct),
+                db::s(&start.format("%Y-%m-%dT%H:%M:%S").to_string()),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// A fork starts by copying the lines of its parent, all at once and with the time of the copy: a limit there
+/// looks new and is not.
+fn is_copied(st: &Obj, ts: &str) -> bool {
+    let since = st.get("copied").and_then(Value::as_str);
+    match (
+        since.and_then(parse_iso_keep_offset),
+        parse_iso_keep_offset(ts),
+    ) {
+        (Some(since), Some(at)) => at - since < Duration::seconds(5),
+        _ => false,
+    }
+}
+
 /// One line of a Codex rollout. `st` carries what earlier lines said (thread, model, cwd) across reads.
 /// Newer versions write a token_usage_record per response; older ones only the running token_count.
 fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HErr> {
@@ -213,6 +274,9 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
                     &[db::from_json(&session), db::from_json(&ts), db::i(system as i64)],
                 )?;
             }
+            if forked || own != thread {
+                st.insert("copied".into(), json!(ts_s));
+            }
             st.insert("thread".into(), thread);
             st.insert("session".into(), session);
             st.insert("sub".into(), json!(sub));
@@ -244,6 +308,9 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             usage(con, app, st, &mid, &ts, Some(&u))?;
         }
         "event_msg" if kind == "token_count" => {
+            if !is_copied(st, &ts_s) {
+                keep_limits(con, p.get("rate_limits"), &ts_s)?;
+            }
             let info = p.get("info").and_then(Value::as_object);
             let total = info
                 .and_then(|i| i.get("total_token_usage"))

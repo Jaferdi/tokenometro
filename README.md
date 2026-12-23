@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>How much am I spending?</b><br>Today's spend on a rolling odometer, the month so far and where it ends at your current pace. An unusual day gets a warning that names the session behind it.</td>
-    <td width="50%" valign="top"><b>Will my plan last?</b><br>Two gauges: how much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first.</td>
+    <td width="50%" valign="top"><b>Will my plan last?</b><br>Two gauges: how much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first. The limits of your Codex plan too.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>What should I change?</b><br>A list built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
@@ -62,7 +62,7 @@
 | | |
 |---|---|
 | **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
-| **Your plan** | Beside today's spend, one gauge for the 5-hour window and one for the week: the % used, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. |
+| **Your plan** | Beside today's spend, one gauge for the 5-hour window and one for the week: the % used, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. If you also use Codex, the limits of its plan go below; filter by Codex and they take the gauges. |
 | **Recommended improvements** | A list built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
 | **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
 | **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. |
@@ -192,6 +192,8 @@ It uses whichever reading is newer. With neither, the dashboard only shows what 
 With two subscriptions on one computer the readings are not told apart: the % shown is the last one refreshed.
 
 **Estimated ceiling**: each reading is stored together with the spend in that window. The ceiling is the median of *spent × 100 / %* (readings of at least 10%). It's approximate: the % includes what you use on claude.ai or on another machine, and Anthropic doesn't publish how each model is weighted.
+
+**Codex** needs no setup: it writes the limits of its plan in its own sessions with every reply, and Tokenometro shows the last ones, whatever their length (5 hours and a week, or 30 days on the free plan). What you use on another computer shows up after your next message in Codex. With an API key there are no limits, only what was spent.
 
 ## Configuration
 
