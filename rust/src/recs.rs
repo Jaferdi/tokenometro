@@ -1,17 +1,18 @@
 //! Recommendations: benchmark, history, study funnel, autopilot, the turn-by-turn detectors and the cards.
 use crate::obj;
 
-use crate::config::{App, Ctx, OTHERS};
-use crate::data::fmt_tok;
+use crate::config::{agent_name, App, Ctx, OTHERS};
+use crate::data::{fmt_tok, own_agents, plain_plugins, Lists};
 use crate::db::{self, f, s, seen_since, SqlArg};
-use crate::ingest::known_agent_meta;
+use crate::ingest::{known_agent_meta, tool_prefix};
+use crate::paths;
 use crate::prices::{price_f, price_of, qualify};
 use crate::pyfmt::*;
 use crate::settings::{self, apply_items, in_apply};
 use crate::timeutil::{self, local, parse_date, total_seconds};
 use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub type Rec = Obj;
 
@@ -190,7 +191,8 @@ pub fn _bench_rows(
     let day_date = parse_date(&day)?;
     let after: Vec<(&str, f64)> = rows
         .iter()
-        .filter(|(d, _, _)| d.as_str() >= day.as_str())
+        // a snapshot of that day where the card is still pending was taken before the change
+        .filter(|(d, st, _)| d.as_str() > day.as_str() || (*d == day && st != "todo"))
         .filter_map(|(d, _, imp)| Some((d.as_str(), (*imp)?)))
         .collect();
     let last = after.last()?.0.to_string();
@@ -1659,6 +1661,10 @@ pub fn reread_rec(
     Ok(Some(rec))
 }
 
+fn long_cache(rows: &[ChainRow]) -> bool {
+    rows.iter().map(|r| r.cw1h).sum::<f64>() > rows.iter().map(|r| r.cw5).sum::<f64>()
+}
+
 /// Which cache duration pays off, measured on the user's own pauses.
 pub fn ttl_rec(
     con: &rusqlite::Connection,
@@ -1680,27 +1686,33 @@ pub fn ttl_rec(
     }
     let done_rows = db::q(
         con,
-        "SELECT id, day FROM applied WHERE id IN ('ttl-1h', 'ttl-5m')",
+        "SELECT id, at, day FROM applied WHERE id IN ('ttl-1h', 'ttl-5m')",
         &[],
     )?;
     let done: HashMap<String, Option<String>> = done_rows
         .iter()
         .map(|r| (str_of(r, "id"), opt_str(r, "day")))
         .collect();
-    // after applying, only what happened since says whether the setting works
-    let changed = |id: &str, day: &str| {
-        done.get(id)
-            .and_then(Option::as_deref)
-            .is_some_and(|d| day < d)
-    };
+    // one row at most: applying one of the two closes the other
+    let since = done_rows.first().and_then(|r| local(r.get("at")?));
     let mut one = Acc::default();
     let mut five = Acc::default();
     // the longer cache is wasted most where there are no pauses: every session that paid it counts
     let mut paid_long = Acc::default();
+    let mut parts: Vec<&[ChainRow]> = Vec::new();
     for (_, rows) in chain {
-        let h1 = rows.iter().map(|r| r.cw1h).sum::<f64>() > rows.iter().map(|r| r.cw5).sum::<f64>();
-        let applied_as = if h1 { "ttl-5m" } else { "ttl-1h" };
-        for r in rows.iter().filter(|r| !changed(applied_as, &r.day)) {
+        // after applying, only what happened since says whether the setting works, also in open sessions
+        let from = since.map_or(0, |at| {
+            let cut = rows.partition_point(|r| r.t.is_none_or(|t| t < at));
+            // the first reply after the change may have been asked for before it
+            cut + cut.min(1)
+        });
+        parts.extend(rows.get(from..).filter(|p| !p.is_empty()));
+    }
+    let replied_since = !parts.is_empty();
+    for rows in parts {
+        let h1 = long_cache(rows);
+        for r in rows {
             let p = lookup.get(&r.model);
             let extra = r.cw * (price_f(p, "cache_write_1h") - price_f(p, "cache_write_5m")) / 1e6;
             if h1 {
@@ -1718,7 +1730,7 @@ pub fn ttl_rec(
                 continue;
             };
             let dt = total_seconds(rt, pt);
-            if !(dt > 300.0 && dt <= 3600.0) || changed(applied_as, &r.day) {
+            if !(dt > 300.0 && dt <= 3600.0) {
                 continue;
             }
             let p = lookup.get(&r.model);
@@ -1755,7 +1767,7 @@ pub fn ttl_rec(
     if to5 == 0.0 && to1 == 0.0 && done.is_empty() {
         return Ok(None);
     }
-    let rid = if if to5 != 0.0 || to1 != 0.0 {
+    let advice = if if to5 != 0.0 || to1 != 0.0 {
         to5 >= to1
     } else {
         done.contains_key("ttl-5m")
@@ -1764,18 +1776,30 @@ pub fn ttl_rec(
     } else {
         "ttl-1h"
     };
-    let save = if rid == "ttl-5m" { to5 } else { to1 };
-    let d = if rid == "ttl-5m" { &paid_long } else { &five };
+    let save = if advice == "ttl-5m" { to5 } else { to1 };
+    let d = if advice == "ttl-5m" {
+        &paid_long
+    } else {
+        &five
+    };
+    // a pause or two prove nothing: for a week the applied card stays, instead of giving way to the opposite one
+    let today = timeutil::today_local();
+    let on_trial = done_rows.first().filter(|r| {
+        settings::in_force(app, &str_of(r, "id"))
+            && parse_date(&str_of(r, "day"))
+                .is_some_and(|day| timeutil::days_between(today, day) < BENCH_DAYS)
+    });
+    let rid = &on_trial.map_or(advice.to_string(), |r| str_of(r, "id"));
     let applied_day = done.get(rid).cloned().flatten().filter(|x| !x.is_empty());
     let status = if applied_day.is_none() {
         "todo"
-    } else if save != 0.0 {
+    } else if save != 0.0 || !replied_since {
         "warn"
     } else {
         "ok"
     };
     let es = ctx.is_es(app);
-    let (mut evidence, action) = if rid == "ttl-5m" {
+    let (mut evidence, action) = if advice == "ttl-5m" {
         let ev = ctx.trf(app,
             format!("Your sessions use the 1-hour cache: writing it cost {} more than a 5-minute one, and it only saved {} across {} pause(s) of 5 to 60 minutes. Net: {} lost.", ctx.money(app, one.extra, 1), ctx.money(app, one.kept, 1), one.pauses, ctx.money(app, save, 1)),
             format!("Tus sesiones usan la caché de 1 hora: escribirla costó {} más que la de 5 minutos, y solo ahorró {} en {} pausa(s) de 5 a 60 minutos. Neto: {} perdidos.", ctx.money(app, one.extra, 1), ctx.money(app, one.kept, 1), one.pauses, ctx.money(app, save, 1)));
@@ -1800,14 +1824,28 @@ pub fn ttl_rec(
         );
         evidence = prefix
             + if save != 0.0 {
-                evidence.push_str(ctx.tr(
-                    app,
-                    " The other duration keeps being written, so the setting is not taking effect.",
-                    " Se sigue escribiendo la otra duración, así que el ajuste no está surtiendo efecto.",
-                ));
+                evidence.push_str(if rid == advice {
+                    ctx.tr(
+                        app,
+                        " The other duration keeps being written, so the setting is not taking effect.",
+                        " Se sigue escribiendo la otra duración, así que el ajuste no está surtiendo efecto.",
+                    )
+                } else {
+                    ctx.tr(
+                        app,
+                        " With less than a week of data it is too soon to change it back.",
+                        " Con menos de una semana de datos es pronto para cambiarlo.",
+                    )
+                });
                 &evidence
-            } else {
+            } else if replied_since {
                 ctx.tr(app, "The sessions in this period no longer lose money on the cache duration.", "Las sesiones de este periodo ya no pierden dinero por la duración de la caché.")
+            } else {
+                ctx.tr(
+                    app,
+                    "Not enough replies since then in this period to check it with.",
+                    "Desde entonces no hay respuestas suficientes en este periodo para comprobarlo.",
+                )
             };
     }
     let sample = if applied_day.is_none() {
@@ -2158,18 +2196,27 @@ pub fn codex_recs(
 }
 
 /// The window depends on the model; past this every reply resends a lot with any of them.
-const OPENCODE_CTX: i64 = 128_000;
+const LONG_CTX: i64 = 128_000;
 
-/// Improvement cards for OpenCode, from its own rows (`w` already keeps only them) and the size of its global AGENTS.md.
-/// The actions are OpenCode's (/new, /compact, opencode.json, AGENTS.md), never Claude Code's.
-pub fn opencode_recs(
+/// Improvement cards for OpenCode, Pi, Kilo Code and Command Code, from the rows of one of them (`w` already keeps only
+/// those) and the size of its global AGENTS.md. The four share /new, /compact and compacting by themselves only when
+/// the window is almost full.
+pub fn agent_recs(
     con: &rusqlite::Connection,
     ctx: &Ctx,
     app: &App,
     w: &str,
     a: &[SqlArg],
     t: &Obj,
+    src: &str,
 ) -> Result<Vec<Rec>, String> {
+    let name = agent_name(src);
+    let (rules, rules_file) = match src {
+        "pi" => ("~/.pi/agent/AGENTS.md", &app.paths.pi_agents),
+        "kilo" => ("~/.config/kilo/AGENTS.md", &app.paths.kilo_agents),
+        "commandcode" => ("~/.commandcode/AGENTS.md", &app.paths.commandcode_agents),
+        _ => ("~/.config/opencode/AGENTS.md", &app.paths.opencode_agents),
+    };
     let (p_inp, p_cr, p_out, p_cw) = (
         t_str(t, "inp"),
         t_str(t, "cr"),
@@ -2180,7 +2227,7 @@ pub fn opencode_recs(
     let rows = db::q(
         con,
         &format!(
-            "SELECT COUNT(*) turns, COALESCE(SUM(inp+cw5),0) fresh, COALESCE(SUM(cr),0) cr, COALESCE(SUM({all}),0) cost, \
+            "SELECT COUNT(*) turns, COALESCE(SUM(inp+cw5+cw1h),0) fresh, COALESCE(SUM(cr),0) cr, COALESCE(SUM({all}),0) cost, \
              COALESCE(SUM({p_inp}+{p_cw}),0) c_fresh, COALESCE(SUM(CASE WHEN sidechain=1 THEN {all} END),0) c_sub, \
              COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END) subs FROM msgs WHERE {w}"
         ),
@@ -2205,23 +2252,25 @@ pub fn opencode_recs(
         );
         m.insert("tools".to_string(), Value::Array(Vec::new()));
         m.extend(fields);
-        let title = format!("OpenCode: {}", str_of(&m, "title"));
-        m.insert("title".to_string(), val_s(&title));
+        for (k, start) in [("id", format!("{src}-")), ("title", format!("{name}: "))] {
+            let text = start + &str_of(&m, k);
+            m.insert(k.to_string(), val_s(&text));
+        }
         recs.push(m);
     };
 
     // 1) Long sessions: every reply resends the whole conversation
-    let size = "(inp+cr+cw5)";
+    let size = "(inp+cr+cw5+cw1h)";
     let big = db::q(
         con,
         &format!(
-            "SELECT session, MAX({size}) peak, SUM((CASE WHEN {size}>{OPENCODE_CTX} THEN ({p_inp}+{p_cr}+{p_cw})*(1-{OPENCODE_CTX}.0/{size}) ELSE 0 END)) over \
-             FROM msgs WHERE sidechain=0 AND {w} GROUP BY session HAVING peak > {OPENCODE_CTX} ORDER BY peak DESC"
+            "SELECT session, MAX({size}) peak, SUM((CASE WHEN {size}>{LONG_CTX} THEN ({p_inp}+{p_cr}+{p_cw})*(1-{LONG_CTX}.0/{size}) ELSE 0 END)) over \
+             FROM msgs WHERE sidechain=0 AND {w} GROUP BY session HAVING peak > {LONG_CTX} ORDER BY peak DESC"
         ),
         a,
     )?;
     let c_over: f64 = big.iter().map(|x| f_of(x, "over")).sum::<f64>() + 0.0;
-    let line = tok(OPENCODE_CTX as f64);
+    let line = tok(LONG_CTX as f64);
     let (top_en, top_es) = big.first().map_or_else(Default::default, |x| {
         let peak = tok(f_of(x, "peak"));
         (
@@ -2230,7 +2279,7 @@ pub fn opencode_recs(
         )
     });
     add(obj! {
-        "id" => val_s("opencode-ctx"),
+        "id" => val_s("ctx"),
         "title" => val_s(&ctx.trf(app,
             format!("Long sessions resend the whole conversation (over {line})"),
             format!("Las sesiones largas reenvían toda la conversación (más de {line})"))),
@@ -2238,10 +2287,11 @@ pub fn opencode_recs(
         "impact" => val_f(c_over),
         "impact_note" => val_s(ctx.tr(app, "upper bound: cost of the context above the line", "techo: coste del contexto por encima de la línea")),
         "evidence" => val_s(&ctx.trf(app,
-            format!("{} session(s) went past {line} tokens of context{top_en}. Each reply resends it all: the part above the line cost ~{} ({}% of OpenCode's cost).", big.len(), money(c_over), pf(pct(c_over), 0)),
-            format!("{} sesión(es) pasaron de {line} tokens de contexto{top_es}. Cada respuesta lo reenvía entero: la parte por encima costó ~{} (el {}% del coste de OpenCode).", big.len(), money(c_over), pf(pct(c_over), 0)))),
-        "action" => val_s(ctx.tr(app, "Start a new session (/new) when you switch task and /compact a long one before carrying on. OpenCode only compacts by itself when the model's window is almost full.",
-            "Abre una sesión nueva (/new) al cambiar de tarea y haz /compact en una larga antes de seguir. OpenCode solo compacta por su cuenta cuando la ventana del modelo está casi llena.")),
+            format!("{} session(s) went past {line} tokens of context{top_en}. Each reply resends it all: the part above the line cost ~{} ({}% of {name}'s cost).", big.len(), money(c_over), pf(pct(c_over), 0)),
+            format!("{} sesión(es) pasaron de {line} tokens de contexto{top_es}. Cada respuesta lo reenvía entero: la parte por encima costó ~{} (el {}% del coste de {name}).", big.len(), money(c_over), pf(pct(c_over), 0)))),
+        "action" => val_s(&ctx.trf(app,
+            format!("Start a new session (/new) when you switch task and /compact a long one before carrying on. {name} only compacts by itself when the model's window is almost full."),
+            format!("Abre una sesión nueva (/new) al cambiar de tarea y haz /compact en una larga antes de seguir. {name} solo compacta por su cuenta cuando la ventana del modelo está casi llena."))),
         "verify" => val_s(&ctx.trf(app,
             format!("New sessions stop going past {line}."),
             format!("Las sesiones nuevas dejan de pasar de {line}."))),
@@ -2260,7 +2310,7 @@ pub fn opencode_recs(
     };
     let good = hit >= 80.0;
     add(obj! {
-        "id" => val_s("opencode-cache"),
+        "id" => val_s("cache"),
         "title" => val_s(ctx.tr(app, "Input read from the cache", "Entrada leída de la caché")),
         "status" => val_s(if good { "ok" } else { "todo" }),
         "impact" => val_f(if good { 0.0 } else { c_fresh * 0.5 }),
@@ -2288,29 +2338,63 @@ pub fn opencode_recs(
         let c_sub = f_of(k, "c_sub");
         let share = pct(c_sub);
         let dear = share > 25.0;
+        let (cost_en, cost_es) = (
+            format!("cost {} ({}% of {name}'s cost)", money(c_sub), pf(share, 0)),
+            format!(
+                "costaron {} (el {}% del coste de {name})",
+                money(c_sub),
+                pf(share, 0)
+            ),
+        );
+        let config = if src == "kilo" {
+            "kilo.json"
+        } else {
+            "opencode.json"
+        };
+        let (evidence, action, prompt) = if src == "pi" {
+            (
+                ctx.trf(app,
+                    format!("{subs} tool call(s) used a model on their own and {cost_en}. Pi has no subagents: an extension runs them."),
+                    format!("{subs} llamada(s) a herramientas usaron un modelo por su cuenta y {cost_es}. Pi no trae subagentes: los lanza una extensión.")),
+                ctx.tr(app, "Give the extension that runs them a cheaper model for searching and reading.",
+                    "Da a la extensión que los lanza un modelo más barato para buscar y leer.").to_string(),
+                ctx.tr(app, "Find which of my Pi extensions runs subagents or calls a model on its own, and propose a cheaper model, from the providers I already have, for what only searches or reads. Show me the diff before saving.",
+                    "Busca cuál de mis extensiones de Pi lanza subagentes o llama a un modelo por su cuenta y propón un modelo más barato, de los proveedores que ya tengo, para lo que solo busca o lee. Enséñame el diff antes de guardar.").to_string(),
+            )
+        } else {
+            (
+                ctx.trf(app,
+                    format!("{subs} subagent(s) {cost_en}. A subagent without a model of its own uses the one of the session that calls it."),
+                    format!("{subs} subagente(s) {cost_es}. Un subagente sin modelo propio usa el de la sesión que lo llama.")),
+                ctx.trf(app,
+                    format!("Give the subagents that search or read a cheaper model in {config}."),
+                    format!("Da a los subagentes que buscan o leen un modelo más barato en {config}.")),
+                ctx.trf(app,
+                    format!("Look at the subagents I use in {name} and propose a cheaper model, from the providers I already have, for the ones that only search or read. Set it in {config} with the keys my {name} version uses, without touching anything else. Show me the diff before saving."),
+                    format!("Mira los subagentes que uso en {name} y propón un modelo más barato, de los proveedores que ya tengo, para los que solo buscan o leen. Ponlo en {config} con las claves que use mi versión de {name}, sin tocar nada más. Enséñame el diff antes de guardar.")),
+            )
+        };
         add(obj! {
-            "id" => val_s("opencode-subagents"),
+            "id" => val_s("subagents"),
             "title" => val_s(ctx.tr(app, "Subagents", "Subagentes")),
             "status" => val_s(if dear { "todo" } else { "info" }),
             "impact" => val_f(if dear { c_sub * 0.5 } else { 0.0 }),
             "impact_note" => val_s(ctx.tr(app, "assuming a model at half the price", "suponiendo un modelo a mitad de precio")),
-            "evidence" => val_s(&ctx.trf(app,
-                format!("{subs} subagent(s) cost {} ({}% of OpenCode's cost). A subagent without a model of its own uses the one of the session that calls it.", money(c_sub), pf(share, 0)),
-                format!("{subs} subagente(s) costaron {} (el {}% del coste de OpenCode). Un subagente sin modelo propio usa el de la sesión que lo llama.", money(c_sub), pf(share, 0)))),
+            "evidence" => val_s(&evidence),
             "action" => val_s(if dear {
-                ctx.tr(app, "Give the subagents that search or read a cheaper model in opencode.json.",
-                    "Da a los subagentes que buscan o leen un modelo más barato en opencode.json.")
+                &action
             } else {
                 ctx.tr(app, "They cost little: leave them as they are.", "Cuestan poco: déjalos como están.")
             }),
-            "verify" => val_s(ctx.tr(app, "Subagents drop below 25% of OpenCode's cost.", "Los subagentes bajan del 25% del coste de OpenCode.")),
+            "verify" => val_s(&ctx.trf(app,
+                format!("Subagents drop below 25% of {name}'s cost."),
+                format!("Los subagentes bajan del 25% del coste de {name}."))),
             "tradeoff" => val_s(ctx.tr(app, "A cheaper model can miss things on hard tasks.", "Un modelo más barato puede fallar en tareas difíciles.")),
             "metric" => val_f(round_n(share, 1)),
-            "metric_label" => val_s(ctx.tr(app, "% of OpenCode's cost on subagents", "% del coste de OpenCode en subagentes")),
-            "prompt" => val_s(if dear {
-                ctx.tr(app, "Look at the subagents I use in OpenCode and propose a cheaper model, from the providers I already have, for the ones that only search or read. Set it in opencode.json with the keys my OpenCode version uses, without touching anything else. Show me the diff before saving.",
-                    "Mira los subagentes que uso en OpenCode y propón un modelo más barato, de los proveedores que ya tengo, para los que solo buscan o leen. Ponlo en opencode.json con las claves que use mi versión de OpenCode, sin tocar nada más. Enséñame el diff antes de guardar.")
-            } else { "" }),
+            "metric_label" => val_s(&ctx.trf(app,
+                format!("% of {name}'s cost on subagents"),
+                format!("% del coste de {name} en subagentes"))),
+            "prompt" => val_s(if dear { &prompt } else { "" }),
         });
     }
 
@@ -2325,7 +2409,7 @@ pub fn opencode_recs(
     let many = n >= 3;
     let (sum, top) = (tok(f_of(&outs, "ch") / 4.0), tok(f_of(&outs, "top") / 4.0));
     add(obj! {
-        "id" => val_s("opencode-tool-output"),
+        "id" => val_s("tool-output"),
         "title" => val_s(ctx.tr(app, "Long tool outputs stay in the session", "Las salidas largas de herramientas se quedan en la sesión")),
         "status" => val_s(if many { "todo" } else { "ok" }),
         "impact" => Value::Null,
@@ -2344,36 +2428,38 @@ pub fn opencode_recs(
         "tradeoff" => val_s(ctx.tr(app, "Sometimes it will have to run a command twice to see more.", "A veces tendrá que repetir un comando para ver más.")),
         "metric" => val_i(n),
         "metric_label" => val_s(ctx.tr(app, "outputs over ~5K tokens", "salidas de más de ~5K tokens")),
-        "prompt" => val_s(if many {
-            ctx.tr(app, "Add a short rule to ~/.config/opencode/AGENTS.md (create it if missing, keep what is there): limit command output at the source (rg -m 50, head -n 100 or Select-Object -First 100, git diff --stat before the full diff) and read files by ranges. Show me the diff before saving.",
-                "Añade una regla corta a ~/.config/opencode/AGENTS.md (créalo si no existe y conserva lo que haya): limitar la salida de los comandos en origen (rg -m 50, head -n 100 o Select-Object -First 100, git diff --stat antes del diff completo) y leer ficheros por tramos. Enséñame el diff antes de guardar.")
-        } else { "" }),
+        "prompt" => val_s(&if many {
+            ctx.trf(app,
+                format!("Add a short rule to {rules} (create it if missing, keep what is there): limit command output at the source (rg -m 50, head -n 100 or Select-Object -First 100, git diff --stat before the full diff) and read files by ranges. Show me the diff before saving."),
+                format!("Añade una regla corta a {rules} (créalo si no existe y conserva lo que haya): limitar la salida de los comandos en origen (rg -m 50, head -n 100 o Select-Object -First 100, git diff --stat antes del diff completo) y leer ficheros por tramos. Enséñame el diff antes de guardar."))
+        } else { String::new() }),
     });
 
     // 5) A long global AGENTS.md is sent with every request
-    let chars = std::fs::metadata(&app.paths.opencode_agents)
+    let chars = std::fs::metadata(rules_file)
         .ok()
         .filter(|m| m.is_file())
         .map_or(0, |m| m.len() as i64);
     if chars > 8000 {
         let (turns, size) = (i_of(k, "turns"), tok(chars as f64 / 4.0));
         add(obj! {
-            "id" => val_s("opencode-agents-md"),
+            "id" => val_s("agents-md"),
             "title" => val_s(ctx.tr(app, "Your AGENTS.md goes with every request", "Tu AGENTS.md va en cada petición")),
             "status" => val_s("todo"),
             "impact" => Value::Null,
             "impact_note" => val_s(ctx.tr(app, "cheap when it is read from the cache, but on every turn", "barato cuando se lee de la caché, pero en cada turno")),
             "evidence" => val_s(&ctx.trf(app,
-                format!("~/.config/opencode/AGENTS.md has {chars} characters (~{size} tokens) and goes into all {turns} requests."),
-                format!("~/.config/opencode/AGENTS.md tiene {chars} caracteres (~{size} tokens) y va en las {turns} peticiones."))),
+                format!("{rules} has {chars} characters (~{size} tokens) and goes into all {turns} requests."),
+                format!("{rules} tiene {chars} caracteres (~{size} tokens) y va en las {turns} peticiones."))),
             "action" => val_s(ctx.tr(app, "Keep only the rules that apply everywhere; move the rest to each project's AGENTS.md.",
                 "Deja solo las reglas que valen para todo; lo demás, al AGENTS.md de cada proyecto.")),
             "verify" => val_s(ctx.tr(app, "It drops under 8,000 characters.", "Baja de 8.000 caracteres.")),
             "tradeoff" => val_s(ctx.tr(app, "None if what moves goes to the right project.", "Ninguna si lo que se mueve va al proyecto correcto.")),
             "metric" => val_i(chars),
             "metric_label" => val_s(ctx.tr(app, "characters", "caracteres")),
-            "prompt" => val_s(ctx.tr(app, "Review ~/.config/opencode/AGENTS.md and propose a shorter version that keeps only the rules for every project. Show me the diff before saving.",
-                "Revisa ~/.config/opencode/AGENTS.md y propón una versión más corta que deje solo las reglas para todos los proyectos. Enséñame el diff antes de guardar.")),
+            "prompt" => val_s(&ctx.trf(app,
+                format!("Review {rules} and propose a shorter version that keeps only the rules for every project. Show me the diff before saving."),
+                format!("Revisa {rules} y propón una versión más corta que deje solo las reglas para todos los proyectos. Enséñame el diff antes de guardar."))),
         });
     }
     Ok(recs)
@@ -2659,6 +2745,241 @@ pub fn mcp_rec(
         out.push(rec);
     }
     Ok(out)
+}
+
+/// How long something has to be on offer before not using it means something.
+const UNUSED_DAYS: i64 = 14;
+
+/// Every request carries the name and description of each skill and agent: what the ones never called cost,
+/// and how to turn off each of them.
+pub fn unused_rec(
+    con: &rusqlite::Connection,
+    ctx: &Ctx,
+    app: &App,
+    agent: &str,
+    fx: &Obj,
+    lists: &Lists,
+) -> Result<Option<Rec>, String> {
+    let claude = agent == "claude";
+    let sessions = i_of(fx, "listed");
+    if sessions < 3 {
+        return Ok(None);
+    }
+    let rows = db::q(con, "SELECT kind, name FROM used WHERE src=?", &[s(agent)])?;
+    let used: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (str_of(r, "kind"), str_of(r, "name")))
+        .collect();
+    // the prefix is optional when it is typed
+    let short = |name: &str| name.rsplit(':').next().unwrap_or(name).to_lowercase();
+    let calls: HashSet<(&str, String)> = used.iter().map(|(k, n)| (k.as_str(), short(n))).collect();
+    // `name (other)` can be called with both
+    let is_used = |kind: &str, name: &str| {
+        let mut names = name.trim_end_matches(')').split(" (");
+        names.any(|n| calls.contains(&(kind, short(n))))
+    };
+
+    // a plugin is turned off whole: using anything of it keeps the rest
+    let (mut plugins, own) = if claude {
+        (plain_plugins(app), own_agents(app))
+    } else {
+        Default::default()
+    };
+    for (kind, name) in used.iter().chain(lists.keys()) {
+        if let Some((plugin, _)) = name.split_once(':').filter(|_| is_used(kind, name)) {
+            plugins.remove(plugin);
+        }
+    }
+    if !plugins.is_empty() {
+        for r in db::q(
+            con,
+            "SELECT DISTINCT name FROM tools WHERE name LIKE 'mcp\\_\\_plugin\\_%' ESCAPE '\\'",
+            &[],
+        )? {
+            let tool = str_of(&r, "name");
+            plugins.retain(|p, _| !tool.starts_with(&format!("mcp__plugin_{}_", tool_prefix(p))));
+        }
+    }
+    // what Claude does not see is not in the lists, and it can be typed without the prefix
+    plugins.retain(|_, dir| {
+        let files = ["commands", "skills"].map(|d| paths::glob_dir(&paths::join(dir, d)));
+        !files.iter().flatten().any(|file| {
+            let name = file.file_stem().unwrap_or_default().to_string_lossy();
+            is_used("skills", &name)
+        })
+    });
+
+    // what the last sessions still load, if it is not new. Opening the lists of thousands of sessions
+    // takes long: the ones just before that date are enough
+    let old = timeutil::today_local() - chrono::Duration::days(UNUSED_DAYS);
+    let rows = db::q(
+        con,
+        "SELECT kind, key name FROM (SELECT kind, ts, names, \
+         ROW_NUMBER() OVER (PARTITION BY kind ORDER BY ts DESC) n, \
+         ROW_NUMBER() OVER (PARTITION BY kind, ts < ?2 ORDER BY ts DESC) before FROM startup \
+         WHERE src=?1 AND kind IN ('skills', 'agents')), json_each(names) \
+         WHERE n <= 5 OR (ts < ?2 AND before <= 50) \
+         GROUP BY kind, key HAVING MIN(n) <= 5 AND MIN(ts) < ?2",
+        &[s(agent), s(&old.format("%Y-%m-%d").to_string())],
+    )?;
+    let settled: HashSet<(String, String)> = rows
+        .iter()
+        .map(|r| (str_of(r, "kind"), str_of(r, "name")))
+        .collect();
+
+    // how it is turned off, and its name -> tokens per session
+    let mut off: BTreeMap<(&str, &str), f64> = BTreeMap::new();
+    let (mut skills, mut agents, mut cost) = (0, 0, 0.0);
+    for (item, (tokens, _, price)) in lists {
+        let (kind, name) = (item.0.as_str(), item.1.as_str());
+        if is_used(kind, name) || !settled.contains(item) {
+            continue;
+        }
+        let key = match name.split_once(':') {
+            Some(("anthropic-skills", skill)) if claude => ("claude.ai", skill),
+            Some((plugin, _)) if plugins.contains_key(plugin) => ("plugin", plugin),
+            // from an MCP server, or from a plugin that is not turned on here
+            Some(_) if claude => continue,
+            None if kind == "agents" && !own.contains(name) => continue,
+            _ => (kind, name),
+        };
+        *off.entry(key).or_default() += tokens / sessions as f64;
+        cost += price;
+        if kind == "skills" {
+            skills += 1;
+        } else {
+            agents += 1;
+        }
+    }
+    let tokens: f64 = off.values().sum();
+    if tokens < 2000.0 {
+        return Ok(None);
+    }
+
+    let count = |and: &str, an_agent: &str| match (skills, agents) {
+        (n, 0) => format!("{n} skill(s)"),
+        (0, n) => format!("{n} {an_agent}"),
+        (n, m) => format!("{n} skill(s) {and} {m} {an_agent}"),
+    };
+    let (what_en, what_es) = (count("and", "agent(s)"), count("y", "agente(s)"));
+    let mut top: Vec<_> = off.iter().collect();
+    top.sort_by(|a, b| b.1.total_cmp(a.1));
+    let top: Vec<String> = top
+        .iter()
+        .take(5)
+        .map(|((way, name), n)| {
+            let plugin = if *way == "plugin" { "plugin " } else { "" };
+            format!("{plugin}{name} (~{})", fmt_tok(ctx, app, **n))
+        })
+        .collect();
+    let top = top.join(", ");
+    let first = db::q(
+        con,
+        "SELECT MIN(ts) ts FROM startup WHERE src=? AND kind IN ('skills', 'agents')",
+        &[s(agent)],
+    )?;
+    let since = first
+        .first()
+        .and_then(|r| local(&r["ts"]))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+
+    let names = |way: &str| -> String {
+        let of_way = off.keys().filter(|(w, _)| *w == way);
+        of_way.map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
+    };
+    let mut action: Vec<String> = Vec::new();
+    let mut prompt: Vec<String> = Vec::new();
+    let mut step = |way: &str, act: (&str, &str), ask: (&str, &str)| {
+        let list = names(way);
+        if !list.is_empty() {
+            action.push(ctx.tr(app, act.0, act.1).replace("{}", &list));
+            if !ask.0.is_empty() {
+                prompt.push(format!("{}: {list}.", ctx.tr(app, ask.0, ask.1)));
+            }
+        }
+    };
+    if claude {
+        step("plugin",
+            ("Turn off the plugins in /plugin > Installed.", "Desactiva los plugins en /plugin > Installed."),
+            ("Plugins to turn off in enabledPlugins of ~/.claude/settings.json, after checking what else each one brings",
+             "Plugins que desactivar en enabledPlugins de ~/.claude/settings.json, tras mirar qué más trae cada uno"));
+        step("skills",
+            ("Leave the skills that are not from a plugin only for when you type them: \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json (/skills does it for one project).",
+             "Deja las skills que no son de un plugin solo para cuando las escribas tú: \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json (/skills lo hace en un solo proyecto)."),
+            ("Skills to set to \"user-invocable-only\" in skillOverrides of ~/.claude/settings.json, without touching the files of any project (disable-model-invocation: true in the frontmatter if it is a file of ~/.claude/commands)",
+             "Skills que poner a \"user-invocable-only\" en skillOverrides de ~/.claude/settings.json, sin tocar los ficheros de ningún proyecto (disable-model-invocation: true en el frontmatter si es un fichero de ~/.claude/commands)"));
+        step(
+            "agents",
+            (
+                "Move the agents out of ~/.claude/agents.",
+                "Saca los agentes de ~/.claude/agents.",
+            ),
+            (
+                "Agents to move from ~/.claude/agents to a folder that is not loaded",
+                "Agentes que mover de ~/.claude/agents a una carpeta que no se cargue",
+            ),
+        );
+        step("claude.ai",
+            ("The ones from claude.ai ({}) are turned off there, in Customize > Skills. Some of Anthropic's always come: only syncClaudeAiSkills: false in ~/.claude/settings.json stops them, and it stops all of them.",
+             "Las de claude.ai ({}) se desactivan allí, en Customize > Skills. Algunas de Anthropic vienen siempre: solo las quita syncClaudeAiSkills: false en ~/.claude/settings.json, y las quita todas."),
+            ("", ""));
+    } else if agent == "pi" {
+        step("skills",
+            ("Turn them off with pi config. To keep one for when you type /skill:name, put disable-model-invocation: true in the frontmatter of its SKILL.md instead.",
+             "Desactívalas con pi config. Si quieres conservar alguna para cuando escribas /skill:nombre, pon en su lugar disable-model-invocation: true en el frontmatter de su SKILL.md."),
+            ("Skills to turn off in ~/.pi/agent/settings.json, each one as -path in \"skills\", or in the \"skills\" of its package if it comes from one (without touching the files of the skills)",
+             "Skills que desactivar en ~/.pi/agent/settings.json, cada una como -ruta en \"skills\", o en el \"skills\" de su paquete si viene de uno (sin tocar los ficheros de las skills)"));
+    } else {
+        step("skills",
+            ("Turn them off in ~/.codex/config.toml: a [[skills.config]] entry with enabled = false for each one, or its whole plugin.",
+             "Desactívalas en ~/.codex/config.toml: una entrada [[skills.config]] con enabled = false por cada una, o su plugin entero."),
+            ("Skills to turn off in ~/.codex/config.toml, with a [[skills.config]] entry and enabled = false, or with their plugin if all of its skills are here (don't show or touch any other line of the file)",
+             "Skills que desactivar en ~/.codex/config.toml, con una entrada [[skills.config]] y enabled = false, o con su plugin si están aquí todas las suyas (no enseñes ni toques ninguna otra línea del fichero)"));
+    }
+    if !prompt.is_empty() {
+        prompt.insert(0, ctx.trf(app,
+            format!("I have not used any of these since {since}, and their descriptions go into every request. Propose how to stop loading them and show me the diff before saving."),
+            format!("No he usado nada de esto desde el {since}, y sus descripciones van en cada petición. Propón cómo dejar de cargarlo y enséñame el diff antes de guardar.")));
+    }
+    let title = ctx.trf(
+        app,
+        format!("Your sessions load {what_en} you don't use"),
+        format!("Tus sesiones cargan {what_es} que no usas"),
+    );
+    let money = ctx.money(app, cost, 2);
+    let size = fmt_tok(ctx, app, tokens);
+    let rec = match obj! {
+        "id" => val_s(&if claude { "unused-skills".to_string() } else { format!("{agent}-unused-skills") }),
+        "title" => val_s(&if claude { title } else { format!("{}: {title}", agent_name(agent)) }),
+        "status" => val_s("todo"),
+        "impact" => val_f(cost),
+        "impact_note" => val_s(ctx.tr(app, "their share of the fixed cost of every session", "su parte del coste fijo de cada sesión")),
+        "confidence" => val_s(ctx.tr(app, "medium", "media")),
+        "evidence" => val_s(&ctx.trf(app,
+            format!("Every request carries the name and description of each skill and agent. Not one of these has been used since {since}: on average, ~{size} tokens in each of {sessions} session(s), ~{money} in the period. The heaviest: {top}."),
+            format!("Cada petición lleva el nombre y la descripción de cada skill y agente. Estos no se han usado ni una vez desde el {since}: de media, ~{size} tokens en cada una de {sessions} sesión(es), ~{money} en el periodo. Los que más ocupan: {top}."))),
+        "action" => val_s(&action.join(" ")),
+        "verify" => val_s(ctx.tr(app, "In new sessions, the fixed cost card shows skills and agents smaller.", "En las sesiones nuevas, la tarjeta de coste fijo muestra skills y agentes más pequeños.")),
+        "tradeoff" => val_s(if claude {
+            ctx.tr(app, "Claude stops picking them by itself: you have to type /name, or turn the plugin or the agent back on. An agent can count on one of these skills. If the descriptions were being cut to fit, the ones that stay grow back a little.",
+                "Claude deja de elegirlos por su cuenta: hay que escribir /nombre, o volver a activar el plugin o el agente. Un agente puede contar con una de estas skills. Si las descripciones se estaban recortando para caber, las que se quedan crecen un poco.")
+        } else if agent == "pi" {
+            ctx.tr(app, "Pi stops picking them by itself. The ones turned off with pi config do not answer to /skill:name either, until you turn them back on.",
+                "Pi deja de elegirlas por su cuenta. Las que desactives con pi config tampoco responden a /skill:nombre hasta que las vuelvas a activar.")
+        } else {
+            ctx.tr(app, "Codex stops picking them by itself. If the descriptions were being cut to fit, the ones that stay grow back a little.",
+                "Codex deja de elegirlas por su cuenta. Si las descripciones se estaban recortando para caber, las que se quedan crecen un poco.")
+        }),
+        "metric" => val_i(round_int(tokens)),
+        "metric_label" => val_s(ctx.tr(app, "tokens per session", "tokens por sesión")),
+        "tools" => Value::Array(Vec::new()),
+        "prompt" => val_s(&prompt.join(" ")),
+    } {
+        Value::Object(m) => m,
+        _ => Obj::new(),
+    };
+    Ok(Some(rec))
 }
 
 // ---------------------------------------------------------------- dynamic findings

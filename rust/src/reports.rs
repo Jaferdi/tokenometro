@@ -5,7 +5,7 @@ use crate::config::{short_path, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::data::{branches, fixed_cost, fmt_tok, recs_file_path};
 use crate::db::{self, s, SqlArg};
 use crate::paths::join;
-use crate::prices::{cost_expr_for, cost_terms_for, currency_cfg, load_prices, unpriced_indices};
+use crate::prices::{cost_expr_for, cost_terms_for, currency_cfg, guessed_indices, load_prices};
 use crate::pyfmt::*;
 use crate::recs::{self, benchmark_text, Rec};
 use crate::timeutil::{self, iso_week, weekday_mon0};
@@ -359,8 +359,7 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
     br.retain(|r| !r.contains_key("none"));
     br.truncate(5);
     // measured on Claude's captured requests; other agents would skew the average, as in the dashboard
-    let wc = format!("{} AND src = 'claude'", w);
-    let fx = fixed_cost(&con, ctx, app, &wc, &a, &t, f_of(&now_, "c"))?;
+    let (fx, _) = fixed_cost(&con, app, "claude", w, &a, &t, f_of(&now_, "c"))?;
     let hist_rows = db::q(
         &con,
         "SELECT day, id, status, impact FROM recs_hist WHERE day <= ? ORDER BY day",
@@ -395,7 +394,7 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
     let models = db::q(
         &con,
         &format!(
-            "SELECT model, SUM({}) cost FROM msgs WHERE {} GROUP BY model",
+            "SELECT model, SUM({}) cost, SUM(usd IS NULL) guessed FROM msgs WHERE {} GROUP BY model",
             c_expr, w
         ),
         &a,
@@ -434,7 +433,7 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
         }
     }
     let model_objs: Vec<Obj> = models.clone();
-    let miss_idx = unpriced_indices(&model_objs, &prices);
+    let miss_idx = guessed_indices(&model_objs, &prices);
     let miss: Vec<Obj> = miss_idx.iter().map(|i| models[*i].clone()).collect();
     if as_json {
         let top_sessions: Vec<Value> = top

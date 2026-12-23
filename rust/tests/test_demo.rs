@@ -108,19 +108,38 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
         .expect("the demo prints its address");
     let (_, headers, _) = support::http(port, "GET", &printed, &[], b"");
     let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
-    let body = ureq::get(format!("http://127.0.0.1:{}/api/data?days=30", port))
-        .header("Cookie", &cookie)
-        .call()
-        .unwrap()
-        .body_mut()
-        .read_to_string()
-        .unwrap();
-    let r: Value = serde_json::from_str(&body).unwrap();
+    let data = |days: i64, src: &str| -> Value {
+        let url = format!("http://127.0.0.1:{port}/api/data?days={days}&src={src}");
+        let mut answer = ureq::get(url).header("Cookie", &cookie).call().unwrap();
+        serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap()
+    };
+    let agents = tokenometro::config::SOURCES.len();
+    let week = &data(7, "all")["sources"];
+    assert_eq!(distinct(week, "src"), agents, "{week}");
+    let r = data(30, "all");
     assert_eq!(r["demo"], true);
     assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
     assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);
-    assert!(!r["recs"].as_array().unwrap().is_empty());
+    let recs = r["recs"].as_array().unwrap();
+    let unused = recs.iter().find(|x| x["id"] == "unused-skills");
+    let title = unused.expect("unused-skills")["title"].as_str().unwrap();
+    assert!(
+        title.contains("10 skill(s) and 2 agent(s)"),
+        "the agent that writes tests is the only one in use: {title}"
+    );
+    // every agent that logs what it loads has its breakdown, and it adds up to the size of the start
+    for src in ["claude", "codex", "pi"] {
+        let fixed = &data(30, src)["fixed"];
+        let parts = fixed["parts"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p["k"] == "skills"), "{fixed}");
+        assert_eq!(fixed["listed"], fixed["sessions"], "{fixed}");
+        let sum: i64 = parts.iter().map(|p| p["tokens"].as_i64().unwrap()).sum();
+        assert!(
+            (sum - fixed["base"].as_i64().unwrap()).abs() < 20,
+            "{fixed}"
+        );
+    }
     let saved = r["savings"]["total"].as_f64().unwrap();
     let items = r["savings"]["items"].as_array().unwrap();
     let sum: f64 = items.iter().map(|x| x["total"].as_f64().unwrap()).sum();
@@ -175,6 +194,27 @@ fn a_busy_port_is_an_error_and_leaves_no_folder() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains(&format!("Port {}", port)), "{}", err);
     assert_eq!(leftovers(temp.path()), 0);
+}
+
+#[test]
+fn no_address_until_the_server_answers() {
+    let _l = lock();
+    let _env = Env::new();
+    let temp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut child = Running(
+        demo(temp.path(), &["--port", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    // printed once it has seen that the port is free: from here on, something there never answers
+    assert!(lines.next().unwrap().unwrap().starts_with("Preparing"));
+    let _silent = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let printed: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(printed.is_empty(), "{printed:?}");
+    assert!(!child.0.wait().unwrap().success());
 }
 
 #[test]

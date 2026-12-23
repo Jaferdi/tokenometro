@@ -315,6 +315,24 @@ fn migrate(con: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(err_str)?;
+    // what each session carries before its first answer, and every skill or agent ever called. Of the
+    // transcripts that are gone only the calls to a tool were kept, not what was typed as /name
+    if table_columns(con, "startup")?.is_empty() {
+        con.execute_batch(
+            r#"
+            CREATE TABLE startup(session TEXT, kind TEXT, src TEXT, ts TEXT, chars INTEGER, names TEXT,
+              PRIMARY KEY(session, kind));
+            CREATE TABLE used(src TEXT, kind TEXT, name TEXT, PRIMARY KEY(src, kind, name));
+            INSERT OR IGNORE INTO used
+              SELECT src, 'skills', input_head FROM tools WHERE name='Skill' AND input_head<>'';
+            INSERT OR IGNORE INTO used SELECT 'claude', 'agents', type FROM
+              (SELECT CASE WHEN json_valid(meta) THEN json_extract(meta, '$.agentType') END type FROM agents)
+              WHERE type IS NOT NULL;
+            UPDATE files SET offset=0;
+            "#,
+        )
+        .map_err(err_str)?;
+    }
     if !table_columns(con, "applied")?
         .iter()
         .any(|c| c == "settings")
@@ -328,6 +346,13 @@ fn migrate(con: &Connection) -> Result<(), String> {
     {
         con.execute("ALTER TABLE plan_hist ADD COLUMN start TEXT", [])
             .map_err(err_str)?;
+    }
+    if !table_columns(con, "msgs")?.iter().any(|c| c == "usd") {
+        // the cost the agent itself wrote down. OpenCode always had it: its databases are read again
+        con.execute_batch(
+            "ALTER TABLE msgs ADD COLUMN usd REAL; DELETE FROM codex_files WHERE state LIKE '%\"sig\"%'",
+        )
+        .map_err(err_str)?;
     }
     remask(con)?;
     Ok(())

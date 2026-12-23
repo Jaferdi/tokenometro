@@ -1,7 +1,7 @@
 <h1 align="center"><img alt="Tokenometro" src="docs/banner.svg" width="880"></h1>
 
 <p align="center">
-  <b>See what your Claude Code, Codex and OpenCode sessions cost, where the tokens go, and what to change to spend less.</b><br>
+  <b>See what your Claude Code, Codex, OpenCode, Kilo Code, Pi and Command Code sessions cost, where the tokens go, and what to change to spend less.</b><br>
   One executable · no dependencies · your data stays on your machine · English &amp; Spanish · light &amp; dark
 </p>
 
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img alt="Tokenometro: today's spend rolling up, open sessions with their context size, plan usage and session details" src="docs/demo.gif" width="880">
+  <img alt="Tokenometro: today's spend rolling up between the two gauges of the plan, open sessions with their context size, improvements and session details" src="docs/demo.gif" width="880">
 </p>
 
 ## What you get
@@ -26,10 +26,10 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>How much am I spending?</b><br>Today's spend on a rolling odometer, the month so far and where it ends at your current pace. An unusual day gets a warning that names the session behind it.</td>
-    <td width="50%" valign="top"><b>Will my plan last?</b><br>How much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first.</td>
+    <td width="50%" valign="top"><b>Will my plan last?</b><br>Two gauges: how much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><b>What should I change?</b><br>Cards built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
+    <td width="50%" valign="top"><b>What should I change?</b><br>A list built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
     <td width="50%" valign="top"><b>Did it work?</b><br>What you have saved with each recommendation applied from the dashboard, and a before/after comparison around any date.</td>
   </tr>
   <tr>
@@ -43,7 +43,7 @@
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/recommendations-dark.png">
-        <img alt="Recommended improvements cards with status, impact, evidence and a prompt to copy" src="docs/recommendations-light.png">
+        <img alt="Recommended improvements, each with its amount and one action, and one of them open with its evidence and its prompt to copy" src="docs/recommendations-light.png">
       </picture>
     </td>
     <td width="50%">
@@ -62,20 +62,20 @@
 | | |
 |---|---|
 | **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
-| **Your plan** | % of the 5-hour window and of the week, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. |
-| **Recommended improvements** | Cards built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
+| **Your plan** | Beside today's spend, one gauge for the 5-hour window and one for the week: the % used, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. |
+| **Recommended improvements** | A list built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
 | **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
 | **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. |
 | **By branch / task** | Cost per git branch. If the branch name carries a ticket (`feature/7067`, `fix/ABC-123`), all the repos you touched for it add up into one task; if not, you still get cost per branch. Sessions opened in a folder that holds several repos take the branch from the git commands they ran (`switch`, `checkout -b`, `push`). |
 | **Month pace** | Under today's spend: this month so far, where it ends at the pace of the last 7 days, and last month. A chip warns about an unusual day (over twice your median day and your 90th percentile) and names the session behind it. |
-| **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, your CLAUDE.md, memory and skills. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used. |
+| **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, skills, agents, your CLAUDE.md, the project's, rules, memory and what your hooks add. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used, or when there are skills and agents you don't use. For Claude Code, Codex and Pi; OpenCode, Kilo Code and Command Code do not log what they load, so they only get the total. |
 | **Weekly summary** | Every Monday a Markdown file in `~/.claude/reports/` with last week's spend against the week before, top sessions and tasks, fixed cost and recommendations that changed. |
 | **Reports** | A monthly CSV per session or per client, to share or to bill a client, from the dashboard or the command line. |
 | **Before / after** | Pick the date of a change (a new setting, a new habit) and compare cost per message, context and compactions on each side. |
 
 </details>
 
-The top bar picks period, client, currency (€ or $), language (English or Spanish) and theme. Changing the language also changes the currency (Spanish shows €, English shows $); you can still pick the other one by hand. Click a session for its details.
+The top bar picks the period, the client and, if you use more than one, the agent. The *Preferences* button next to them holds the currency (€ or $), the language (English or Spanish) and the theme. Changing the language also changes the currency (Spanish shows €, English shows $); you can still pick the other one by hand. Click a session for its details.
 
 > Not affiliated with Anthropic. Claude and Claude Code are trademarks of Anthropic.
 
@@ -112,16 +112,19 @@ The dashboard only answers browsers that hold its key, because other accounts of
 
 **Windows SmartScreen and macOS Gatekeeper**: the executable is not code-signed. On Windows, if SmartScreen says *Windows protected your PC*, click **More info → Run anyway**. On macOS, after unpacking run `xattr -d com.apple.quarantine ./tokenometro` or, after the first blocked attempt, allow it in System Settings → Privacy & Security → Open Anyway. You can always check the download against `SHA256SUMS`.
 
-**Updates**: the dashboard shows *vX.Y available* next to the title when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
+**Updates**: the dashboard shows *vX.Y available* under the top bar when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
 
 To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
 
 ## Privacy
 
-- It only reads `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` if it exists, or the folders in `CLAUDE_CONFIG_DIR` (comma-separated). For its recommendations it also reads `settings.json`, `CLAUDE.md` and what it imports, and the hooks and agents of your plugins. Inside WSL it also reads the Windows one (`C:\Users\<you>\.claude`) when a single Windows user has it. Plus, if present, the last reading of the sub-meter plugin.
+- It only reads `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` if it exists, or the folders in `CLAUDE_CONFIG_DIR` (comma-separated). For its recommendations it also reads `settings.json`, `CLAUDE.md` and what it imports, the hooks and agents of your plugins, and what else each plugin brings (only which files it has and the keys of its manifest). Inside WSL it also reads the Windows one (`C:\Users\<you>\.claude`) when a single Windows user has it. Plus, if present, the last reading of the sub-meter plugin.
 - If you also use Codex, it reads its sessions from `~/.codex/sessions` and `~/.codex/archived_sessions` (or `CODEX_HOME`; inside WSL also the Windows `.codex` under the same rule), the thread titles from `session_index.jsonl` and three top-level keys of `config.toml` (`model`, `model_reasoning_effort`, `model_auto_compact_token_limit`), never its tables.
 - If you also use OpenCode, it reads its sessions from `opencode.db` and `opencode-*.db` in `~/.local/share/opencode` (or `XDG_DATA_HOME`, or the file in `OPENCODE_DB`; inside WSL also the Windows one under the same rule). It opens them read-only and only queries the session, message and part tables, never the ones with credentials nor `auth.json`. OpenCode versions that kept each session in JSON files are not read.
-- The agent filter shows Claude Code, Codex, OpenCode or all of them, each with its own improvement cards; `report --agent codex` or `--agent opencode` does the same in the CSV.
+- If you also use Kilo Code, it reads its sessions from `kilo.db`, `kilo-*.db` and `opencode-*.db` in `~/.local/share/kilo` in the same way, with `KILO_DB` instead of `OPENCODE_DB`. What you did with its old extension is not counted, because Kilo Code moved those tasks without their tokens; what you add to them now is.
+- If you also use Pi, it reads its sessions from `~/.pi/agent/sessions` (or `PI_CODING_AGENT_DIR`; inside WSL also the Windows one under the same rule) and from the folder set in `PI_CODING_AGENT_SESSION_DIR` or as `sessionDir` in its `settings.json`.
+- If you also use Command Code, it reads its sessions from `~/.commandcode/projects` (inside WSL also the Windows one under the same rule).
+- The agent filter shows the agents with sessions in the period, together or one at a time, each with its own improvement cards; `report --agent NAME` does the same in the CSV (`claude`, `codex`, `opencode`, `kilo`, `pi` or `commandcode`).
 - It listens on `127.0.0.1`: the dashboard is not reachable from outside your machine.
 - Your data never leaves your machine: everything stays in `~/.local/share/tokenometro/usage.db` (SQLite).
 - Its requests to the internet, both to GitHub and sending nothing of yours (GitHub sees your IP, as with any visit):
@@ -131,26 +134,26 @@ To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data
 
 ## What "$ eq." means
 
-What those tokens would cost at API rates (`prices.json`). On a subscription you don't pay that, but it lets you compare sessions and see what weighs most. On the API it is roughly your bill: web searches, the US data-residency surcharge, the extra iterations of server-side tools (advisor, fallbacks), fast mode (twice the price), Batch, and Haiku 5.5 above 100K prompt tokens are not modelled. On Bedrock, Vertex or Foundry each provider sets its own prices: put yours in `prices.local.json`. Calculations are done in dollars, the official rate, and converted to euros for display using the rate in `prices.json`.
+What those tokens would cost at API rates (`prices.json`). On a subscription you don't pay that, but it lets you compare sessions and see what weighs most. On the API it is roughly your bill: web searches, the US data-residency surcharge, the extra iterations of server-side tools (advisor, fallbacks), fast mode (twice the price), Batch, and Haiku 5.5 above 100K prompt tokens are not modelled. On Bedrock, Vertex or Foundry each provider sets its own prices: put yours in `prices.local.json`. A model without a price costs what its agent wrote down for each request, when it did (OpenCode, Kilo Code, Pi and Command Code do). A zero only counts if the model's name says it is free: agents also write it with a subscription or when they don't know the price. Calculations are done in dollars, the official rate, and converted to euros for display using the rate in `prices.json`.
 
 ## Recommended improvements: how they are built and how they evolve
 
 Each card comes from a rule that crosses your data for the period with your actual configuration (`settings.json`, enabled hooks and plugins). It only shows up when the rule has something to say. Each card has:
 
-- **Status**: *to do* (not applied), *no clear effect* (applied but the data isn't improving), *good* (applied and it shows) or *info*.
+- **Status**: *Pending* (not applied), *Applied · review* (applied but the data isn't improving), *Applied · working* (applied and it shows) or *Informational*.
 - **Impact**: rough amount for the period and how it was calculated.
-- **Metric and history**: every hour a daily snapshot of all cards is saved (`recs_hist`). That feeds the squares for the last 14 days, "to do since…" or "good since…", and the trend versus 7 days ago. If a card changes while the dashboard is open, it flashes.
+- **Metric and history**: every hour a daily snapshot of all cards is saved (`recs_hist`). That feeds the squares for the last 14 days, "pending since…" or "fine since…", and the trend versus 7 days ago. If a card changes while the dashboard is open, it flashes.
 - **Before / after**: some rules compare against the cut-off date. Until there are 7 days since the cut-off the card shows "Under observation", because with fewer days the kind of task weighs more than the change.
 - **Pauses**: the long-pauses card compares what share of your spend goes to pauses, not dollars per week (dollars mislead when total spend changes a lot). With the hook in place it counts as working a week later if pauses weigh less than half of what they weighed before, or under 1 % of your spend.
 - **With what**: existing tools or settings that are worth it to fix it.
 - **Apply**: when the fix is a single setting (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`), the card has an *Apply* button. It saves a dated backup of `~/.claude/settings.json`, changes only that key and, from the next day on, shows the card's metric before and after. *Undo* puts back the previous value, unless you changed it by hand since.
 - **Benchmark**: automatic for every applied card (it left *pending*, by hand or with *Apply*). It compares the card's impact (the money it says is being wasted) in the 14 days before the change against the days since, using the daily snapshots; the change day is the day it was applied or the first day it stopped being pending. Lower is better: after 7 days it reads *working* (down 25 % or more), *no clear change* or *not improving*; before that, *measuring*. The line appears on the card, in the improvements file and in the weekly digest. Nothing to check by hand.
-- **Estimated savings**: the *Period summary* adds up what the changes applied from the dashboard have saved. For each one the benchmark says is working, it is a seventh of the weekly drop times the days since the change, whatever period or client is picked. Changes still being measured add nothing, and the ones that made things worse are listed but not subtracted.
-- **Autopilot (optional, off by default)**: turn it on with the switch in the *Recommended improvements* card, or `TOKENOMETRO_AUTO_APPLY=1` as the default until the switch is touched. It applies by itself the one-click fixes (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`) once they pass the *Under study* filter, one at a time: nothing new while something was applied in the last 7 days. The benchmark decides: what improves is kept; what does not (*no clear change* or *not improving*) is undone and not tried again. Undoing one by hand is respected. Turn it off at any time; what it already applied stays until you undo it.
+- **Estimated savings**: the top of *Recommended improvements* adds up what the changes applied from the dashboard have saved. For each one the benchmark says is working, it is a seventh of the weekly drop times the days since the change, whatever period or client is picked. Changes still being measured add nothing, and the ones that made things worse are listed but not subtracted.
+- **Autopilot (optional, off by default)**: turn it on with the switch beside the *Recommended improvements* heading, or `TOKENOMETRO_AUTO_APPLY=1` as the default until the switch is touched. It applies by itself the one-click fixes (`autoCompactWindow`, `CLAUDE_CODE_SUBAGENT_MODEL`, `promptCacheTtl`) once they pass the *Under study* filter, one at a time: nothing new while something was applied in the last 7 days. The benchmark decides: what improves is kept; what does not (*no clear change* or *not improving*) is undone and not tried again. Undoing one by hand is respected. Turn it off at any time; what it already applied stays until you undo it.
 - **Only what holds up**: a finding is recommended once it shows up on 3 of the last 7 days and saves enough for *your* spend (1% of it a week, between 0.25 and 2 USD). Until then it waits under *Under study*, saying what it is missing. *Not for me* hides a card until its cost doubles; *Restore* brings it back.
 - **Prompt**: the text to ask Claude to do it is saved to `~/.claude/reports/improvements-YYYY-MM-DD.md` (`mejoras-…` in Spanish) and copied with "Copy prompt".
 
-Current rules: oversized context and compactions, resuming sessions after long pauses (rewrites the cache), subagents running on Opus, reading huge files, showing context in the status line (only if you don't already have a statusLine or a plugin showing it), model output (only above 25% of cost), cost-effective model, MCP servers loaded but barely used, the cache rebuilt without a pause (by cause: model switch, context trimmed near the limit, or no visible cause), huge tool outputs carried turn after turn, whether the 5-minute or the 1-hour cache pays off for how you pause (simulated on your own requests, can be applied with one click), a tool failing three or more times in a row, a global CLAUDE.md that is too heavy for something read on every turn, and the same big file read again in one session.
+Current rules: oversized context and compactions, resuming sessions after long pauses (rewrites the cache), subagents running on Opus, reading huge files, showing context in the status line (only if you don't already have a statusLine or a plugin showing it), model output (only above 25% of cost), cost-effective model, MCP servers loaded but barely used, skills and agents that are loaded but not used (Claude Code and Codex), the cache rebuilt without a pause (by cause: model switch, context trimmed near the limit, or no visible cause), huge tool outputs carried turn after turn, whether the 5-minute or the 1-hour cache pays off for how you pause (simulated on your own requests, can be applied with one click), a tool failing three or more times in a row, a global CLAUDE.md that is too heavy for something read on every turn, and the same big file read again in one session.
 
 Plus a **dynamic scan**, not a fixed rule: slices of your own data (project, branch, client) whose cost per main turn stands out against the rest become cards, saying which cost component (cache writes, cache reads, output, uncached input) explains the gap and carrying the usual benchmark (last 7 days against the 21 before). Which slices show up depends on your data and changes as it changes; the card id is stable per slice, so the study filter, the history and *Not for me* work as with any other card.
 
@@ -171,9 +174,9 @@ Edits to documentation (`.md`, `.json`, `.yaml`…) don't count as code. The sav
 
 ## Plan usage (5 hours and week)
 
-Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-hour or weekly limits, so this card just shows what was spent. The % is not in the logs. Claude Code receives it from Anthropic and only passes it to the statusLine and to plugins. Tokenometro reads it from:
+Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-hour or weekly limits, so there are no gauges, only what was spent. The % is not in the logs. Claude Code receives it from Anthropic and only passes it to the statusLine and to plugins. Tokenometro reads it from:
 
-1. **The sub-meter plugin**, if you have it: it saves its last reading in `~/.claude/plugins/store/sub-meter_*.json`.
+1. **The [sub-meter](https://github.com/midudev/better-claude) plugin**, by Miguel Ángel Durán (midudev), if you have it: it saves its last reading in `~/.claude/plugins/store/sub-meter_*.json`.
 2. **`tokenometro statusline`**, included here: it reads the JSON Claude Code sends to the statusLine (`rate_limits`) and saves it to `~/.local/share/tokenometro/plan.json`. Enable it with `tokenometro install --statusline`, or by hand in `~/.claude/settings.json`: `"statusLine": {"type": "command", "command": "\"$HOME/.local/share/tokenometro/tokenometro\" statusline"}`. If you already have a statusLine, chain it:
 
    ```
@@ -247,7 +250,7 @@ tokenometro report 2026-11 --by client --cur EUR   # monthly CSV to stdout
 tokenometro digest 2026-11-17   # weekly summary of the week holding that day
 ```
 
-`report` takes `[YYYY-MM]` (this month by default), `--by session|client`, `--client NAME`, `--cur USD|EUR` and `--json` (the same rows as JSON, for scripts). The same CSV is in the dashboard, in the *By client* card. `digest` prints the Markdown summary of a week (Monday to Sunday; last week by default), or JSON with `--json`. The server also writes last week's one by itself, once, as `~/.claude/reports/tokenometro-week-YYYY-Www.md` (`tokenometro-semana-…` in Spanish).
+`report` takes `[YYYY-MM]` (this month by default), `--by session|client`, `--client NAME`, `--cur USD|EUR` and `--json` (the same rows as JSON, for scripts). The same CSV is in the dashboard, under *Breakdown → By client*. `digest` prints the Markdown summary of a week (Monday to Sunday; last week by default), or JSON with `--json`. The server also writes last week's one by itself, once, as `~/.claude/reports/tokenometro-week-YYYY-Www.md` (`tokenometro-semana-…` in Spanish).
 
 Restart the server (it only stops it if it is Tokenometro):
 
@@ -258,7 +261,7 @@ tokenometro restart
 ## Troubleshooting
 
 - **The dashboard doesn't open.** It starts with each Claude Code session; to start it by hand: `tokenometro start`. If it still doesn't answer, look at `tracker.log` in the same folder. If another program uses port 7878, set `TOKENOMETRO_PORT` and reinstall.
-- **"Your plan" is missing.** It needs a reading of plan usage: enable `tokenometro statusline` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
+- **There are no plan gauges ("No plan reading: only what was spent").** They need a reading of plan usage: enable `tokenometro statusline` (see [Plan usage](#plan-usage-5-hours-and-week)) and send one message in Claude Code.
 - **"N model(s) without a price".** A model in your logs is not in `prices.json`, so it is valued at `_default`. Add it to `prices.local.json` and restart.
 - **"N file(s) could not be ingested" / `ingest error:` in `tracker.log`.** The database rejected a transcript; the panel shows a red notice with the first file and the error. Nothing is lost: those files are retried on every refresh and their data is missing from the dashboard until it works. The usual cause is a `usage.db` written by another version of Tokenometro: update to the newest version, or rename `usage.db` to rebuild it from your logs. Only the sessions whose logs are still on disk come back (Claude Code deletes old ones); the history of the cards, what you applied or dismissed and the plan readings are lost, so keep the renamed file.
 - **The numbers don't match my bill.** On a subscription you pay the plan, not these amounts; on the API, see [what "$ eq." means](#what--eq-means).

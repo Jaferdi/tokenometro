@@ -156,6 +156,26 @@ fn test_the_day_it_was_applied_from_the_dashboard_is_the_change_day() {
 }
 
 #[test]
+fn test_the_snapshot_taken_before_applying_that_same_day_is_not_the_after() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let mut rows: Vec<(i64, &str, f64)> = (1..=8).map(|i| (i, "todo", 10.0)).collect();
+    rows.push((0, "todo", 40.0));
+    let mut rec = base_rec("ok");
+    rec.insert("applied".into(), obj! {"day" => val_s(&d(0))});
+    let rec = run_bench(&app, rec, &rows);
+    assert!(rec["benchmark"].is_null(), "{:?}", rec["benchmark"]);
+    // the next snapshot of the day replaces it, and that one does count
+    rows.pop();
+    rows.push((0, "ok", 4.0));
+    let mut rec = base_rec("ok");
+    rec.insert("applied".into(), obj! {"day" => val_s(&d(0))});
+    let rec = run_bench(&app, rec, &rows);
+    assert_eq!(f_of(rec["benchmark"].as_object().unwrap(), "after"), 4.0);
+}
+
+#[test]
 fn test_the_text_is_translated() {
     let _g = lock();
     let _env = Env::new();

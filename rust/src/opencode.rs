@@ -1,11 +1,12 @@
-//! OpenCode: reading its SQLite databases (`~/.local/share/opencode`) into the same tables as Claude Code, with src='opencode'.
+//! OpenCode and its fork Kilo Code: reading their SQLite databases (`~/.local/share/opencode`, `~/.local/share/kilo`) into
+//! the same tables as Claude Code, with src='opencode' or 'kilo'.
 
 use crate::codex::text_of;
 use crate::config::{client_of, App};
 use crate::db::{self, SqlArg};
 use crate::ingest::input_head;
 use crate::paths::join;
-use crate::pyfmt::{clen, dumps_ascii, Obj};
+use crate::pyfmt::{clen, dumps_ascii, take_chars, Obj};
 use crate::timeutil::local;
 use regex::Regex;
 use rusqlite::types::ValueRef;
@@ -47,22 +48,47 @@ const VERSIONS: [Tables; 2] = [
     },
 ];
 
-/// OpenCode keeps every session in one SQLite file per release channel; OPENCODE_DB names another one, as in OpenCode.
-pub(crate) fn databases(dirs: &[String]) -> Vec<String> {
-    let name = std::env::var("OPENCODE_DB").unwrap_or_default();
+/// OpenCode, or a fork that keeps its tables.
+pub(crate) struct Agent {
+    src: &'static str,
+    /// The variable that names another database.
+    env: &'static str,
+    file: &'static str,
+    /// How the databases of the other release channels start.
+    channels: &'static [&'static str],
+}
+
+pub(crate) const OPENCODE: Agent = Agent {
+    src: "opencode",
+    env: "OPENCODE_DB",
+    file: "opencode.db",
+    channels: &["opencode-"],
+};
+
+// Kilo Code goes on using the database a channel had before it changed the names
+pub(crate) const KILO: Agent = Agent {
+    src: "kilo",
+    env: "KILO_DB",
+    file: "kilo.db",
+    channels: &["kilo-", "opencode-"],
+};
+
+/// Every session is in one SQLite file per release channel, or in the one the agent's variable names.
+pub(crate) fn databases(agent: &Agent, dirs: &[String]) -> Vec<String> {
+    let name = std::env::var(agent.env).unwrap_or_default();
     let mut found: Vec<String> = Vec::new();
     for dir in dirs {
         if !name.is_empty() {
             found.push(join(dir, &name));
             continue;
         }
-        found.push(join(dir, "opencode.db"));
+        found.push(join(dir, agent.file));
         let mut others: Vec<String> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("opencode-") && n.ends_with(".db"))
+            .filter(|n| n.ends_with(".db") && agent.channels.iter().any(|c| n.starts_with(c)))
             .map(|n| join(dir, &n))
             .collect();
         others.sort();
@@ -105,19 +131,26 @@ fn signature(path: &str) -> Value {
     json!(out)
 }
 
-fn dict<'a>(d: &'a Obj, k: &str) -> Cow<'a, Obj> {
+pub(crate) fn dict<'a>(d: &'a Obj, k: &str) -> Cow<'a, Obj> {
     match d.get(k) {
         Some(Value::Object(o)) => Cow::Borrowed(o),
         _ => Cow::Owned(Obj::new()),
     }
 }
 
-fn str_in<'a>(d: &'a Obj, k: &str) -> Option<&'a str> {
+pub(crate) fn str_in<'a>(d: &'a Obj, k: &str) -> Option<&'a str> {
     d.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn flag(d: &Obj, k: &str) -> bool {
+pub(crate) fn flag(d: &Obj, k: &str) -> bool {
     d.get(k).map(crate::pyfmt::py_truthy).unwrap_or(false)
+}
+
+pub(crate) fn num(d: &Obj, k: &str) -> i64 {
+    d.get(k)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .unwrap_or(0)
+        .max(0)
 }
 
 fn text(r: &Row, i: usize) -> Option<String> {
@@ -141,72 +174,209 @@ fn object(r: &Row, i: usize) -> Obj {
     }
 }
 
-/// Where and when a message belongs. `sub`: its own session, when that one is a subagent.
-struct Msg {
-    id: String,
+/// What a request used. Each token is in one count only, except `think`, which is part of `out`.
+#[derive(Default)]
+pub(crate) struct Usage {
+    pub inp: i64,
+    pub cw5: i64,
+    pub cw1h: i64,
+    pub cr: i64,
+    pub out: i64,
+    pub think: i64,
+    /// What the agent says it cost.
+    pub usd: Option<f64>,
+}
+
+impl Usage {
+    pub(crate) fn total(&self) -> i64 {
+        self.inp + self.cw5 + self.cw1h + self.cr + self.out
+    }
+}
+
+/// Where and when a message belongs, and the rows that come out of it. `sub`: its own session, when that one is a subagent.
+pub(crate) struct Msg {
+    src: &'static str,
+    pub id: String,
     ts: String,
     day: String,
     hour: i64,
     session: String,
-    sub: Option<String>,
+    pub sub: Option<String>,
     cwd: String,
     client: String,
 }
 
 impl Msg {
+    /// None if `ts` is not a date.
+    pub(crate) fn new(
+        app: &App,
+        src: &'static str,
+        id: String,
+        ts: &str,
+        (session, sub): (&str, Option<&str>),
+        cwd: &str,
+    ) -> Option<Msg> {
+        let lt = local(&json!(ts))?;
+        Some(Msg {
+            src,
+            id,
+            ts: ts.to_string(),
+            day: lt.format("%Y-%m-%d").to_string(),
+            hour: chrono::Timelike::hour(&lt) as i64,
+            session: session.to_string(),
+            sub: sub.map(str::to_string),
+            cwd: cwd.to_string(),
+            client: client_of(app, cwd),
+        })
+    }
+
     fn sidechain(&self) -> SqlArg {
         db::i(self.sub.is_some() as i64)
     }
+
+    /// One model request. False when it has no tokens (not finished yet, or it failed).
+    pub(crate) fn request(&self, con: &Connection, model: &str, u: &Usage) -> Result<bool, String> {
+        if u.total() == 0 {
+            return Ok(false);
+        }
+        // with a subscription, or a price it does not know, the agent writes zero too: that only says "free" of a model
+        // with that name
+        let name = model.to_lowercase();
+        let free = [":free", "-free", "/free"]
+            .iter()
+            .any(|x| name.ends_with(x));
+        let usd = u.usd.filter(|c| *c > 0.0 || free);
+        let mut model = model.to_string();
+        if model.contains("claude") {
+            // some providers write claude-opus-4.5: with dashes it finds its price
+            static RE: OnceLock<Regex> = OnceLock::new();
+            model = RE
+                .get_or_init(|| Regex::new(r"([0-9])\.([0-9])").unwrap())
+                .replace_all(&model, "${1}-${2}")
+                .into_owned();
+        }
+        // a row from before `usd` existed gets it when its database is read again
+        db::exec(
+            con,
+            "INSERT INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent, inp, cw5, cw1h, cr, \
+             out, think, web, branch, miss, src, usd) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?) \
+             ON CONFLICT(id) DO UPDATE SET usd=excluded.usd",
+            &[
+                db::s(&self.id),
+                db::s(&self.ts),
+                db::s(&self.day),
+                db::i(self.hour),
+                db::s(&self.session),
+                db::s(&self.cwd),
+                db::s(&self.client),
+                db::s(&model),
+                self.sidechain(),
+                self.sub.as_deref().map_or(SqlArg::Null, db::s),
+                db::i(u.inp),
+                db::i(u.cw5),
+                db::i(u.cw1h),
+                db::i(u.cr),
+                db::i(u.out),
+                db::i(u.think),
+                db::s(self.src),
+                usd.map_or(SqlArg::Null, db::f),
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub(crate) fn prompt(&self, con: &Connection, chars: usize) -> Result<(), String> {
+        db::exec(
+            con,
+            "INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars, src) VALUES(?,?,?,?,?,?)",
+            &[
+                db::s(&self.id),
+                db::s(&self.day),
+                db::s(&self.session),
+                db::s(&self.client),
+                db::i(chars as i64),
+                db::s(self.src),
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// A tool call of this message. `tid`: the same one its `result` will come with.
+    pub(crate) fn call(
+        &self,
+        con: &Connection,
+        tid: &str,
+        name: &str,
+        input: &Value,
+    ) -> Result<(), String> {
+        db::exec(
+            con,
+            "INSERT OR IGNORE INTO tools(id,msg_id,day,session,client,name,sidechain,input_head,src) VALUES(?,?,?,?,?,?,?,?,?)",
+            &[
+                db::s(tid),
+                db::s(&self.id),
+                db::s(&self.day),
+                db::s(&self.session),
+                db::s(&self.client),
+                db::s(name),
+                self.sidechain(),
+                db::s(&input_head(&json!(name), input)),
+                db::s(self.src),
+            ],
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn result(
+        &self,
+        con: &Connection,
+        tid: &str,
+        text: &str,
+        failed: bool,
+    ) -> Result<(), String> {
+        db::exec(
+            con,
+            "UPDATE tools SET result_chars=?, is_error=? WHERE id=? AND src=?",
+            &[
+                db::i(clen(text) as i64),
+                db::i(failed as i64),
+                db::s(tid),
+                db::s(self.src),
+            ],
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn compact(&self, con: &Connection) -> Result<(), String> {
+        db::exec(
+            con,
+            "INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)",
+            &[db::s(&self.id), db::s(&self.day), db::s(&self.session)],
+        )
+        .map(|_| ())
+    }
 }
 
-/// The row of one model request. Input, output, reasoning and cache are separate counts in OpenCode; reasoning is
-/// billed as output. False when it has no tokens (not finished yet, or it failed).
+/// The request behind a stored message. Input, output, reasoning and cache are separate counts here; reasoning is
+/// billed as output.
 fn tokens(con: &Connection, m: &Msg, data: &Obj, model: Option<&str>) -> Result<bool, String> {
     let t = dict(data, "tokens");
     let cache = dict(&t, "cache");
-    let num = |d: &Obj, k: &str| {
-        d.get(k)
-            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-            .unwrap_or(0)
-            .max(0)
-    };
-    let (inp, out, think) = (num(&t, "input"), num(&t, "output"), num(&t, "reasoning"));
-    let (cr, cw) = (num(&cache, "read"), num(&cache, "write"));
-    if inp + out + think + cr + cw == 0 {
-        return Ok(false);
-    }
-    let mut model = model.unwrap_or("?").to_string();
-    if model.contains("claude") {
-        // some providers write claude-opus-4.5: with dashes it finds its price
-        static RE: OnceLock<Regex> = OnceLock::new();
-        model = RE
-            .get_or_init(|| Regex::new(r"([0-9])\.([0-9])").unwrap())
-            .replace_all(&model, "${1}-${2}")
-            .into_owned();
-    }
-    db::exec(
+    let model = model.unwrap_or("?");
+    let think = num(&t, "reasoning");
+    m.request(
         con,
-        "INSERT OR IGNORE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent, inp, cw5, \
-         cw1h, cr, out, think, web, branch, miss, src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,0,NULL,NULL,'opencode')",
-        &[
-            db::s(&m.id),
-            db::s(&m.ts),
-            db::s(&m.day),
-            db::i(m.hour),
-            db::s(&m.session),
-            db::s(&m.cwd),
-            db::s(&m.client),
-            db::s(&model),
-            m.sidechain(),
-            m.sub.as_deref().map_or(SqlArg::Null, db::s),
-            db::i(inp),
-            db::i(cw),
-            db::i(cr),
-            db::i(out + think),
-            db::i(think),
-        ],
-    )?;
-    Ok(true)
+        model,
+        &Usage {
+            inp: num(&t, "input"),
+            cw5: num(&cache, "write"),
+            cr: num(&cache, "read"),
+            out: num(&t, "output") + think,
+            think,
+            usd: data.get("cost").and_then(Value::as_f64),
+            ..Usage::default()
+        },
+    )
 }
 
 /// One tool call of an assistant message. False while its result is still to come.
@@ -218,22 +388,9 @@ fn tool(con: &Connection, m: &Msg, part: &Obj) -> Result<bool, String> {
     let Some(call) = call.filter(|_| status != "streaming" && status != "pending") else {
         return Ok(false);
     };
-    let tid = format!("opencode:{}:{call}", m.id);
+    let tid = format!("{}:{}:{call}", m.src, m.id);
     let input = Value::Object(dict(&state, "input").into_owned());
-    db::exec(
-        con,
-        "INSERT OR IGNORE INTO tools(id,msg_id,day,session,client,name,sidechain,input_head,src) VALUES(?,?,?,?,?,?,?,?,'opencode')",
-        &[
-            db::s(&tid),
-            db::s(&m.id),
-            db::s(&m.day),
-            db::s(&m.session),
-            db::s(&m.client),
-            db::s(name),
-            m.sidechain(),
-            db::s(&input_head(&json!(name), &input)),
-        ],
-    )?;
+    m.call(con, &tid, name, &input)?;
     if status != "completed" && status != "error" {
         return Ok(false);
     }
@@ -249,25 +406,8 @@ fn tool(con: &Connection, m: &Msg, part: &Obj) -> Result<bool, String> {
         .map(text_of)
         .find(|s| !s.is_empty())
         .unwrap_or_default();
-    db::exec(
-        con,
-        "UPDATE tools SET result_chars=?, is_error=? WHERE id=? AND src='opencode'",
-        &[
-            db::i(clen(&result) as i64),
-            db::i(failed as i64),
-            db::s(&tid),
-        ],
-    )?;
+    m.result(con, &tid, &result, failed)?;
     Ok(true)
-}
-
-fn compact(con: &Connection, m: &Msg) -> Result<(), String> {
-    db::exec(
-        con,
-        "INSERT OR IGNORE INTO compacts(uuid, day, session) VALUES(?,?,?)",
-        &[db::s(&m.id), db::s(&m.day), db::s(&m.session)],
-    )
-    .map(|_| ())
 }
 
 /// One stored message, with its parts. True when nothing more is expected of it.
@@ -287,7 +427,7 @@ fn message(
                 return Ok(true);
             }
             if parts.iter().any(|p| is(p, "compaction")) {
-                compact(con, m)?; // how version 1 marks a compaction
+                m.compact(con)?; // how version 1 marks a compaction
                 return Ok(true);
             }
             let typed = |p: &&Obj| is(p, "text") && !flag(p, "synthetic") && !flag(p, "ignored");
@@ -298,17 +438,7 @@ fn message(
                     .map(|p| clen(&text_of(p.get("text"))))
                     .sum::<usize>();
             if chars > 0 {
-                db::exec(
-                    con,
-                    "INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars, src) VALUES(?,?,?,?,?,'opencode')",
-                    &[
-                        db::s(&m.id),
-                        db::s(&m.day),
-                        db::s(&m.session),
-                        db::s(&m.client),
-                        db::i(chars as i64),
-                    ],
-                )?;
+                m.prompt(con, chars)?;
             }
             Ok(true)
         }
@@ -318,7 +448,7 @@ fn message(
                 return Ok(false);
             }
             if status != Some("failed") && m.sub.is_none() {
-                compact(con, m)?;
+                m.compact(con)?;
             }
             tokens(con, m, data, model)?;
             Ok(true)
@@ -359,9 +489,14 @@ fn sessions(
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut rest = Vec::new();
     while let Some(r) = found.next().map_err(db::err_str)? {
-        let Some(id) = text(r, 0) else { continue };
+        let Some(id) = text(r, 0) else {
+            continue;
+        };
         let parent = text(r, 1).filter(|p| !p.is_empty());
-        if let (Some(title), None) = (text(r, 3).filter(|t| !t.is_empty()), &parent) {
+        // a task from Kilo Code's old extension has its whole first prompt as the title
+        let title = text(r, 3).unwrap_or_default();
+        let title = take_chars(title.trim().lines().next().unwrap_or(""), 100);
+        if !title.is_empty() && parent.is_none() {
             db::exec(
                 con,
                 "INSERT OR REPLACE INTO titles VALUES(?,?)",
@@ -400,6 +535,7 @@ fn sessions(
 fn read(
     con: &Connection,
     app: &App,
+    agent: &Agent,
     src: &Connection,
     t: &Tables,
     has_parts: bool,
@@ -440,6 +576,10 @@ fn read(
         let created = int(r, 4).unwrap_or(0);
         new_last = new_last.max(int(r, 0).unwrap_or(0));
         new_mark = new_mark.max(int(r, 5).unwrap_or(0));
+        // what Kilo Code brings from its old extension comes without tokens: the prompts alone would mislead
+        if mid.starts_with("msg_migrated_") {
+            return Ok(mid);
+        }
         let Some(s) = text(r, 2).and_then(|sid| info.get(&sid)) else {
             return Ok(mid);
         };
@@ -451,7 +591,8 @@ fn read(
             return Ok(mid);
         };
         let ts = utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let Some(lt) = local(&json!(ts)) else {
+        let own = (s.root.as_str(), s.sub.as_deref());
+        let Some(m) = Msg::new(app, agent.src, mid.clone(), &ts, own, &s.cwd) else {
             return Ok(mid);
         };
         let data = object(r, 6);
@@ -462,16 +603,6 @@ fn read(
                 parts.push(object(p, 0));
             }
         }
-        let m = Msg {
-            id: mid.clone(),
-            ts,
-            day: lt.format("%Y-%m-%d").to_string(),
-            hour: chrono::Timelike::hour(&lt) as i64,
-            session: s.root.clone(),
-            sub: s.sub.clone(),
-            cwd: s.cwd.clone(),
-            client: client_of(app, &s.cwd),
-        };
         let typ = text(r, 3);
         let kind = typ.as_deref().or(str_in(&data, "role")).unwrap_or("");
         if !message(con, &m, kind, &data, &parts)? {
@@ -512,8 +643,13 @@ fn read(
     Ok(n)
 }
 
-pub(crate) fn ingest_db(con: &Connection, app: &App, path: &str) -> (i64, Option<String>) {
-    match read_db(con, app, path) {
+pub(crate) fn ingest_db(
+    con: &Connection,
+    app: &App,
+    agent: &Agent,
+    path: &str,
+) -> (i64, Option<String>) {
+    match read_db(con, app, agent, path) {
         Ok(n) => (n, None),
         Err(e) => {
             let _ = con.execute_batch("ROLLBACK");
@@ -522,7 +658,7 @@ pub(crate) fn ingest_db(con: &Connection, app: &App, path: &str) -> (i64, Option
     }
 }
 
-fn read_db(con: &Connection, app: &App, path: &str) -> Result<i64, String> {
+fn read_db(con: &Connection, app: &App, agent: &Agent, path: &str) -> Result<i64, String> {
     let state: Option<Option<String>> = con
         .query_row("SELECT state FROM codex_files WHERE path=?", [path], |r| {
             r.get(0)
@@ -554,7 +690,8 @@ fn read_db(con: &Connection, app: &App, path: &str) -> Result<i64, String> {
                 Some(Value::Object(o)) => o.clone(),
                 _ => Obj::new(),
             };
-            n += read(con, app, &src, t, names.contains(t.parts), &mut own)?;
+            let has_parts = names.contains(t.parts);
+            n += read(con, app, agent, &src, t, has_parts, &mut own)?;
             st.insert(t.messages.into(), Value::Object(own));
         }
     }

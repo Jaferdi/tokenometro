@@ -1,4 +1,4 @@
-//! OpenCode: its database read into the same tables, once per message, with its own filter and cards.
+//! OpenCode and Kilo Code: their databases read into the same tables, once per message, with their own filter and cards.
 
 mod support;
 
@@ -83,6 +83,14 @@ impl Oc {
         Oc::named(env, "opencode.db")
     }
 
+    fn kilo(env: &Env, name: &str) -> Oc {
+        let dir = PathBuf::from(&env.home).join(".local/share/kilo");
+        std::fs::create_dir_all(&dir).unwrap();
+        Oc {
+            path: dir.join(name),
+        }
+    }
+
     fn con(&self) -> Connection {
         Connection::open(&self.path).unwrap()
     }
@@ -146,23 +154,31 @@ impl Oc {
     }
 
     fn add_v1(&self, id: &str, s: i64, data: Value, parts: &[Value]) {
+        self.add_v1_to(MAIN, id, s, data, parts);
+    }
+
+    fn add_v1_to(&self, sid: &str, id: &str, s: i64, data: Value, parts: &[Value]) {
         let con = self.con();
         con.execute(
             "INSERT INTO message VALUES(?1,?2,?3,?3,?4)",
-            params![id, MAIN, ms(s), data.to_string()],
+            params![id, sid, ms(s), data.to_string()],
         )
         .unwrap();
         for (i, p) in parts.iter().enumerate() {
             con.execute(
                 "INSERT INTO part VALUES(?1,?2,?3,?4,?4,?5)",
-                params![format!("{}_{}", id, i), id, MAIN, ms(s), p.to_string()],
+                params![format!("{}_{}", id, i), id, sid, ms(s), p.to_string()],
             )
             .unwrap();
         }
     }
 
     fn version_1(env: &Env) -> Oc {
-        let oc = Oc::new(env);
+        Oc::new(env).with_version_1()
+    }
+
+    fn with_version_1(self) -> Oc {
+        let oc = self;
         oc.tables(V1);
         oc.con()
             .execute(
@@ -195,15 +211,6 @@ impl Oc {
         );
         oc
     }
-}
-
-fn rows(app: &App, sql: &str) -> Value {
-    let con = db::connect(app).unwrap();
-    db::q(&con, sql, &[])
-        .unwrap()
-        .into_iter()
-        .map(|r| Value::Array(r.into_iter().map(|(_, v)| v).collect()))
-        .collect()
 }
 
 fn ids(app: &App) -> Value {
@@ -294,6 +301,71 @@ fn cost_counts_reasoning_as_output() {
     let cost = rows(&app, &sql)[0][0].as_f64().unwrap();
     let expected = (900.0 * 2.0 + 50.0 * 2.5 + 2100.0 * 0.2 + 150.0 * 10.0) / 1e6;
     assert!((cost - expected).abs() < 1e-7, "{} {}", cost, expected);
+}
+
+/// One reply per model, with 1000 input tokens and the cost OpenCode wrote down.
+fn costs(env: &Env, of: &[(&str, Value)]) {
+    let oc = Oc::new(env);
+    oc.tables(V2);
+    oc.session(MAIN, 0, None, "");
+    for (i, (model, cost)) in of.iter().enumerate() {
+        let i = i as i64;
+        let mut data = assistant(i, tokens(1000, 0, 0, 0, 0), json!([]), model);
+        data["cost"] = cost.clone();
+        oc.msg(&format!("msg_{i}"), MAIN, i, "assistant", data);
+    }
+}
+
+#[test]
+fn a_model_without_a_price_costs_what_opencode_says() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    costs(
+        &env,
+        &[
+            ("acme-9", json!(0.5)),
+            ("acme-9-free", json!(0)),
+            // with a subscription it is zero too
+            ("acme-plan", json!(0)),
+            ("claude-opus-5", json!(77)),
+        ],
+    );
+    ingest(&app).unwrap();
+    let r = by_src(&app, 7, "opencode");
+    let cost = |m: &str| {
+        let of = r["models"].as_array().unwrap();
+        of.iter().find(|x| x["model"] == m).unwrap()["cost"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(cost("acme-9"), 0.5);
+    assert_eq!(cost("acme-9-free"), 0.0);
+    assert!(cost("acme-plan") > 0.0);
+    assert!(cost("claude-opus-5") < 1.0);
+    let unpriced = r["unpriced"].as_array().unwrap();
+    assert_eq!(unpriced.len(), 1);
+    assert_eq!(unpriced[0]["model"], "acme-plan");
+}
+
+#[test]
+fn sessions_read_before_the_cost_was_kept_get_it() {
+    let _g = lock();
+    let env = Env::new();
+    costs(&env, &[("acme-9", json!(0.5))]);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let con = db::connect(&app).unwrap();
+    con.execute_batch("ALTER TABLE msgs DROP COLUMN usd")
+        .unwrap();
+    drop(con);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT inp, usd FROM msgs"),
+        json!([[1000, 0.5]])
+    );
+    assert_eq!(ingest(&app).unwrap(), 0);
 }
 
 #[test]
@@ -615,6 +687,13 @@ fn the_filter_separates_the_agents_everywhere() {
     assert_eq!(r["kpi_range"]["sessions"], 1);
     assert_eq!(r["sessions"][0]["session"], MAIN);
     only_opencode(&r);
+    // its database does not say what each session loads: only how much it is
+    let fx = &r["fixed"];
+    assert_eq!(
+        json!([fx["agent"], fx["sessions"], fx["base"], fx["parts"]]),
+        json!(["opencode", 1, 1050, []])
+    );
+    assert!(fx["cost"].as_f64().unwrap() > 0.0);
     let claude = by_src(&app, 7, "claude");
     assert_eq!(claude["kpi_range"]["turns"], 1);
     assert!(!card_ids(&claude).iter().any(|x| x.starts_with("opencode-")));
@@ -700,6 +779,125 @@ fn cards_with_something_to_improve() {
 }
 
 #[test]
+fn kilo_code_has_its_own_databases_filter_and_cards() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    Oc::kilo(&env, "kilo.db").with_version_1();
+    let other = Oc::new(&env);
+    other.tables(V2);
+    other.session("ses_other", 0, None, "");
+    other.assistant("msg_o", "ses_other", 1, tokens(10, 5, 0, 0, 0), json!([]));
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, src FROM msgs ORDER BY id"),
+        json!([["msg_2", "kilo"], ["msg_o", "opencode"]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT chars, src FROM prompts"),
+        json!([[5, "kilo"]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT id, src, result_chars FROM tools"),
+        json!([["kilo:msg_2:call_1", "kilo", 3]])
+    );
+    let r = by_src(&app, 7, "kilo");
+    assert_eq!(r["kpi_range"]["sessions"], 1);
+    assert_eq!(r["sessions"][0]["title"], "Fix the login");
+    let recs = r["recs"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    for c in recs {
+        assert!(c["id"].as_str().unwrap().starts_with("kilo-"));
+        assert!(!c.to_string().to_lowercase().contains("opencode"), "{c}");
+    }
+}
+
+#[test]
+fn kilo_code_counts_what_is_added_to_a_task_of_its_old_extension() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let kilo = Oc::kilo(&env, "kilo.db");
+    kilo.tables(V1);
+    // it brings the text without the tokens, with the whole first prompt as the title
+    let task = "ses_migrated_1";
+    kilo.con()
+        .execute(
+            "INSERT INTO session VALUES(?,NULL,'/work/shop',?,?)",
+            params![task, format!("Old task\n{}", "x".repeat(500)), ms(0)],
+        )
+        .unwrap();
+    let user = |text: &str| {
+        (
+            json!({"role": "user"}),
+            [json!({"type": "text", "text": text})],
+        )
+    };
+    let reply = |tok: Value| json!({"role": "assistant", "modelID": "gpt-9", "tokens": tok});
+    let call = json!({"type": "tool", "callID": "call_1", "tool": "bash",
+        "state": {"status": "completed", "input": {"command": "ls"}, "output": "a b"}});
+    let (data, parts) = user("old");
+    kilo.add_v1_to(task, "msg_migrated_1", 1, data, &parts);
+    kilo.add_v1_to(
+        task,
+        "msg_migrated_2",
+        2,
+        reply(tokens(0, 0, 0, 0, 0)),
+        &[call],
+    );
+    ingest(&app).unwrap();
+    for table in ["msgs", "prompts", "tools"] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        assert_eq!(rows(&app, &sql), json!([[0]]), "{table}");
+    }
+    let (data, parts) = user("carry on");
+    kilo.add_v1_to(task, "msg_1", 3, data, &parts);
+    kilo.add_v1_to(task, "msg_2", 4, reply(tokens(400, 30, 0, 600, 0)), &[]);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, session, inp, src FROM msgs"),
+        json!([["msg_2", task, 400, "kilo"]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT chars FROM prompts"),
+        json!([["carry on".len()]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT title FROM titles"),
+        json!([["Old task"]])
+    );
+}
+
+#[test]
+fn kilo_code_channels_and_a_database_named_by_the_user() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let fill = |oc: Oc, id: &str| {
+        oc.tables(V2);
+        oc.session(id, 0, None, "");
+        oc.assistant(
+            &format!("msg_{id}"),
+            id,
+            1,
+            tokens(1, 1, 0, 0, 0),
+            json!([]),
+        );
+    };
+    fill(Oc::kilo(&env, "kilo-dev.db"), "a");
+    // from before it changed the names
+    fill(Oc::kilo(&env, "opencode-rc.db"), "b");
+    fill(Oc::kilo(&env, "copy.db"), "c");
+    std::env::set_var("KILO_DB", "copy.db");
+    let read = ingest(&app);
+    std::env::remove_var("KILO_DB");
+    read.unwrap();
+    assert_eq!(ids(&app), json!([["msg_c"]]));
+    ingest(&app).unwrap();
+    assert_eq!(ids(&app), json!([["msg_a"], ["msg_b"], ["msg_c"]]));
+}
+
+#[test]
 fn opencode_never_changes_the_claude_figures() {
     let _g = lock();
     let env = Env::new();
@@ -741,7 +939,7 @@ fn test_the_dashboard_opens_a_session() {
     assert_eq!(st, 200);
     let d: Value = serde_json::from_slice(&body).unwrap();
     assert!(!d["by_model"].as_array().unwrap().is_empty());
-    for bad in ["ses_", "ses_a%27", "nope"] {
+    for bad in ["ses_", "ses_a%27", "..", "a%2Fb", ""] {
         assert_eq!(get(bad).0, 400, "{}", bad);
     }
 }

@@ -123,6 +123,8 @@ fn control_token(control: &str) -> Option<String> {
 
 /// Ask for a login code. None: nothing answered. 403: the server does not know our token.
 fn login_code(port: &str, control: &str) -> Option<(u16, String)> {
+    // the port opens before .control is written: only an answer means that the key is there
+    http_get(port, "/health")?;
     let token = control_token(control).unwrap_or_default();
     let resp = http_get_with(port, "/api/login-code", Some(&token))?;
     let text = String::from_utf8_lossy(&resp);
@@ -231,6 +233,10 @@ pub fn stop(d: &str, port: &str) -> String {
     if !listening(port) {
         return "none".to_string();
     }
+    // like in login_code: before the first answer, .control may be missing or hold an old key
+    if !answers(port) {
+        return "unknown".to_string();
+    }
     let c = match read_json(std::path::Path::new(&join(d, ".control"))) {
         Ok(Value::Object(m)) => m,
         _ => return "unknown".to_string(),
@@ -260,6 +266,10 @@ pub fn stop(d: &str, port: &str) -> String {
 pub fn stop_dirs(dirs: &[String], port: &str) -> String {
     if !listening(port) {
         return "none".to_string();
+    }
+    // asked here first, or a program that never answers would be waited for at every step below
+    if !answers(port) {
+        return "unknown".to_string();
     }
     let mut iter = dirs.iter();
     if let Some(first) = iter.next() {

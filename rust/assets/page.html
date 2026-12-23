@@ -1,259 +1,331 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Tokenometro</title>
 <meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3ClinearGradient id='a'%3E%3Cstop stop-color='%233CC9B0'/%3E%3Cstop offset='.5' stop-color='%23F2B23A'/%3E%3Cstop offset='1' stop-color='%23FF7A6B'/%3E%3C/linearGradient%3E%3Crect width='32' height='32' rx='8' fill='%23171C2E'/%3E%3Cpath d='M6.5 21.5a9.5 9.5 0 0 1 19 0' fill='none' stroke='url(%23a)' stroke-width='4' stroke-linecap='round'/%3E%3Cpath d='M14.6 20.4 21.4 13.6 17.4 22.6z' fill='%23EEF1FF'/%3E%3Ccircle cx='16' cy='21.5' r='2.2' fill='%23EEF1FF'/%3E%3C/svg%3E">
 <script>try{const t=localStorage.getItem('tk-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 :root{color-scheme:light;
- --bg:#EDF0F6;--card:#FFFFFF;--sunk:#E3E8F1;--fg:#18213A;--mut:#545E78;--line:#CDD4E2;
- --a:#8A5C00;--b:#0A7A67;--c:#3B55CF;--d:#AD2F72;--e:#6D49D6;--f:#C0372A;--g:#136F9E;--h:#A9530F;
- --reel:#1B2338;--reel-fg:#F4F1E6;--dec:#B4352C;
+ --bg:#EDF0F6;--card:#FFFFFF;--sunk:#E4E9F2;--fg:#171C2E;--mut:#55607C;--line:#D5DBE8;
+ --b:#0A7462;--c:#3B4FCB;--f:#B93426;--focus:#3B4FCB;--amber:#F2B23A;--ink:#171C2E;
+ --s1:#12A18A;--s2:#4359D6;--s3:#5BB8E3;--s4:#EDA41C;--s5:#C24E2A;--s6:#8F63D2;
+ --y0:#E4E9F2;--y1:#FBDDA0;--y2:#F4BC4B;--y3:#D98A12;--y4:#9C5600;--night:#171C2E;--night-line:#171C2E;
  --fd:"Bahnschrift","DIN Alternate","Barlow Semi Condensed","Roboto Condensed",system-ui,sans-serif;
  --fb:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
- --ease:cubic-bezier(.2,.8,.2,1);
- --y0:color-mix(in srgb,var(--mut) 14%,var(--card));--y1:color-mix(in srgb,var(--a) 32%,var(--card));--y2:color-mix(in srgb,var(--a) 54%,var(--card));--y3:color-mix(in srgb,var(--a) 77%,var(--card));--y4:var(--a)}
+ --ease:cubic-bezier(.2,.8,.2,1);--sweep:cubic-bezier(.3,1.3,.5,1);--pad:28px}
 /* Light by default; dark follows the system unless the user forced light, or when forced dark. */
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
- --bg:#151C2E;--card:#1C2539;--sunk:#121828;--fg:#E7EBF5;--mut:#8D97B0;--line:#2B3550;
- --a:#F2B33D;--b:#3CC6B0;--c:#7B93FF;--d:#E86BA8;--e:#B79CFF;--f:#FF7A6B;--g:#5BC8F5;--h:#F59E5B;
- --reel:#0D1220;--reel-fg:#F4F1E6;--dec:#C9423A}}
+ --bg:#141A2B;--card:#1B2239;--sunk:#2A3352;--fg:#E8ECF7;--mut:#9AA5C2;--line:#2B3553;
+ --b:#3CC9B0;--c:#97A7FF;--f:#FF8A7C;--focus:#F2B23A;
+ --s1:#2AA78F;--s2:#5E6FEC;--s3:#43A8D7;--s4:#CF901C;--s5:#C24B34;--s6:#9B7BE6;
+ --y0:#262F4B;--y1:#5F4D2F;--y2:#8F6B2C;--y3:#C48F2F;--y4:#F2B23A;--night:#0C101D;--night-line:#2B3553}}
 :root[data-theme=dark]{color-scheme:dark;
- --bg:#151C2E;--card:#1C2539;--sunk:#121828;--fg:#E7EBF5;--mut:#8D97B0;--line:#2B3550;
- --a:#F2B33D;--b:#3CC6B0;--c:#7B93FF;--d:#E86BA8;--e:#B79CFF;--f:#FF7A6B;--g:#5BC8F5;--h:#F59E5B;
- --reel:#0D1220;--reel-fg:#F4F1E6;--dec:#C9423A}
+ --bg:#141A2B;--card:#1B2239;--sunk:#2A3352;--fg:#E8ECF7;--mut:#9AA5C2;--line:#2B3553;
+ --b:#3CC9B0;--c:#97A7FF;--f:#FF8A7C;--focus:#F2B23A;
+ --s1:#2AA78F;--s2:#5E6FEC;--s3:#43A8D7;--s4:#CF901C;--s5:#C24B34;--s6:#9B7BE6;
+ --y0:#262F4B;--y1:#5F4D2F;--y2:#8F6B2C;--y3:#C48F2F;--y4:#F2B23A;--night:#0C101D;--night-line:#2B3553}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 var(--fb);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
-:focus-visible{outline:2px solid var(--a);outline-offset:2px;border-radius:4px}
-header.top{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:flex-end;justify-content:space-between;padding:22px 28px 6px;max-width:1680px;margin:0 auto}
-h1{font:600 26px/1.1 var(--fd);margin:0;letter-spacing:.01em}
-#gen{margin:4px 0 0;color:var(--mut);font-size:12px}
-header.top>div:first-child{flex:1 1 320px;min-width:0}
-.topbar{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border-bottom:1px solid transparent;transition:border-color .2s}
-.topbar.stuck{border-bottom-color:var(--line)}
-.topbar-in{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;justify-content:space-between;padding:10px 28px;max-width:1680px;margin:0 auto}
-.nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1 1 420px}.nav::-webkit-scrollbar{display:none}
-.nav a{flex:none;color:var(--mut);text-decoration:none;font-weight:600;font-size:13px;padding:6px 10px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;transition:color .15s,background .15s}
-.nav a[hidden]{display:none}.nav a:focus-visible{outline-offset:-2px}
-.nav a:hover{color:var(--fg);background:var(--sunk)}
-.nav a[aria-current]{color:var(--fg);background:var(--card);box-shadow:inset 0 -2px 0 var(--a)}
-.nav .n{font-size:11px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--a);color:var(--card)}
-main>section{scroll-margin-top:calc(var(--barh,56px) + 12px)}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 var(--fb);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+:focus-visible,:is(#cut,#month):focus{outline:2px solid var(--focus);outline-offset:2px}:where(a,summary,[tabindex]){border-radius:4px}
 @media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
-.ctl{display:flex;gap:8px;flex-wrap:wrap}
-select,button,input[type=date],input[type=month]{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font:inherit;font-size:13px}
-button{cursor:pointer;font-weight:600;transition:border-color .15s,background .15s}button:hover{border-color:var(--a)}
+h2{font:600 22px/1.2 var(--fd);margin:0}h3{font:600 16px/1.3 var(--fd);margin:0}
+.mut{color:var(--mut)}.good{color:var(--b)}.bad{color:var(--f)}
+.hint,.note,.rec p{text-wrap:pretty}.hint{color:var(--mut);font-size:13px;margin:0}.note{font-size:12.5px;margin:14px 0 0;color:var(--mut);max-width:130ch}
+.vh{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%)}
+
+/* controls */
+select,button,input[type=date],input[type=month]{height:36px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:0 12px;font:500 13.5px var(--fb)}
+select{appearance:none;padding-right:28px;text-overflow:ellipsis;background-image:linear-gradient(45deg,transparent 50%,var(--mut) 50%),linear-gradient(135deg,var(--mut) 50%,transparent 50%);background-position:calc(100% - 16px) 55%,calc(100% - 11px) 55%;background-size:5px 5px;background-repeat:no-repeat}
+button{cursor:pointer;font-weight:600;transition:border-color .15s,background .15s}button:hover,select:hover,.btn:hover{border-color:var(--mut)}
 button.busy{opacity:.6;pointer-events:none}
-main{padding:16px 28px 40px;display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(min(100%,470px),1fr));max-width:1680px;margin:0 auto}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;overflow:auto;min-width:0}
-.wide{grid-column:1/-1}
-@media (min-width:900px){main{grid-template-columns:repeat(2,minmax(0,1fr))}}  /* two fixed columns: the half-width pair never leaves a hole */
-h2{font:600 16px/1.25 var(--fd);margin:0 0 12px;letter-spacing:.01em;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
-.chip.odd{--k:var(--f)}.chips:empty{display:none}.chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}
-.chip{--k:var(--c);display:inline-flex;align-items:center;gap:7px;padding:3px 10px;border-radius:999px;font-size:12px;color:var(--fg);text-decoration:none;
- background:color-mix(in srgb,var(--k) 12%,transparent);border:1px solid color-mix(in srgb,var(--k) 35%,transparent);transition:background .15s}
-.chip:hover{background:color-mix(in srgb,var(--k) 20%,transparent)}.chip:focus-visible{outline:2px solid var(--k);outline-offset:2px}
-.csv{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px}
-.csvc{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-#s-summary h2 button{margin-left:auto}
-dialog{width:min(860px,calc(100vw - 32px));border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:18px}dialog::backdrop{background:rgba(0,0,0,.6)}
-dialog h2{margin-top:0}dialog canvas{display:block;width:100%;height:auto;border-radius:8px}dialog .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}dialog .row label{margin-right:auto}
-.btn{display:inline-block;padding:5px 10px;border:1px solid var(--line);border-radius:8px;color:var(--fg);text-decoration:none;font-weight:600;font-size:12px}
-.btn:hover{border-color:var(--c)}.btn:focus-visible,#month:focus-visible{outline:2px solid var(--c);outline-offset:2px}
-.mut{color:var(--mut)}.note{font-size:12px;margin:10px 0 0;color:var(--mut)}
+.btn{display:inline-flex;align-items:center;height:36px;padding:0 12px;border:1px solid var(--line);border-radius:9px;color:var(--fg);text-decoration:none;font-weight:600;font-size:13px}
+.ico{width:36px;height:36px;padding:0;display:grid;place-items:center;flex:none}.ico svg,.prefs>summary svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.ico.busy svg{animation:spin .9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+summary{cursor:pointer;list-style:none;min-height:24px}summary::-webkit-details-marker{display:none}
+.more>summary,.rec summary{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--mut)}.more>summary:hover,.rec summary:hover{color:var(--fg)}
+.more>summary::after,.rec summary::after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.8px 1.8px 0;transform:translateY(-2px) rotate(45deg);transition:transform .2s;flex:none}
+.more[open]>summary::after,.rec details[open]>summary::after,details.rec[open]>summary::after{transform:translateY(1px) rotate(-135deg)}
 
-/* header: counter + gauges */
-.hero{grid-column:1/-1;display:grid;grid-template-columns:minmax(300px,.9fr) minmax(0,1.5fr);gap:18px}
-.meter{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 24px;display:flex;flex-direction:column;justify-content:center;gap:10px}
-.meter .lbl{margin:0;color:var(--mut);font-size:13px}
-.odo{display:flex;align-items:flex-end;gap:5px;font:600 clamp(48px,7.4vw,84px)/1 var(--fd);font-stretch:87.5%}
-.odo .dg{position:relative;display:inline-block;width:.62em;height:1.15em;overflow:hidden;background:var(--reel);color:var(--reel-fg);border-radius:6px;
- box-shadow:inset 0 10px 12px -8px rgba(0,0,0,.65),inset 0 -10px 12px -8px rgba(0,0,0,.65)}
-.odo .dg.dec{background:var(--dec)}
-.odo .reel{display:flex;flex-direction:column;align-items:center;transition:transform 1.4s var(--ease)}
-.odo .reel span{height:1.15em;line-height:1.15em}
-.odo .sep{width:.22em;text-align:center;color:var(--mut)}.odo .cur{margin-left:.15em;font-size:.55em;color:var(--mut);align-self:center}
-.odo .cur.pre{order:-1;margin:0 .15em 0 0}
-#tip{position:absolute;z-index:30;max-width:min(320px,90vw);background:var(--card);color:inherit;border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px;box-shadow:0 6px 20px rgb(0 0 0/.2)}
-.spark{display:grid;grid-template-columns:repeat(24,1fr);gap:3px;align-items:end;height:64px;margin-top:8px}
-.spark i{display:block;background:color-mix(in srgb,var(--a) 75%,transparent);border-radius:3px 3px 1px 1px;min-height:2px;transform-origin:50% 100%}
-.spark i.cur{background:var(--b)}.spark i.z{background:var(--sunk)}.spark.grow i{animation:grow .7s var(--ease) both}
-.spark-x{display:flex;justify-content:space-between;font-size:10px;color:var(--mut)}
-.meter .sub{margin:0;color:var(--mut);font-size:13px}.meter .sub b{color:var(--fg);font-weight:600}
-.now{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 22px;min-width:0}
-.now h2{margin-bottom:2px}.now #livehint{margin:0 0 12px;font-size:12px}
-.pulse{width:9px;height:9px;border-radius:50%;background:var(--b);display:none}
-.pulse.on{display:inline-block;animation:pulse 2s ease-out infinite}
+/* top bar: when it wraps, only the row of links stays on screen */
+.topbar{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid transparent;transition:border-color .2s}
+.topbar.stuck{border-bottom-color:var(--line)}
+.topbar-in{display:flex;flex-wrap:wrap;align-items:center;gap:0 24px;max-width:1440px;margin:0 auto;padding:0 var(--pad)}
+.brand{display:flex;align-items:center;gap:10px;height:60px}.brand svg{width:32px;height:32px;flex:none}
+h1{font:600 20px/1 var(--fd);margin:0;letter-spacing:.01em}
+.nav{display:flex;min-width:0;overflow-x:auto;scrollbar-width:none}.nav::-webkit-scrollbar{display:none}.nav.more{mask-image:linear-gradient(90deg,#000 calc(100% - 40px),transparent)}
+.nav a{flex:none;display:inline-flex;align-items:center;gap:7px;height:60px;padding:3px 12px 0;color:var(--mut);text-decoration:none;font-weight:600;font-size:14px;border-bottom:3px solid transparent;transition:color .15s,border-color .15s}
+.nav a:hover{color:var(--fg)}.nav a[aria-current]{color:var(--fg);border-bottom-color:var(--amber)}.nav a:focus-visible{outline-offset:-4px}
+.nav .n{font-size:11.5px;line-height:1;padding:3px 6px;border-radius:9px;background:var(--amber);color:var(--ink)}
+.ctl{display:flex;gap:8px;margin-left:auto;min-width:0}.ctl select{max-width:180px}
+.tools{display:flex;gap:8px;margin-left:-12px}
+.prefs{position:relative}.prefs>summary{width:36px;height:36px;display:grid;place-items:center;border:1px solid var(--line);border-radius:9px;background:var(--card)}.prefs>summary:hover{border-color:var(--mut)}
+.pop{position:absolute;right:0;top:calc(100% + 8px);width:280px;padding:14px;display:grid;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgb(10 14 28/.22)}
+.pop label{display:grid;grid-template-columns:64px minmax(0,1fr);align-items:center;gap:10px;font-size:13.5px}
+.status{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;justify-content:space-between;max-width:1440px;margin:0 auto;padding:2px var(--pad) 14px;font-size:13px;color:var(--mut)}#gen{margin:0}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chips:empty{display:none}
+.chip{--k:var(--c);display:inline-flex;align-items:center;padding:3px 11px;border-radius:999px;color:var(--fg);text-decoration:none;background:color-mix(in srgb,var(--k) 11%,var(--card));border:1px solid color-mix(in srgb,var(--k) 32%,var(--line))}
+.chip.odd{--k:var(--f)}a.chip:hover{background:color-mix(in srgb,var(--k) 20%,var(--card))}
+
+main{display:grid;grid-template-columns:minmax(0,1fr);gap:44px;max-width:1440px;margin:0 auto;padding:0 var(--pad) 64px}
+main>section{min-width:0;scroll-margin-top:calc(var(--barh,60px) + 16px)}
+.sh{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 14px;margin:0 0 14px}
+.sh>button,.sh>.auto{margin-left:auto;align-self:center}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;min-width:0}.panel+.panel{margin-top:16px}
+.panel.flush{padding:0;overflow:hidden}
+.ph{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px;margin:0 0 14px}.ph p{margin:0;font-size:13.5px}
+
+/* the instrument cluster: always dark, whatever the theme */
+.unit{border-radius:22px;background:var(--card);border:1px solid var(--line);overflow:hidden}
+.cluster{--card:var(--night);--fg:#EEF1FF;--mut:#A6B0D0;--line:#2D3658;--sunk:#262E4B;--b:#3CC9B0;--f:#FF9385;--focus:#F2B23A;
+ color:var(--fg);background:var(--night);border-bottom:1px solid var(--night-line);padding:28px 36px 16px}
+.inst{display:flex;align-items:center;justify-content:center;gap:20px 40px}
+.mid{flex:1 1 0;min-width:0;text-align:center;container-type:inline-size}
+.mid .lbl{font:500 14px/1.4 var(--fb);color:var(--mut)}
+.odo{--w:.64em;display:inline-flex;align-items:flex-end;justify-content:center;gap:.055em;margin:14px 0 12px;font:600 min(92px,calc(100cqw/var(--n,4)))/1 var(--fd)}
+.odo .dg{position:relative;width:var(--w);height:1.22em;overflow:hidden;color:var(--fg);border-radius:.1em;background:linear-gradient(#1A2036,#343D60 50%,#1A2036);box-shadow:inset 0 0 0 1px rgb(255 255 255/.05)}
+.odo .dg.dec{color:var(--ink);background:linear-gradient(#C48A20,#F2B23A 34%,#F2B23A 66%,#C48A20)}
+.odo .reel{display:flex;flex-direction:column;align-items:center;transition:transform 1.4s var(--ease)}.odo .reel span{height:1.22em;line-height:1.26em}
+.odo .sep{width:.2em;text-align:center;color:var(--mut);line-height:1.02}.odo .cur{align-self:center;margin-left:.22em;font-size:.5em;color:var(--mut)}.odo .cur.pre{order:-1;margin:0 .22em 0 0}
+.mid .sub{margin:0;color:var(--mut);font-size:14px}.mid .sub b{color:var(--fg);font-weight:600}
+.dial{--p:0;flex:0 0 236px;text-align:center;font-size:13px;line-height:1.45;color:var(--mut)}
+.dial:not(.flat){align-self:flex-start}.dial h3{font:600 15px/1.3 var(--fd);color:var(--fg)}.dial p{margin:3px 0 0}
+.dial svg{display:block;width:100%;height:auto;margin-top:4px}
+.dial .tk{stroke:#5A648C;stroke-width:2.4;stroke-linecap:round}.dial .tr,.dial .ar{fill:none;stroke-width:17;stroke-linecap:round}.dial .tr{stroke:var(--sunk)}
+.dial .ar{stroke:url(#arc);stroke-dasharray:calc(var(--p)*1px) 200px;transition:stroke-dasharray 1.4s var(--ease)}.dial.zero .ar{opacity:0}
+.dial .nd{fill:var(--fg);transform-origin:120px 122px;transform:rotate(calc(var(--p)*1.8deg - 90deg));transition:transform 1.6s var(--sweep)}.dial .hb{fill:var(--fg)}.dial .hc{fill:var(--night)}
+.dial .num{display:block;font:600 32px/1.15 var(--fd);color:var(--fg)}
+.dial.flat svg{display:none}.dial.flat .num{margin:6px 0 2px;font-size:36px}
+.w{color:var(--f);font-weight:600}
+.hours{display:grid;grid-template-columns:repeat(24,1fr);align-items:end;height:54px;margin-top:22px;border-bottom:1px solid var(--line)}
+.hours i{position:relative;height:100%;display:flex;align-items:flex-end;justify-content:center}
+.hours i::before{content:"";width:min(24px,calc(100% - 3px));height:max(var(--h),2px);border-radius:4px 4px 0 0;background:var(--amber);transform-origin:50% 100%}
+.hours i.z::before{height:0}.hours i.cur::before{background:var(--b)}.hours i:hover::before{filter:brightness(1.15)}
+.hours.grow i::before{animation:grow .7s var(--ease) both;animation-delay:calc(var(--i)*22ms)}
+.hx{display:grid;grid-template-columns:repeat(24,1fr);margin-top:5px;font-size:11.5px;color:var(--mut);text-align:center;white-space:nowrap}
+.folds{display:flex;flex-wrap:wrap;gap:4px 28px;margin-top:8px}.folds>[open]{flex:1 1 100%}.folds #plan{max-width:110ch;padding-bottom:8px;font-size:13.5px;color:var(--mut)}#plan p{margin:8px 0 0}#plan b{color:var(--fg)}
+.folds table{max-width:340px}
+.tray{padding:18px 36px 22px}.tray h2{font-size:17px;display:inline-flex;align-items:center;gap:10px}.tray .sh{margin-bottom:10px;gap:2px 16px}
+.pulse{width:9px;height:9px;border-radius:50%;background:var(--b);display:none}.pulse.on{display:inline-block;animation:pulse 2s ease-out infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--b) 60%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
-.gauge{padding:10px 0;border-top:1px solid var(--line)}.gauge:first-child{border-top:0;padding-top:2px}
-.gh{display:flex;align-items:baseline;gap:10px;min-width:0}.gh b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.gh .p{color:var(--mut);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
-.gh .v{font:600 20px/1 var(--fd);white-space:nowrap}
-.track{position:relative;height:10px;margin:20px 0 6px;background:var(--sunk);border-radius:6px;overflow:visible}
-.track .fill{position:absolute;inset:0 auto 0 0;border-radius:6px;background:linear-gradient(90deg,var(--b),var(--a));width:var(--w,0%);transition:width 1.2s var(--ease)}
-.gauge.over .track .fill{background:linear-gradient(90deg,var(--a),var(--f))}
-.track .mark{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--fg);opacity:.55;border-radius:1px}
-.track .mark::after{content:attr(data-l);position:absolute;top:-16px;left:50%;transform:translateX(-50%);font-size:10px;color:var(--mut);white-space:nowrap}
-.gm{font-size:12px;color:var(--mut)}.gm .w{color:var(--f);font-weight:600}
-.empty{color:var(--mut);margin:6px 0}
-.fxbar{display:flex;height:12px;border-radius:6px;overflow:hidden;margin:10px 0 12px;background:var(--line)}
-.fxbar i{display:block;height:100%}
-.fxl{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;font-size:13px;align-items:center}
-.fxl i{width:10px;height:10px;border-radius:3px;display:inline-block}.fxl .n{text-align:right;font-variant-numeric:tabular-nums}
-.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:8px;border:1px solid var(--line);color:var(--mut);margin-left:4px}
+#live{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px 44px}
+.gh{display:flex;align-items:baseline;justify-content:space-between;gap:12px}.gh b{font-weight:600;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.gh .v{font:600 20px/1 var(--fd)}
+.track{position:relative;height:8px;margin:16px 0 8px;background:var(--sunk);border-radius:4px}
+.track .fill{position:absolute;inset:0 auto 0 0;border-radius:4px;background:var(--s1);width:var(--w,0%);transition:width 1.2s var(--ease)}.gauge.over .fill{background:var(--f)}
+.track .mark{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--fg);border-radius:1px}
+.track .mark::after{content:attr(data-l);position:absolute;top:-15px;left:50%;transform:translateX(-50%);font-size:11px;line-height:1.2;color:var(--mut)}
+.gm{display:flex;flex-wrap:wrap;gap:1px 16px;font-size:13px;color:var(--mut)}.gm b{color:var(--fg);font-weight:600}.gm .w b{color:inherit}
+.empty{color:var(--mut);margin:4px 0}
+/* nothing to show yet: only the counter, at zero, with what it is doing */
+main.boot>section:not(#s-now),.boot .tray,.boot .hours,.boot .hx,.boot .folds,.boot .dial{display:none}.boot .cur{visibility:hidden}
 
-/* KPI strip */
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0}
-.k{padding:4px 16px 6px;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:2px}
-.k b{font:600 24px/1.15 var(--fd)}.k span{color:var(--mut);font-size:12px}.k span:first-child{color:var(--fg);font-size:13px}
+/* period summary */
+.sum{display:grid;grid-template-columns:320px minmax(0,1fr);gap:28px 48px}
+.k{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1px 14px;align-items:baseline;align-content:start;padding:11px 0;border-top:1px solid var(--line)}
+.k b{font:600 19px/1.2 var(--fd)}.k span{font-weight:600}.k b+span{grid-column:1/-1;font-weight:400;font-size:12.5px;line-height:1.45;color:var(--mut)}
+.k:first-child{display:block;padding-top:0;border:0}.k:first-child b{display:block;font-size:50px;line-height:1.05;margin:2px 0 4px}.k:first-child span{font-weight:400;font-size:13.5px;color:var(--mut)}
+.leg{display:flex;flex-wrap:wrap;gap:2px 6px;margin:0 -10px 10px}.leg i{width:10px;height:10px;border-radius:3px;flex:none}
+.leg .lg{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 10px;font:500 13px var(--fb);color:var(--fg);background:none;border-color:transparent;border-radius:999px}
+.leg .lg:hover{background:var(--sunk)}.leg .lg[aria-pressed=true]{border-color:var(--line);background:var(--card);font-weight:600}
+.leg .lg.off{color:var(--mut)}.lg.off i{opacity:.35}.leg .lg.all{border-color:var(--line)}
+.leg span{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--mut)}
+.chart{position:relative;height:300px;margin:6px 0 34px 52px}
+.chart .gl{position:absolute;left:0;right:0;height:1px;background:var(--line)}.chart .gl b{position:absolute;right:calc(100% + 8px);top:-.7em;font:400 12px/1.4 var(--fb);color:var(--mut);white-space:nowrap}
+.cols{position:absolute;inset:0;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
+.col{position:relative;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}
+.col:hover{background:color-mix(in srgb,var(--fg) 5%,transparent)}
+.col .stk{display:flex;flex-direction:column-reverse;gap:2px;width:min(30px,calc(100% - 2px));border-radius:4px 4px 0 0;overflow:hidden;transform-origin:50% 100%}.col .stk i{min-height:1px}
+.col .top{font:600 13px/1.3 var(--fd);padding:0 4px;margin-bottom:3px;background:var(--card)}.col .x{position:absolute;top:calc(100% + 7px);font-size:12px;color:var(--mut);white-space:nowrap}
+.grow .stk{animation:grow .8s var(--ease) both;animation-delay:calc(var(--i)*30ms)}
+@keyframes grow{from{transform:scaleY(0)}}
+
+/* recommendations: a ranked list, money first */
+.auto{display:inline-flex;align-items:center;gap:10px;font-size:14px;font-weight:600;cursor:pointer;white-space:nowrap}
+.auto input{appearance:none;width:42px;height:24px;margin:0;border-radius:12px;background:var(--mut);position:relative;cursor:pointer;transition:background .2s}
+.auto input::before{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:var(--card);transition:transform .2s var(--ease)}.auto input:checked{background:var(--b)}.auto input:checked::before{transform:translateX(18px)}
+#autotip{margin:-6px 0 14px;max-width:100ch}
+#saved:not(:empty){display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 14px;padding:14px 24px;font-size:13.5px;background:color-mix(in srgb,var(--s1) 10%,var(--card));border-bottom:1px solid var(--line)}
+#saved>b{font:600 20px/1.3 var(--fd);color:var(--b)}#saved .more{margin-left:auto}#saved .more[open]{flex:1 1 100%;margin:4px 0 0}
+.rec{--st:var(--mut);display:grid;grid-template-columns:124px minmax(0,1fr) 150px;gap:0 24px;padding:18px 24px;position:relative;overflow-wrap:anywhere}.rec+.rec{border-top:1px solid var(--line)}
+.rec.st-todo{--st:var(--s4)}.rec.st-warn{--st:var(--f)}.rec.st-ok{--st:var(--s1)}.rec.st-info{--st:var(--s2)}
+.amt{font:600 27px/1 var(--fd);white-space:nowrap}.amt i{display:block;width:var(--w);height:5px;margin-top:10px;border-radius:0 3px 3px 0;background:var(--amber)}
+.rec h3{font-size:17px}.rec p{margin:6px 0 0;max-width:88ch}
+.ml{display:flex;flex-wrap:wrap;gap:1px 18px;margin-top:3px;font-size:13px;color:var(--mut)}
+.st{display:inline-flex;align-items:center;gap:7px;color:var(--fg)}.st::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--st);flex:none}.st>span::first-letter{text-transform:uppercase}
+.rec .fine{font-size:13px;color:var(--mut)}.rec code,.chip code{font:12.5px ui-monospace,"Cascadia Code",Consolas,monospace;color:var(--fg)}
+.act{display:flex;flex-direction:column;padding-bottom:32px}.act button{width:100%}
+.ap:not([data-u]){background:var(--amber);border-color:var(--amber);color:var(--ink)}.ap:not([data-u]):hover{background:color-mix(in srgb,var(--amber) 85%,#fff)}.ap:disabled,.dm:disabled,.rs:disabled{opacity:.5;cursor:wait}.cp.ok{border-color:var(--b);color:var(--b)}
+.rec>details{grid-column:2/-1}/* drawn under the button, in the column of actions, and stays there when it opens */
+.rec>details>summary{position:absolute;right:24px;top:16px;width:150px;height:30px;justify-content:center}.act:not(:empty)+details>summary{top:60px}
+.dts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px 40px;margin:16px 0 0;padding:16px 0 2px;border-top:1px solid var(--line);font-size:14px}.dts dt{font-weight:600;font-size:13px;color:var(--mut)}.dts dd{margin:2px 0 0}
+.dts .tl{display:grid;gap:6px}.dts em{font-style:normal;color:var(--mut);font-size:13px}
+.sq{display:inline-flex;gap:3px;vertical-align:-1px;margin-right:8px}.sq i{width:14px;height:14px;border-radius:3px;background:var(--line);font:700 10px/14px var(--fb);text-align:center;color:var(--card)}
+.sq .h-todo{background:var(--s4);color:var(--ink)}.sq .h-warn{background:var(--f)}.sq .h-ok{background:var(--b)}.sq .h-info{background:var(--c)}
+.foot{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-top:16px;font-size:13px;color:var(--mut)}.foot .dm{margin-left:auto}
+.rest{border-top:1px solid var(--line);background:color-mix(in srgb,var(--bg) 45%,var(--card))}.rest>h3{padding:16px 24px 8px;font-size:15px;color:var(--mut)}
+details.rec{display:block;padding:0 24px;border-top:1px solid var(--line)}details.rec>summary{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) 190px 12px;gap:2px 24px;align-items:center;padding:11px 0;font-weight:400;font-size:14px;color:var(--fg)}
+details.rec>summary b{font-weight:600}details.rec>summary .st{font-size:13px}details.rec[open]{padding-bottom:16px}details.rec .dts{margin-top:4px}
+.rec.chg{animation:chg 2.4s var(--ease)}@keyframes chg{0%,30%{box-shadow:inset 0 0 0 2px var(--amber)}100%{box-shadow:inset 0 0 0 2px transparent}}
+#recs_more{display:flex;flex-wrap:wrap;gap:4px 32px;margin-top:12px}#recs_more>[open]{flex:1 1 100%}
+.more ul{margin:8px 0 4px;padding-left:18px;display:grid;gap:8px;font-size:14px}.more p{margin:6px 0;font-size:13px;max-width:100ch}.rs{height:28px;margin-left:8px;padding:0 10px;font-size:12.5px}
 
 /* tables */
-table{width:100%;border-collapse:collapse;font-size:13px}
-td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 tr:last-child>td{border-bottom:0}
-th{color:var(--mut);font-weight:600;font-size:12px;border-bottom-color:color-mix(in srgb,var(--fg) 25%,transparent)}
+th{color:var(--mut);font-weight:600;font-size:12.5px;line-height:1.35;white-space:normal;overflow-wrap:normal;vertical-align:bottom}
 td:first-child,th:first-child{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:110px}
-th.s{cursor:pointer;user-select:none}th.s:hover{color:var(--fg)}
-th.s:focus-visible,tr.click:focus-visible{outline:2px solid var(--c);outline-offset:-2px}tr.click{cursor:pointer}tr.click>td{transition:background .15s}tr.click:hover>td{background:color-mix(in srgb,var(--a) 9%,transparent)}
-.bar{height:6px;background:var(--a);border-radius:3px}
-.sbar{display:flex;width:84px;height:8px;border-radius:4px;overflow:hidden;background:var(--sunk)}.sbar i{display:block;height:100%}
-.code{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:12px;text-align:left;white-space:normal;word-break:break-all;max-width:560px}
-.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font:500 11px/1.4 var(--fb);background:var(--sunk);color:var(--mut)}
-.warn{color:var(--f);font-weight:600}
-.det>td{padding:0;background:color-mix(in srgb,var(--a) 4%,transparent);text-align:left;white-space:normal}
-.detin{display:grid;grid-template-rows:0fr;transition:grid-template-rows .45s var(--ease)}
-.detin.open{grid-template-rows:1fr}.detin>div{overflow:hidden;min-height:0}
-.det .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;padding:14px 10px}
-.det h3{font:600 13px/1.3 var(--fd);margin:0 0 6px}
+:is(td,th):first-child{padding-left:0}:is(td,th):last-child{padding-right:0}
+.flush>div>p{margin:0;padding:18px 24px}.flush>div>table>tbody>tr:not(.det)>:first-child{padding-left:24px}.flush>div>table>tbody>tr:not(.det)>:last-child{padding-right:24px}
+td b{font-weight:600}td .mut{font-size:12.5px}td.z{color:var(--mut)}
+th.s{cursor:pointer;user-select:none}th.s:hover{color:var(--fg)}th[aria-sort$=ending]{color:var(--fg)}
+tr.click{cursor:pointer}tr.click:hover>td{background:color-mix(in srgb,var(--s2) 6%,transparent)}
+button.cell{all:unset;cursor:pointer;display:block;width:100%}th button.cell{padding:4px 0;margin:-4px 0}button.cell:focus-visible{outline:2px solid var(--focus);outline-offset:3px;border-radius:3px}
+.vb{display:grid;grid-template-columns:1fr var(--bw,72px);gap:10px;align-items:center}#sessions .vb{--bw:104px}.two .vb{--bw:110px}#sessions .det .vb{--bw:40px}
+.bar{height:8px;background:var(--s2);border-radius:0 4px 4px 0;min-width:2px}
+.sbar{display:flex;gap:1px;height:10px;border-radius:0 4px 4px 0;overflow:hidden;min-width:3px}.sbar i{min-width:0}
+.fue{display:inline-flex;align-items:center;gap:6px}.fue i{width:9px;height:9px;border-radius:3px}
+.fit{font-weight:600}
+.code{font:12.5px/1.5 ui-monospace,"Cascadia Code",Consolas,monospace;text-align:left;white-space:normal;word-break:break-all;max-width:560px}
+.badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font:600 11.5px/1.5 var(--fb);background:var(--sunk);color:var(--fg)}
+#sleg{padding:12px 14px 0;margin:0 0 4px}
+.warn{color:var(--f);font-weight:600}p.warn{margin:0 0 8px;font-size:13px}
+.det>td,.det>td:first-child{padding:0;background:color-mix(in srgb,var(--bg) 55%,var(--card));text-align:left;white-space:normal}
+.detin{display:grid;grid-template-rows:0fr;transition:grid-template-rows .45s var(--ease)}.detin.open{grid-template-rows:1fr}.detin>div{overflow:hidden;min-height:0}
+.detin>div>p{margin:12px 24px 0;font-size:13px}.detin>div>p:last-child{margin-bottom:12px}.det .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:22px 36px;padding:14px 24px 22px}.det .g>div{overflow-x:auto}.det h3{font-size:15px;margin:0 0 4px}.det table+h3{margin-top:18px}
+.pager{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:8px 0 0;font-size:13px;color:var(--mut)}.flush .pager{padding:8px 24px 12px}
+.pager button{width:32px;height:30px;padding:0;font-size:15px}.pager button:disabled{opacity:.35;cursor:default}
 
-/* recommendations */
-.recs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:12px}
-.rec{background:var(--bg);border-radius:12px;padding:12px 14px 10px;font-size:13px;min-width:0;overflow-wrap:anywhere;position:relative;border:1px solid var(--line)}
-.rec::before{content:"";position:absolute;left:0;top:12px;bottom:12px;width:3px;border-radius:0 3px 3px 0;background:var(--mut)}
-.rec.st-todo::before{background:var(--f)}.rec.st-warn::before{background:var(--a)}.rec.st-ok::before{background:var(--b)}.rec.st-info::before{background:var(--c)}
-.rec h3{margin:0 0 6px;font:600 15px/1.3 var(--fd);display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
-.rec h3>span:first-child{min-width:0}.rec h3 .badge{margin-left:6px;vertical-align:2px}
-.rec .imp{font:600 18px/1.2 var(--fd);white-space:nowrap;color:var(--f)}.rec .imp.mut{color:var(--mut);font-size:14px}
-.rec.st-todo .badge{background:color-mix(in srgb,var(--f) 13%,transparent);color:color-mix(in srgb,var(--f) 70%,var(--fg))}
-.rec.st-warn .badge{background:color-mix(in srgb,var(--a) 13%,transparent);color:color-mix(in srgb,var(--a) 70%,var(--fg))}
-.rec.st-ok .badge{background:color-mix(in srgb,var(--b) 13%,transparent);color:color-mix(in srgb,var(--b) 70%,var(--fg))}
-.rec.st-info .badge{background:color-mix(in srgb,var(--c) 13%,transparent);color:color-mix(in srgb,var(--c) 70%,var(--fg))}
-.rec dl{margin:6px 0 0;display:grid;grid-template-columns:84px minmax(0,1fr);gap:4px 10px}.rec dt{color:var(--mut);font-size:12px}.rec dd{margin:0}
-.rec .hist{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 8px;font-size:12px;color:var(--mut)}
-.rec .hist .sq{display:inline-flex;gap:3px;flex:none}.rec .hist>span:last-child{flex:1;min-width:0}.rec .hist i{width:12px;height:12px;border-radius:2px;background:var(--line);font:700 9px/12px system-ui;font-style:normal;text-align:center;color:var(--card)}
-.rec .hist i.h-todo{background:var(--f)}.rec .hist i.h-warn{background:var(--a)}.rec .hist i.h-ok{background:var(--b)}.rec .hist i.h-info{background:var(--c)}
-.rec .bench{margin:0 0 8px;font-size:12px;color:var(--mut)}.rec .bench b{font-weight:600;color:var(--fg)}
-.rec .bench.b-better{color:color-mix(in srgb,var(--b) 72%,var(--fg))}.rec .bench.b-worse{color:color-mix(in srgb,var(--f) 72%,var(--fg))}
-#s-recs h2 label.auto{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font:500 12px var(--fb);color:var(--mut);cursor:pointer;white-space:nowrap}
-#s-recs h2 label.auto input{accent-color:var(--a);margin:0}
-.rec dd.tools{display:flex;flex-direction:column;gap:3px}.rec dd.tools b{font-weight:600}.rec dd.tools em{font-style:normal;color:var(--mut);font-size:12px}
-.rec div.pr{margin-top:10px;border:1px solid var(--line);border-radius:10px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--mut)}
-.rec div.pr code{font-size:11.5px;color:var(--fg,inherit);overflow-wrap:anywhere}.rec div.pr .cp,.rec div.pr .ap{flex:none}
-.rec div.ap-row{border-color:var(--a);color:var(--fg,inherit)}
-.pager{display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-top:8px;font-size:12px;color:var(--mut)}
-.pager button{font:600 14px/1 var(--fb);width:28px;height:26px;border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;cursor:pointer}
-.pager button:disabled{opacity:.35;cursor:default}.pager button:not(:disabled):hover{border-color:var(--a)}
-.fit{font-weight:600}.fit-sonnet{color:var(--b)}.fit-haiku{color:var(--g)}.fit-opusplan{color:var(--a)}.fit-opus{color:var(--mut)}
-.plan{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:6px 28px}.plan .pl{padding:6px 0}
-.plan .gh .p{color:var(--mut);font-size:12px}.plan .gh .v{margin-left:auto;padding-left:14px;flex:none;font:600 20px/1 var(--fd)}
-.plan .pl.amb .fill{background:linear-gradient(90deg,var(--a),var(--h))}.plan .pl.red .fill{background:linear-gradient(90deg,var(--h),var(--f))}
-.plan .gm .w{color:var(--f)}
-.rec details.pr{margin-top:10px;border:1px solid var(--line);border-radius:10px;padding:6px 10px}
-.rec details.pr summary{margin:0;display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--fg,inherit)}
-.rec details.pr pre{white-space:pre-wrap;font:12px/1.55 var(--fb);margin:8px 0 2px;color:var(--mut)}
-.rec .cp,.rec .ap{font:600 12px var(--fb);border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;padding:3px 10px;cursor:pointer}
-.rec .cp:hover,.rec .ap:hover{border-color:var(--a)}.rec .ap:not([data-u]){background:var(--a);border-color:var(--a);color:var(--card)}.rec .ap:disabled{opacity:.5;cursor:wait}.rec .cp.ok{border-color:var(--b);color:var(--b)}
-.rec.chg{animation:chg 2.4s var(--ease)}@keyframes chg{0%,30%{box-shadow:0 0 0 2px var(--a)}100%{box-shadow:0 0 0 0 transparent}}
-.rec .dm{position:absolute;right:14px;bottom:9px;font:12px var(--fb);background:none;border:0;color:var(--mut);cursor:pointer;padding:2px 4px;border-radius:6px}
-.rec .dm:hover{color:var(--f)}.dm,.lg,.pager button{min-height:24px}@media (pointer:coarse){button,select,input[type=date],input[type=month]{min-height:44px}}.rec .dm:disabled,#recs_more .rs:disabled{opacity:.5;cursor:wait}
-#recs_more details.more,#saved details.more{margin-top:12px;border:1px solid var(--line);border-radius:12px;padding:5px 14px;font-size:13px}
-#recs_more summary,#saved summary{cursor:pointer;font-weight:600;padding:3px 0}#recs_more p,#saved p{margin:6px 0;font-size:12px}
-#saved{margin:14px 16px 0;font-size:13px}#saved>b{font:600 17px/1.3 var(--fd);color:color-mix(in srgb,var(--b) 72%,var(--fg));margin-right:6px}
-#recs_more ul,#saved ul{margin:4px 0 2px;padding-left:18px;display:flex;flex-direction:column;gap:6px}
-#recs_more .rs{font:600 12px var(--fb);border:1px solid var(--line);background:var(--card);color:inherit;border-radius:8px;padding:2px 9px;cursor:pointer;margin-left:6px}
-#recs_more .rs:hover{border-color:var(--a)}
-.rec details summary{cursor:pointer;color:var(--mut);font-size:12px;margin-top:8px;padding:4px 0}.rec details[open] dl{animation:fade .3s var(--ease)}
-@keyframes fade{from{opacity:0;transform:translateY(-3px)}}
-
-/* charts and legends */
-.leg{display:flex;flex-wrap:wrap;gap:6px 14px;margin:0 0 8px}
-#leg,#sleg{gap:6px}.leg .lg{display:inline-flex;align-items:center;gap:6px;font:500 12px var(--fb);color:var(--mut);background:none;border:1px solid transparent;border-radius:999px;padding:3px 10px;cursor:pointer;transition:opacity .15s,border-color .15s,color .15s}
-.leg .lg:hover{border-color:var(--line);color:var(--fg)}.leg .lg[aria-pressed=true]{border-color:var(--line);background:var(--card);color:var(--fg);font-weight:600}
-.leg .lg.off{border:1px dashed var(--line)}.lg.off i{opacity:.35}.leg .lg.all{color:var(--fg);border-color:var(--line)}.leg .lg i{width:10px;height:10px;border-radius:3px;display:inline-block}
-.leg span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut)}.leg i{width:10px;height:10px;border-radius:3px;display:inline-block}
-svg text{fill:var(--mut);font-size:10px;font-family:var(--fb)}
+/* trends and breakdown */
 #heat{overflow-x:auto;padding:2px 0}#heat svg{display:block}#heat rect:focus{outline:none;stroke:var(--fg);stroke-width:2}
+svg text{fill:var(--mut);font-size:11px;font-family:var(--fb)}
 .y0{fill:var(--y0);background:var(--y0)}.y1{fill:var(--y1);background:var(--y1)}.y2{fill:var(--y2);background:var(--y2)}.y3{fill:var(--y3);background:var(--y3)}.y4{fill:var(--y4);background:var(--y4)}
 .yn{fill:transparent;stroke:var(--mut);stroke-opacity:.5;stroke-dasharray:2 2}.leg i.yn{border:1px dashed var(--mut)}
-svg.grow rect{transform-box:fill-box;transform-origin:50% 100%;animation:grow .8s var(--ease) both}
-@keyframes grow{from{transform:scaleY(0)}}
-.cmp td:nth-child(4){font-weight:600}
-ul{margin:0;padding-left:18px}li{margin:4px 0}
+#heat_leg{margin:12px 0 0;gap:4px 20px}#heat_leg i{width:13px;height:13px}
+.cmp :is(td,th){padding:10px 14px}.cmp :is(td,th):first-child{padding-left:0}.cmp td:nth-child(4){font-weight:600}.cmp .pair{width:46%;padding-right:0}.cmp th i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:7px}
+.cmp .pv{background:color-mix(in srgb,var(--mut) 45%,var(--card))}.cmp .nw{background:var(--amber)}
+.pair i{display:block;height:8px;border-radius:0 4px 4px 0;min-width:2px}.pair i+i{margin-top:3px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.fx{display:grid;grid-template-columns:minmax(0,1fr) minmax(60px,34%) auto;gap:9px 14px;align-items:center;margin-top:14px;font-size:14px}.fx b{font-weight:600;text-align:right}
+.csv{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}.csv .hint{flex:1 1 220px}.csvc{display:flex;gap:8px;flex-wrap:wrap}
 
-@media (max-width:820px){.hero{grid-template-columns:1fr}.odo{font-size:48px}header.top,main,.topbar-in{padding-left:16px;padding-right:16px}.topbar .ctl{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;flex:1 1 100%}.topbar .ctl>*{flex:none}.nav,.topbar .ctl{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);padding-right:28px}}
-@media (max-width:520px){.mark::after{display:none}}
+dialog{width:min(860px,calc(100vw - 32px));border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--fg);padding:22px}dialog::backdrop{background:rgb(8 11 22/.66)}
+dialog canvas{display:block;width:100%;height:auto;border-radius:10px;margin-top:14px}dialog .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:16px}dialog .row label{margin-right:auto}
+#tip{position:absolute;z-index:30;max-width:min(340px,92vw);background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.45;box-shadow:0 8px 24px rgb(10 14 28/.2);pointer-events:none}
+#tip table{width:auto;font-size:13px}#tip td{padding:1px 0 1px 18px;border:0;min-width:0}#tip td:first-child{padding-left:0;white-space:nowrap}#tip td i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:7px}
+
+@media (max-width:1219px){.brand{height:56px}.nav{order:4;flex:1 1 100%;margin:0 -12px}.nav a{height:44px}.tools{margin-left:-16px}
+ .cards>table,.cards>table>tbody{display:block}
+ .cards>table>tbody>tr{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px 24px;padding:14px 24px;border-bottom:1px solid var(--line)}.cards>table>tbody>tr:last-child{border:0}
+ .cards>table>tbody>tr:first-child{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding:8px 24px 12px}
+ .cards>table>tbody>tr>th{flex:none;min-width:0;padding:0!important;border:0}.cards>table>tbody>tr>th:not(.s){display:none}
+ .cards>table>tbody>tr>th .cell{display:flex;align-items:center;width:auto;height:32px;margin:0;padding:0 12px;border:1px solid var(--line);border-radius:999px}.cards>table>tbody>tr>th[aria-sort$=ending] .cell{border-color:var(--mut)}
+ .cards>table>tbody>tr>td{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:0!important;border:0;white-space:normal}.cards>table>tbody>tr>td::before{content:attr(data-h);font-size:12.5px;color:var(--mut);text-align:left}
+ .cards>table>tbody>tr>td:first-child{display:block;grid-column:1/-1;margin-bottom:2px}.cards>table>tbody>tr>td:first-child::before{content:none}
+ .cards>table>tbody>tr>td.wide{grid-column:span 2}.cards>table>tbody>tr>td.wide br{display:none}.cards>table>tbody>tr>td.z{display:none}
+ .cards>table>tbody>tr>td>.vb{flex:1;--bw:55%}
+ .cards>table>tbody>tr.det{display:block;padding:0}.cards>table>tbody>tr.det>td{display:block}.cards>table>tbody>tr.det>td::before{content:none}}
+@media (max-width:959px){.inst{flex-wrap:wrap}.mid{flex:1 1 100%;order:-1}.dial{flex:0 1 236px}.sum{grid-template-columns:minmax(0,1fr)}.kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 32px}.k:first-child{grid-column:1/-1;padding-bottom:12px}.chart{height:230px}.two{grid-template-columns:minmax(0,1fr)}.cmp .pair{display:none}
+ .det :is(td,th){padding-inline:5px}.det :is(td,th):first-child{padding-left:0}.det :is(td,th):last-child{padding-right:0}.det .vb{grid-template-columns:64px;justify-content:end;gap:3px}.det .vb .bar{height:5px}}
+@media (max-width:720px){:root{--pad:16px}main{gap:36px;padding-bottom:48px}.status{padding-bottom:10px}
+ .topbar-in{gap:0 8px}.tools{order:2;margin-left:auto}.ctl{order:3;flex:1 1 100%;margin:0 0 4px}.ctl select{flex:1 1 0;min-width:0;max-width:none;font-size:13px;padding:0 21px 0 10px;background-position:calc(100% - 12px) 55%,calc(100% - 7px) 55%}.ctl #days{flex:0 0 88px}
+ .nav{justify-content:space-between;margin:0 -4px}.nav a{padding:3px 4px 0;font-size:13px;gap:5px}
+ .panel{padding:18px 16px}.panel.flush{padding:0}.unit{border-radius:18px}.cluster{padding:20px 16px 12px}.tray{padding:16px 16px 20px}
+ .inst{gap:18px 12px}.dial{flex:1 1 0;font-size:12.5px}.dial .num{font-size:26px}.dial.flat .num{font-size:26px}.odo{font-size:min(68px,calc(100cqw/var(--n,4)))}
+ .hours{height:44px}.kpis{grid-template-columns:minmax(0,1fr)}.chart{height:200px;margin-left:44px}.track .mark::after{display:none}#sleg{padding:8px 6px 0}
+ #saved:not(:empty){padding:14px 16px}#saved .more{margin-left:0}
+ .rec{grid-template-columns:minmax(0,1fr);padding:16px}.amt{order:-1;display:flex;align-items:center;gap:12px;font-size:24px;margin-bottom:8px}.amt i{flex:none;width:calc(var(--w)*.5);margin:0}
+ .act{padding:12px 0 0}.act:empty{display:none}.act button{width:auto;min-width:132px;align-self:flex-start}.rec>details{grid-column:1}.rec>details>summary{position:static;width:auto;height:44px;margin-top:4px}
+ .rest>h3{padding:16px 16px 8px}details.rec{padding:0 16px}details.rec>summary{grid-template-columns:minmax(0,1fr) 12px;padding:12px 0}details.rec>summary>:nth-child(n+2):not(:last-child),details.rec>summary .st{grid-column:1}details.rec>summary::after{grid-column:2;grid-row:1}
+ .flush .pager{padding:8px 16px 12px}
+ .cards>table>tbody>tr{grid-template-columns:repeat(2,minmax(0,1fr));padding:14px 16px}.cards>table>tbody>tr:first-child{padding:8px 16px 12px}.cards>table>tbody>tr>td.wide{grid-column:1/-1}
+ .det .g{padding:14px 16px 20px}.detin>div>p{margin:12px 16px 0}
+ .two .vb{grid-template-columns:64px;justify-content:end;gap:3px}.two .vb .bar{height:5px}
+ .cmp :is(td,th){padding:10px 6px;white-space:normal}.fx{grid-template-columns:minmax(0,1fr) auto}.fx .bar{display:none}}
+@media (max-width:389px){.nav a{font-size:12px;padding:3px 3px 0;gap:4px}
+ td:first-child,th:first-child{min-width:64px}.two :is(td,th):not(:first-child,:last-child){padding-inline:5px}}
+@media (pointer:coarse){button,select,input[type=date],input[type=month],.btn,.prefs>summary,.more>summary,details.rec>summary{min-height:44px}.ico,.prefs>summary,.pager button{width:44px}.leg .lg,.cards th .cell{min-height:38px}td button.cell{min-height:0}}
+/* the lists that drop down are drawn by the page where the browser lets it; elsewhere they stay the system's */
+@supports (appearance:base-select){select,::picker(select){appearance:base-select}
+ select,.ctl select{align-items:center;gap:10px;padding:0 13px 0 12px;background-image:none;white-space:nowrap;cursor:pointer}
+ select:open{border-color:var(--focus)}select>button{all:unset;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+ select::picker-icon{content:"";flex:none;width:6px;height:6px;margin-left:auto;border:solid var(--mut);border-width:0 1.8px 1.8px 0;transform:translateY(-2px) rotate(45deg)}
+ select:open::picker-icon{border-color:var(--focus);transform:translateY(1px) rotate(-135deg)}
+ ::picker(select){margin:6px 0;padding:6px;min-width:max(anchor-size(width),150px);max-width:min(320px,100vw - 24px);max-height:min(380px,70vh);background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgb(10 14 28/.22);scrollbar-width:thin}
+ option{display:flex;align-items:center;gap:14px;min-height:36px;padding:7px 10px;border-radius:8px;line-height:1.35;color:var(--mut);white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+ option:is(:checked,:hover,:focus-visible){color:var(--fg)}option:checked{font-weight:650}option:hover{background:var(--sunk);outline:2px solid transparent;outline-offset:-2px}option:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+ option::checkmark{content:"";order:1;flex:none;width:6px;height:11px;margin:0 4px 3px auto;border:solid var(--focus);border-width:0 2px 2px 0;transform:rotate(45deg)}
+ @media (min-width:721px){#days{min-width:92px}#client{min-width:138px}#src{min-width:143px}}
+ @media (max-width:720px){.ctl select{gap:6px;padding:0 10px}}
+ @media (pointer:coarse){option{min-height:44px}}
+ @media (prefers-reduced-motion:no-preference){select::picker-icon{transition:transform .2s}
+  ::picker(select){opacity:0;transform:translateY(-6px);transition:opacity .14s,transform .18s var(--ease),overlay .14s allow-discrete,display .14s allow-discrete}::picker(select):popover-open{opacity:1;transform:none}
+  @starting-style{::picker(select):popover-open{opacity:0;transform:translateY(-6px)}}}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
-@media (forced-colors:active){.spark i,.fill,.track,.mark,.sbar i,.fxbar i,.lg i,.rec .hist i,svg rect{forced-color-adjust:none}}
-button.cell{all:unset;cursor:pointer;display:block;width:100%}button.cell:focus-visible{outline:2px solid var(--a);outline-offset:-2px}
+@media (forced-colors:active){.hours i::before,.fill,.track,.mark,.bar,.sbar i,.stk i,.leg i,.sq i,.pair i,.amt i,.st::before,.auto input,.auto input::before,.dial path,.dial circle,svg rect{forced-color-adjust:none}}
 </style></head><body>
-<header class="top"><div><h1 data-i18n="title">Tokenometro</h1><p id="gen"></p><p id="err" role="alert" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)"></p><div id="alerts" class="chips" role="status" aria-live="polite"></div></div></header>
-<div class="topbar" id="topbar"><div class="topbar-in"><nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections">
-<a href="#s-now" data-i18n="nav_now">Now</a><a href="#plancard" id="nav_plan" hidden data-i18n="nav_plan">Plan</a><a href="#s-summary" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-daily" data-i18n="nav_daily">By day</a><a href="#s-year" id="nav_y" data-i18n="nav_year" hidden>Year</a><a href="#s-ba" data-i18n="nav_ba">Before/after</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a></nav>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><linearGradient id="arc"><stop stop-color="#3CC9B0"/><stop offset=".5" stop-color="#F2B23A"/><stop offset="1" stop-color="#FF7A6B"/></linearGradient></svg>
+<header class="topbar" id="topbar"><div class="topbar-in">
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#171C2E"/><path d="M6.5 21.5a9.5 9.5 0 0 1 19 0" fill="none" stroke="url(#arc)" stroke-width="4" stroke-linecap="round"/><path d="M14.6 20.4 21.4 13.6 17.4 22.6z" fill="#EEF1FF"/><circle cx="16" cy="21.5" r="2.2" fill="#EEF1FF"/></svg><h1 data-i18n="title">Tokenometro</h1></div>
+<nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections"><a href="#s-now" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a><a href="#s-evo" data-i18n="nav_evo">Trends</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a></nav>
 <div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
-<select id="client" data-i18n-aria="client" aria-label="Client"><option value="all" data-i18n="allclients">All clients</option></select>
-<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option></select>
-<select id="cur" data-i18n-aria="currency" aria-label="Currency"><option value="EUR">€</option><option value="USD">$</option></select>
-<select id="lang" data-i18n-aria="language" aria-label="Language"><option value="en">EN</option><option value="es">ES</option></select>
-<select id="theme" data-i18n-aria="theme" aria-label="Theme"><option value="system" data-i18n="th_system">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select>
-<button id="re" data-i18n="refresh">Refresh</button></div></div></div>
-<main>
-<section class="hero" id="s-now">
- <div class="meter"><p class="lbl" data-i18n="spent_today">Spent today, at API rates</p><div class="odo" id="odo" role="img"></div><p class="sub" id="todaysub"></p><p class="sub" id="pace"></p>
-  <div class="spark" id="spark" data-i18n-aria="spark_aria" aria-label="Spend today by hour"></div><div class="spark-x"><span>0 h</span><span>6 h</span><span>12 h</span><span>18 h</span><span>23 h</span></div><details class="more" id="sparkd"><summary data-i18n="data_table">Data as a table</summary><div id="sparkt" class="scroll"></div></details></div>
- <div class="now"><h2><span data-i18n="right_now">Right now</span> <span class="pulse" id="pulse" data-i18n-title="active_title" title="There are active sessions"></span></h2><p class="mut" id="livehint"></p><div id="live"></div></div>
+<select id="client" data-i18n-aria="client" aria-label="Client"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allclients">All clients</option></select>
+<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="pi">Pi</option><option value="kilo">Kilo Code</option><option value="commandcode">Command Code</option></select></div>
+<div class="tools"><details class="prefs" id="prefs"><summary data-i18n-aria="prefs" data-i18n-title="prefs" aria-label="Preferences"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></summary><div class="pop">
+<label><span data-i18n="currency">Currency</span><select id="cur"><option value="EUR">€</option><option value="USD">$</option></select></label>
+<label><span data-i18n="language">Language</span><select id="lang"><option value="en">English</option><option value="es">Español</option></select></label>
+<label><span data-i18n="theme">Theme</span><select id="theme"><option value="system" data-i18n="th_system">Auto</option><option value="light" data-i18n="th_light">Light</option><option value="dark" data-i18n="th_dark">Dark</option></select></label></div></details>
+<button id="re" class="ico" data-i18n-aria="refresh" data-i18n-title="refresh" aria-label="Refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg></button></div></div></header>
+<div class="status"><div id="alerts" class="chips" role="status" aria-live="polite"></div><p id="gen"></p><p id="err" class="vh" role="alert"></p></div>
+<main class="boot">
+<section class="unit" id="s-now">
+ <div class="cluster"><div class="inst"><div class="dial" id="d5"></div>
+  <div class="mid"><h2 class="lbl" data-i18n="spent_today">Spent today, at API rates</h2><div class="odo" id="odo" role="img"></div><p class="sub" id="todaysub"></p><p class="sub" id="pace"></p></div>
+  <div class="dial" id="d7"></div></div>
+  <div class="hours" id="spark" role="img" data-i18n-aria="spark_aria" aria-label="Spend today by hour"></div><div class="hx" aria-hidden="true"><span style="grid-column:1">0 h</span><span style="grid-column:7">6 h</span><span style="grid-column:13">12 h</span><span style="grid-column:19">18 h</span><span style="grid-column:24">23 h</span></div>
+  <div class="folds"><details class="more"><summary id="planage"></summary><div id="plan"></div></details><details class="more" id="sparkd"><summary data-i18n="data_table">Data as a table</summary><div id="sparkt"></div></details></div></div>
+ <div class="tray"><div class="sh"><h2><span data-i18n="right_now">Right now</span><span class="pulse" id="pulse" data-i18n-title="active_title" title="There are active sessions"></span></h2><p class="hint" id="livehint"></p></div><div id="live"></div></div>
 </section>
-<section class="card wide" id="plancard" hidden><h2><span data-i18n="your_plan">Your plan</span> <span class="badge" id="planage"></span></h2><div class="plan" id="plan"></div>
-<p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="plan_note"></p></section>
-<section class="card wide" id="s-summary"><h2><span data-i18n="summary">Period summary</span><button id="card_open" data-i18n="card_open" hidden>Create my card</button></h2><div class="kpis" id="kpis"></div><div id="saved"></div>
-<p class="note"><span id="eqn"></span> <span data-i18n="eq_rest"></span></p></section>
-<section class="card wide" id="s-recs"><h2><span data-i18n="recs_title">Recommended improvements</span> <span class="badge" data-i18n="recs_badge"></span><label class="auto" data-i18n-title="auto_apply_tip"><input type="checkbox" id="autoap" aria-describedby="autotip"><span data-i18n="auto_apply">Autopilot</span></label></h2><p class="mut" id="autotip" data-i18n="auto_apply_tip"></p><div class="recs" id="recs"></div><div id="recs_more"></div>
-<p class="mut" style="font-size:12px;margin:8px 0 0" data-i18n="recs_legend"></p></section>
-<section class="card wide" id="s-daily"><h2 data-i18n="daily_title"></h2><div class="leg" id="leg"></div><div id="daily"></div>
-<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="daily_note"></p></section>
-<section class="card wide" id="s-year" hidden><h2 data-i18n="year_title"></h2><div id="heat"></div>
-<p id="heat_info" style="margin:8px 0 0"></p><div class="leg" id="heat_leg" style="margin:6px 0 0"></div>
-<p class="mut" id="heat_note" style="font-size:12px;margin:6px 0 0"></p></section>
-<section class="card wide" id="s-ba"><h2><span data-i18n="before_after"></span> <input type="date" id="cut" data-i18n-aria="cut_label"></h2><div id="cmp"></div>
-<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="ba_note"></p></section>
-<section class="card" id="s-breakdown"><h2 data-i18n="by_model"></h2><div id="models"></div></section>
-<section class="card"><h2 data-i18n="by_client"></h2><div id="clients"></div>
-<div class="csv"><span class="mut" data-i18n="csv_hint"></span><span class="csvc"><input type="month" id="month" data-i18n-aria="month_label"><a class="btn" id="csv_s" data-i18n="csv_sessions"></a><a class="btn" id="csv_c" data-i18n="csv_clients"></a></span></div></section>
-<section class="card"><h2><span data-i18n="by_branch"></span> <span class="badge" data-i18n="branch_badge"></span></h2><div id="branches"></div>
-<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="branch_note"></p></section>
-<section class="card"><h2 data-i18n="fixed_title"></h2><div id="fixed"></div>
-<p class="mut" style="font-size:12px;margin:6px 0 0" data-i18n="fixed_note"></p></section>
-<section class="card wide" id="s-sessions"><h2><span data-i18n="costliest_sessions"></span> <span class="badge" data-i18n="sess_badge"></span> <span class="badge" id="sess_n"></span></h2><div class="leg" id="sleg"></div><div id="sessions"></div></section>
-<section class="card wide"><h2><span data-i18n="costliest_agents"></span> <span class="badge" id="ag_n"></span></h2><div id="agents"></div></section>
+<section id="s-summary"><div class="sh"><h2 data-i18n="summary">Period summary</h2><button id="card_open" data-i18n="card_open" hidden>Create my card</button></div>
+ <div class="panel"><div class="sum"><div class="kpis" id="kpis"></div>
+ <div><div class="ph"><h3 data-i18n="daily_title"></h3></div><div class="leg" id="leg"></div><div id="daily"></div><p class="note" data-i18n="daily_note"></p></div></div>
+ <p class="note"><span id="eqn"></span> <span data-i18n="eq_rest"></span></p></div></section>
+<section id="s-recs"><div class="sh"><h2 data-i18n="recs_title">Recommended improvements</h2><span class="hint" data-i18n="recs_badge"></span><label class="auto" data-i18n-title="auto_apply_tip"><span data-i18n="auto_apply">Autopilot</span><input type="checkbox" role="switch" id="autoap" aria-describedby="autotip"></label></div>
+ <p class="hint" id="autotip" data-i18n="auto_apply_tip"></p>
+ <div class="panel flush"><div id="saved"></div><div id="recs"></div></div><div id="recs_more"></div><p class="note" data-i18n="recs_legend"></p></section>
+<section id="s-sessions"><div class="sh"><h2 data-i18n="costliest_sessions"></h2><span class="hint" data-i18n="sess_badge"></span><span class="hint" id="sess_n"></span></div>
+ <div class="panel flush"><div class="leg" id="sleg"></div><div id="sessions" class="cards"></div></div></section>
+<section id="s-agents"><div class="sh"><h2 data-i18n="costliest_agents"></h2><span class="hint" id="ag_n"></span></div><div class="panel flush"><div id="agents" class="cards"></div></div></section>
+<section id="s-evo"><div class="sh"><h2 data-i18n="nav_evo">Trends</h2></div>
+ <div class="panel" id="s-year" hidden><div class="ph"><h3 data-i18n="year_title"></h3><p id="heat_info"></p></div><div id="heat"></div><div class="leg" id="heat_leg"></div><p class="note" id="heat_note"></p></div>
+ <div class="panel" id="s-ba"><div class="ph" style="justify-content:flex-start"><h3 data-i18n="before_after"></h3><input type="date" id="cut" data-i18n-aria="cut_label"></div><div id="cmp"></div><p class="note" data-i18n="ba_note"></p></div></section>
+<section id="s-breakdown"><div class="sh"><h2 data-i18n="nav_breakdown">Breakdown</h2></div><div class="two">
+ <div><div class="panel"><div class="ph"><h3 data-i18n="by_model"></h3></div><div id="models"></div></div>
+ <div class="panel"><div class="ph"><h3 data-i18n="by_branch"></h3></div><div id="branches"></div><p class="note" data-i18n="branch_note"></p></div></div>
+ <div><div class="panel"><div class="ph"><h3 data-i18n="by_client"></h3></div><div id="clients"></div>
+ <div class="csv"><p class="hint" data-i18n="csv_hint"></p><span class="csvc"><input type="month" id="month" data-i18n-aria="month_label"><a class="btn" id="csv_s" data-i18n="csv_sessions"></a><a class="btn" id="csv_c" data-i18n="csv_clients"></a></span></div></div>
+ <div class="panel"><div class="ph"><h3 data-i18n="fixed_title"></h3></div><div id="fixed"></div><p class="note" data-i18n="fixed_note"></p></div></div></div></section>
 </main>
 <dialog id="card_dlg" aria-labelledby="card_h"><h2 id="card_h" data-i18n="card_dlg">Your card to share</h2><canvas id="card_cv" width="1200" height="630" role="img"></canvas>
 <div class="row"><label><input type="checkbox" id="card_hide"> <span data-i18n="card_hide">Hide amounts</span></label><span id="card_msg" class="mut" role="status"></span><button id="card_copy" data-i18n="card_copy">Copy image</button><button id="card_png" data-i18n="card_png">Download PNG</button><button id="card_close" data-i18n="card_close">Close</button></div>
 <p class="note" data-i18n="card_note">It is drawn in your browser and nothing is uploaded.</p></dialog>
 <script>
 const I18N={
-en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',is_new:'new',live_empty_client:'This client has no session with activity right now.',http_err:'Could not refresh (error {n}). Showing the last data received.',plan_reset:'{n} tokens. The window has reset; the % comes back with your next message.',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_now:'Now',nav_plan:'Plan',nav_summary:'Summary',nav_recs:'Improvements',nav_daily:'By day',nav_ba:'Before/after',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',allagents:'All agents',agent:'Agent',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
- refresh:'Refresh',refreshing:'Refreshing…',spent_today:'Spent today, at API prices (equivalent cost)',spark_aria:'Spend today by hour',right_now:'Right now',active_title:'There are active sessions',
- your_plan:'Your plan',plan_note:'The % is calculated by Claude Code and includes what you use in claude.ai. The ceiling is an estimate: spent here divided by the % used, median of your latest readings (up to 15, within 30 days).',
+en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all again',is_new:'new',live_empty_client:'This client has no session with activity right now.',http_err:'Could not refresh (error {n}). Showing the last data received.',plan_reset:'The window has reset; the % comes back with your next message.',plan_old:'No plan reading since {d}.',pct_old:'The {n} % is from {d}. It may be higher now.',plan_off:'Reason: {src} is off in Claude Code.',win_old:'You have used <b>{c}</b> eq. ({tok} tokens) in this window. Without new readings there is no way to estimate what is left.',plan_back:'To see the % up to date again, check that the sub-meter plugin is enabled or that the statusLine of Tokenometro is installed (tokenometro install --statusline, see README).',leg_all:'Show all',pace:'This month <b>{m}</b> · at the pace of the last 7 days it ends near <b>{p}</b>',pace_last:' (last month {l})',odd:'Unusual day: {d}',odd_tip:'{d} cost {c}, {x} times your usual day ({m}). Most of it: «{s}» ({sc}). See Sessions.',nav_label:'Sections',nav_summary:'Summary',nav_evo:'Trends',nav_recs:'Improvements',nav_breakdown:'Breakdown',nav_sessions:'Sessions',period:'Period',today:'Today',d7:'7 days',d30:'30 days',d90:'90 days',client:'Client',allclients:'All clients',allagents:'All agents',agent:'Agent',others:'Others',currency:'Currency',language:'Language',theme:'Theme',th_system:'◐ Auto (system)',th_light:'☀ Light',th_dark:'☾ Dark',
+ prefs:'Preferences',details:'Details',rest_h:'Applied or informational ({n})',history:'Last days',win_left:'≈{l} left of ≈{c}',n_tokens:'{n} tokens',refresh:'Refresh',refreshing:'Refreshing…',spent_today:'Spent today, at API prices (equivalent cost)',spark_aria:'Spend today by hour',right_now:'Right now',active_title:'There are active sessions',
+ plan_note:'The % is calculated by Claude Code and includes what you use in claude.ai. The ceiling is an estimate: spent here divided by the % used, median of your latest readings (up to 15, within 30 days).',
  summary:'Period summary',eq_rest:'With a subscription (Pro, Max, Team…) you do not pay this amount, but it lets you compare periods and habits; with the API it is roughly your real bill.',
  eq_usd:'"$ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json).',eq_eur:'"€ eq." means equivalent cost: what these tokens would cost at the public API prices (prices.json, in dollars), converted to euros at {rate} €/$',
- recs_title:'Recommended improvements',recs_badge:'based on your data and your settings.json',recs_legend:'Red: pending · amber: applied but no clear effect · green: applied and noticeable · blue: informational. The impact is for the selected period.',
+ recs_title:'Recommended improvements',recs_badge:'based on your data and your settings.json',recs_legend:'The amount is the impact in the selected period.',
  card_open:'Create my card',card_dlg:'Your card to share',card_title:'My year with {a}',card_title_n:'My last {n} days with {a}',card_title_1:'My first day with {a}',card_tokens:'tokens',card_cost:'{c} API equivalent',card_model:'Most used model',card_busy:'Busiest day',card_streak:'Longest streak',card_active:'Active days',card_saved:'Estimated savings',card_day:'1 day',card_days:'{n} days',card_hide:'Hide amounts',card_png:'Download PNG',card_copy:'Copy image',card_copied:'Copied',card_copy_err:'Could not copy the image: download it instead.',card_close:'Close',card_note:'It is drawn in your browser and nothing is uploaded. It adds up all clients and never shows projects, clients, branches or session titles.',
- nav_year:'Year',year_title:'Equivalent cost over the last year',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: no spending',year_none:'{d}: no records yet',year_sum:'{n} days with spending · {c} in total',year_aria:'Calendar of daily spending from {a} to {b}. Move between days with the arrow keys.',year_less:'Less',year_more:'More',year_norec:'No records yet',year_note:'Each color covers a quarter of the days with spending, from the cheapest to the most expensive.',year_since:'Records start on {d}: what was spent before that day is unknown.',
+ year_title:'Equivalent cost over the last year',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: no spending',year_none:'{d}: no records yet',year_sum:'{n} days with spending · {c} in total',year_aria:'Calendar of daily spending from {a} to {b}. Move between days with the arrow keys.',year_less:'Less',year_more:'More',year_norec:'No records yet',year_note:'Each color covers a quarter of the days with spending, from the cheapest to the most expensive.',year_since:'Records start on {d}: what was spent before that day is unknown.',
  daily_title:'Equivalent cost per day and token type',before_after:'Before / after',ba_note:'Same number of days on each side of the date. It follows the client filter, not the period one. Use it to see whether a change you made (e.g. a new setting) moved the numbers.',
- by_branch:'By branch / task',branch_badge:'from git',branch_none:'no branch',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions opened outside a git repo (say, a folder holding several repos) take the branch from the git commands they ran (switch, checkout, push); with none, their cost goes to the «no branch» row. A bare ticket number is only added up within one client (define clients in clients.json if your repositories number their issues separately).',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_mcp:'MCP server {n}',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_measured:'Breakdown measured in {n} of {s} sessions.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and the request shape Claude Code logs. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_cut:'the {n} costliest of {total} (sorting and legend totals cover these)',ag_cut:'the {n} costliest of {total}',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
+ by_branch:'By branch / task',branch_none:'no branch',branch:'Branch',task:'Task',last_day:'Last',branch_note:'Sessions grouped by the git branch they ran on. If the branch name has a ticket (feature/7067, fix/ABC-123) it shows as the task. Sessions opened outside a git repo (say, a folder holding several repos) take the branch from the git commands they ran (switch, checkout, push); with none, their cost goes to the «no branch» row. A bare ticket number is only added up within one client (define clients in clients.json if your repositories number their issues separately).',no_branches:'No sessions inside a git repository in this period.',fixed_title:'Fixed cost per session',fx_head:'Every reply carries ~{n} tokens before your conversation even starts. In this period that cost {c} ({p}% of the total) across {s} sessions.',fx_system:'System prompt',fx_builtin:'Built-in tools',fx_claude_md:'Your global CLAUDE.md',fx_rest:'Project CLAUDE.md, memory, skills and first message',fx_skills:'Skills: names and descriptions',fx_agents:'Agents: names and descriptions',fx_project_md:'Project CLAUDE.md or AGENTS.md',fx_rules:'Rules (.claude/rules)',fx_memory:'Memory',fx_hooks:'Added by hooks at the start',fx_first:'First message and the rest',fx_mcp:'MCP server {n}',fx_mcp_rest:'Other MCP servers',fx_deferred:'{n} more tools load on demand (tool search) and barely count.',fx_measured:'Breakdown measured in {n} of {s} sessions (~{t} tokens each).',fx_unlisted:'{a} does not log what it loads, so there is no breakdown.',fx_later:'No breakdown yet: it appears after a new session in this period.',fx_agent:'This is {a}: pick another agent above to see its own.',fx_none:'Not measured yet: it appears after a new session in this period.',fixed_note:'Measured from the smallest context each session had and what the agent logs when it starts. It is cached, so each turn pays the cache-read price for it, plus one cache write per session.',by_model:'By model',by_client:'By client',costliest_sessions:'Costliest sessions',sess_cut:'the {n} costliest of {total} (sorting and legend totals cover these)',ag_cut:'the {n} costliest of {total}',sess_badge:'click a row for details · click a header to sort',costliest_agents:'Costliest subagents',
  no_data:'No data',sort:'Sort',prev:'Previous',next:'Next',of:'of',last5:'in the last 5 h',in_window:'in this window',of_plan:'of the plan',w5:'5 h',wk:'week',
  live_empty:'No session has activity right now. As soon as Claude answers, it shows up here.',ctx_aria:'Context',accumulated:'spent in this session',message:'message',messages:'messages',compactions:'compactions',compaction:'compaction',subagents_lc:'subagents',
- over_compact:'over {n} tokens: good time to /compact (summarise) or /clear',mark_compact:'your autocompact limit, where Claude summarises it',mark_ref:'the reference threshold of Tokenometro',over_mark:'over {n} tokens, the reference mark of Tokenometro: good time to /compact or /clear',plan_nolecture:'no plan reading: only what was spent',last5h:'Last 5 hours',last7d:'Last 7 days',
- plan_nopct:'{n} tokens. The plan % only exists with a subscription (with the API there is no 5 h or weekly limit) and Claude Code only gives it to the statusLine and plugins: run tokenometro install --statusline (see README) or enable the sub-meter plugin and the % and the estimated cap will show up here.',
+ over_compact:'over {n} tokens: good time to /compact (summarise) or /clear',mark_compact:'your autocompact limit, where Claude summarises it',mark_ref:'the reference threshold of Tokenometro',over_mark:'over {n} tokens, the reference mark of Tokenometro: good time to /compact or /clear',plan_nolecture:'No plan reading: only what was spent',last5h:'Last 5 hours',last7d:'Last 7 days',
+ plan_nopct:'The plan % only exists with a subscription (with the API there is no 5 h or weekly limit) and Claude Code only gives it to the statusLine and plugins: run tokenometro install --statusline (see README) or enable the sub-meter plugin and the % and the estimated cap will show up here.',
  plan_src:'Your plan usage (from {src}, read at {at})',plan_ago:', {t} ago',five_h:'5 hours',week:'Week',
- eta:'At the current pace you reach 100 % on {eta}, before it resets.',noeta:'At the current pace you will not run out before it resets ({reset}).',full:'Limit reached; it resets at {reset}.',resets:'resets in {t} ({at})',
+ eta:'At the current pace you reach 100 % on {eta}, before it resets.',noeta:'At the current pace you will not run out before it resets ({reset}).',full:'Limit reached; it resets at {reset}.',full_est:'The {n} % is from {t} ago. Going by what you have spent since, you may already be at the limit.',resets:'resets in {t} ({at})',
  copied:'Copied',al_demo:'Sample data',al_demo_tip:'These sessions are made up. Nothing here comes from your computer and nothing is kept.',al_update:'v{n} available',al_update_tip:'You have {c} and {n} is out. To update: {h}',apply:'Apply',undo:'Undo',apply_hint:'Tokenometro can do it for you: sets {c} in ~/.claude/settings.json (a backup is saved first).',applied_on:'Applied from here on {d} ({c}).',applied_ba:'Before: {a} · after: {b} ({n} day(s)).',applied_wait:'The before/after appears from tomorrow.',bm:'Benchmark',bm_tip_gaps:'Automatic: share of your spend that goes to pauses, since the hook against up to four weeks before it.',bm_tip_reads:'Automatic: whole-file reads per day, against the 7 days before the change.',bm_tip_dyn:'Automatic: cost per turn of the last 7 days against the three weeks before.',bm_tip:'Automatic: average of what the card says you are wasting in the 14 days before the change (the day it was applied or stopped being pending) against the days since, from the daily snapshots. Judged after 7 days; a change of 25 % or more counts as better or worse.',
  auto_apply:'Autopilot',auto_apply_tip:'Applies by itself the improvements with a one-click fix once they pass the study filter, one at a time. After 7 days, the ones whose benchmark does not improve are undone and not tried again.',applied_auto:'Applied automatically by the autopilot on {d} ({c}).',undo_confirm:'Put back the previous value in ~/.claude/settings.json?',apply_failed:'Could not change settings.json',action_failed:'Could not save that',whole_session:'The whole session, whatever period is selected.',reading:'Reading your sessions… the first time it can take a while.',copy_prompt:'Copy prompt',prompt_for:'Prompt for Claude in',model:'Model',cost:'Cost',turns:'Turns',subag:'(subagent)',segments:'Segments (between compactions)',from:'From',max_ctx:'Max. context',
  al_unp:'{n} model(s) without a price',al_lit:'{n} price(s) from LiteLLM',al_lit_tip:'Not in prices.json, so their price comes from LiteLLM\'s public list: {m}. Add them to prices.local.json to fix it yourself.',
@@ -263,31 +335,31 @@ en:{title:'Tokenometro',leg_tip:'Show only this one',leg_tip_all:'Show them all 
  load_err:'Could not refresh: is Tokenometro still running? Showing the last data received.',sess_err:'Could not load this session.',retry:'Retry',cut_label:'Cut-off date for before / after',
  tools:'Tools',tool:'Tool',tok_h:'~Tokens',calls:'Calls',errors:'Errors',subagents:'Subagents',subagent:'Subagent',biggest_calls:'Biggest calls',what:'What',tokens:'Tokens',sessions:'Sessions',
  updated:'Updated at {t} · refreshes every minute',live_hint:'Sessions with activity in the last {n} min. The bar is the size of the conversation (context) that is resent on every reply; the mark is {mark}.',
- today_sub:'<b>{tok}</b> tokens and <b>{n}</b> messages today · in the period, <b>{c}</b>',saved_h:'You have saved about {x}',saved_since:'Estimated savings since {d} · about {r} a day',saved_wait:'Measuring {n} change(s): it takes 7 days.',saved_none:'No change applied from here has lowered the spend so far.',saved_first:'Apply your first recommendation and the estimated savings will show up here.',saved_list:'Where the savings come from',saved_hint:'Estimated savings: how much less each card says you waste since you applied it, times the days gone by. It covers everything since then, whatever period or client you pick above. Changes that made things worse are listed but not subtracted.',saved_day:'{r} a day since {d}',saved_v_waiting:'measuring, it takes 7 days',saved_v_same:'no clear change',saved_v_worse:'not improving',saved_v_nobase:'no data from before the change',period_k:'Period',per_msg:'Per message of yours',turns_plus:'Each message triggers {a} model replies ("turns") plus {b} from subagents',of_cost:'of the cost goes to subagents, helper agents Claude launches for side tasks',
+ today_sub:'<b>{tok}</b> tokens and <b>{n}</b> messages',saved_h:'You have saved about {x}',saved_since:'Estimated savings since {d} · about {r} a day',saved_wait:'Measuring {n} change(s): it takes 7 days.',saved_none:'No change applied from here has lowered the spend so far.',saved_first:'Apply your first recommendation and the estimated savings will show up here.',saved_list:'Where the savings come from',saved_hint:'Estimated savings: how much less each card says you waste since you applied it, times the days gone by. It covers everything since then, whatever period or client you pick above. Changes that made things worse are listed but not subtracted.',saved_day:'{r} a day since {d}',saved_v_waiting:'measuring, it takes 7 days',saved_v_same:'no clear change',saved_v_worse:'not improving',saved_v_nobase:'no data from before the change',per_msg:'Per message of yours',turns_plus:'Each message triggers {a} model replies ("turns") plus {b} from subagents',of_cost:'of the cost goes to subagents, helper agents Claude launches for side tasks',
  cache_write:'Cache write',pct_cost_comp:'Saving new context to the cache costs more than reading it. {p}% of cost; rises after each compaction ({n} in the period).',over_k:'Over {n}',over_sub:'What it cost to resend context above {n} tokens on every reply ({p}% of cost). Shorter sessions or an earlier /compact save it.',
  cache_read:'Cache read',input_nc:'Uncached input',output_think:'Output (incl. thinking)',output:'Output',thinking:'Thinking',
  session:'Session',best_model:'Cost-effective model',went_on:'Went on',top_tool:'Top tool',messages_h:'Messages',compact_h:'Compact.',
  st_todo:'Pending',st_warn:'Applied · review',st_ok:'Applied · working',st_info:'Informational',pending_since:'pending since {d}',review_since:'under review since {d}',fine_since:'fine since {d}',current_since:'current since {d}',
- same_as:'same as {d}',trend:'{a} → {b} since {d}',short_sample:'short sample: {n} day(s) since the cut, 7 needed',hist_start:'history starts today',observing:'Under observation',before_approx:'before ≈',paused:' · auto refresh paused',data_table:'Data as a table',day_h:'Day',daily_aria:'Cost per day: {n} days, {c} in total, at most {m} in a day',al_folders:'{n} Claude folders',al_folders_tip:'Figures add up {f}. Settings are only read from {s}, so one-click apply and the autopilot are off.',hour_h:'Hour',now_approx:'now ≈',
- evidence:'Evidence',what_to_do:'What to do',with_:'With',check:'Check',tradeoff_h:'Trade-off, calculation and confidence',tradeoff:'Trade-off',calc:'Calculation',confidence:'Confidence',nothing:'Nothing to recommend in this period.',nothing_yet:'Nothing proven yet: {n} under study, below.',study_h:'Under study ({n})',study_hint:'Found in your data but not proven yet. They move up on their own once they repeat on 3 days and save enough for you.',dismissed_h:'Dismissed ({n})',dismissed_hint:'Hidden by you. The ones with an amount come back on their own if it doubles.',dismiss:'Not for me',dismiss_tip:'Hide this card; it comes back if its cost doubles',restore:'Restore',
+ same_as:'same as {d}',trend:'{a} → {b} since {d}',short_sample:'short sample: {n} day(s) since the cut, 7 needed',hist_start:'history starts today',observing:'Under observation',paused:' · auto refresh paused',data_table:'Data as a table',day_h:'Day',daily_aria:'Cost per day: {n} days, {c} in total, at most {m} in a day',al_folders:'{n} Claude folders',al_folders_tip:'Figures add up {f}. Settings are only read from {s}, so one-click apply and the autopilot are off.',hour_h:'Hour',now_approx:'now ≈',
+ evidence:'Evidence',what_to_do:'What to do',with_:'With',check:'Check',tradeoff:'Trade-off',calc:'Calculation',confidence:'Confidence',nothing:'Nothing to recommend in this period.',nothing_yet:'Nothing proven yet: {n} under study, below.',study_h:'Under study ({n})',study_hint:'Found in your data but not proven yet. They move up on their own once they repeat on 3 days and save enough for you.',dismissed_h:'Dismissed ({n})',dismissed_hint:'Hidden by you. The ones with an amount come back on their own if it doubles.',dismiss:'Not for me',dismiss_tip:'Hide this card; it comes back if its cost doubles',restore:'Restore',
  cost_day:'Cost per day',cost_msg:'Cost per message',turns_msg:'Turns per message',avg_ctx:'Average context',change:'Change',partial_warn:'The records only cover {n} day(s) of the earlier period.',short_warn:'Short sample: {n} day(s) per side. Inconclusive (it depends a lot on the type of task).',
  win_cap:'You have used <b>{c}</b> eq. ({tok} tokens) of the ≈<b>{cap}</b> this window seems to allow; ≈<b>{left}</b> left{now}.',win_now:' (≈{n} % if counted up to this minute)',win_nocap:'You have used <b>{c}</b> eq. ({tok} tokens) in this window. The allowance is only estimated once you pass 10 % of the plan.',period_sub:'{n} tokens in total',help_period:'Total equivalent cost of the selected period, and the tokens (pieces of text) processed.',help_msg:'Average cost of each message you send. A turn is one reply of the model; a message can trigger several.',help_sub:'Subagents are helper agents Claude launches on its own (searching, reviewing…). Their cost is part of the total.',help_cw:'Cache write: saving the conversation so it is cheap to resend. It is paid on a new session, after a compaction, when switching model and after a long pause.',help_over:'Context over {n}: when a conversation grows past that size, every reply resends the excess. A compaction is Claude summarising the chat to shrink it.',help_best:'Cheapest model that would have been enough given what the session did; the figure is the estimated saving.',help_went:'What most of the cost of this session went to.',help_compact:'Times Claude summarised the conversation because it was too long.',help_msgs:'Messages you sent in the session.',daily_note:'Cache read: resending the conversation from the cache (cheap per token). Cache write: saving new context (pricier). Uncached input: new text sent without caching. Output: what the model writes, including its reasoning (thinking).',odo_eur:'euros today',odo_usd:'dollars today',h_title:'{h} h: {v}'},
-es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos',is_new:'nuevo',live_empty_client:'Este cliente no tiene ninguna sesión con actividad ahora.',http_err:'No se pudo actualizar (error {n}). Se muestran los últimos datos recibidos.',plan_reset:'{n} tokens. La ventana ya se reinició; el % volverá con el próximo mensaje.',leg_all:'Ver todos',pace:'Este mes <b>{m}</b> · al ritmo de los últimos 7 días acabará en unos <b>{p}</b>',pace_last:' (el mes pasado, {l})',odd:'Día fuera de lo normal: {d}',odd_tip:'El {d} costó {c}, {x} veces tu día normal ({m}). Sobre todo: «{s}» ({sc}). Míralo en Sesiones.',nav_label:'Secciones',nav_now:'Ahora',nav_plan:'Plan',nav_summary:'Resumen',nav_recs:'Mejoras',nav_daily:'Por día',nav_ba:'Antes/después',nav_breakdown:'Desglose',nav_sessions:'Sesiones',period:'Periodo',today:'Hoy',d7:'7 días',d30:'30 días',d90:'90 días',client:'Cliente',allclients:'Todos los clientes',allagents:'Todos los agentes',agent:'Agente',others:'Otros',currency:'Moneda',language:'Idioma',theme:'Tema',th_system:'◐ Auto (sistema)',th_light:'☀ Claro',th_dark:'☾ Oscuro',
- refresh:'Actualizar',refreshing:'Actualizando…',spent_today:'Gastado hoy, a precios de API (coste equivalente)',spark_aria:'Gasto de hoy por horas',right_now:'Ahora mismo',active_title:'Hay sesiones activas',
- your_plan:'Tu plan',plan_note:'El % lo calcula Claude Code e incluye lo que uses en claude.ai. El techo es una estimación: gasto local dividido entre el % usado, mediana de tus últimas lecturas (hasta 15, en 30 días).',
+es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos',is_new:'nuevo',live_empty_client:'Este cliente no tiene ninguna sesión con actividad ahora.',http_err:'No se pudo actualizar (error {n}). Se muestran los últimos datos recibidos.',plan_reset:'La ventana ya se reinició; el % volverá con el próximo mensaje.',plan_old:'Sin lectura del plan desde el {d}.',pct_old:'El {n} % es del {d}. Ahora puede ser más alto.',plan_off:'Motivo: {src} está desactivado en Claude Code.',win_old:'Llevas <b>{c}</b> eq. ({tok} tokens) en esta ventana. Sin lecturas nuevas no se puede estimar cuánto queda.',plan_back:'Para volver a ver el % al día, comprueba que el plugin sub-meter está activado o que está puesta la statusLine del tokenómetro (tokenometro install --statusline, ver README).',leg_all:'Ver todos',pace:'Este mes <b>{m}</b> · al ritmo de los últimos 7 días acabará en unos <b>{p}</b>',pace_last:' (el mes pasado, {l})',odd:'Día fuera de lo normal: {d}',odd_tip:'El {d} costó {c}, {x} veces tu día normal ({m}). Sobre todo: «{s}» ({sc}). Míralo en Sesiones.',nav_label:'Secciones',nav_summary:'Resumen',nav_evo:'Evolución',nav_recs:'Mejoras',nav_breakdown:'Desglose',nav_sessions:'Sesiones',period:'Periodo',today:'Hoy',d7:'7 días',d30:'30 días',d90:'90 días',client:'Cliente',allclients:'Clientes: todos',allagents:'Agentes: todos',agent:'Agente',others:'Otros',currency:'Moneda',language:'Idioma',theme:'Tema',th_system:'◐ Auto (sistema)',th_light:'☀ Claro',th_dark:'☾ Oscuro',
+ prefs:'Preferencias',details:'Detalles',rest_h:'Aplicadas o informativas ({n})',history:'Últimos días',win_left:'quedan ≈{l} de ≈{c}',n_tokens:'{n} tokens',refresh:'Actualizar',refreshing:'Actualizando…',spent_today:'Gastado hoy, a precios de API (coste equivalente)',spark_aria:'Gasto de hoy por horas',right_now:'Ahora mismo',active_title:'Hay sesiones activas',
+ plan_note:'El % lo calcula Claude Code e incluye lo que uses en claude.ai. El techo es una estimación: gasto local dividido entre el % usado, mediana de tus últimas lecturas (hasta 15, en 30 días).',
  summary:'Resumen del periodo',eq_rest:'Con suscripción (Pro, Max, Team…) no pagas esta cantidad, pero sirve para comparar periodos y hábitos; con la API es, aproximadamente, tu factura real.',
  eq_usd:'«$ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json).',eq_eur:'«€ eq.» es el coste equivalente: lo que costarían estos tokens a los precios públicos de la API (prices.json, en dólares), pasado a euros a {rate} €/$',
- recs_title:'Mejoras recomendadas',recs_badge:'según tus datos y tu settings.json',recs_legend:'Rojo: pendiente · ámbar: aplicada pero sin efecto claro · verde: aplicada y se nota · azul: informativa. El impacto es del periodo elegido.',
+ recs_title:'Mejoras recomendadas',recs_badge:'según tus datos y tu settings.json',recs_legend:'El importe es el impacto en el periodo elegido.',
  card_open:'Crear mi tarjeta',card_dlg:'Tu tarjeta para compartir',card_title:'Mi año con {a}',card_title_n:'Mis últimos {n} días con {a}',card_title_1:'Mi primer día con {a}',card_tokens:'tokens',card_cost:'{c} equivalente en API',card_model:'Modelo más usado',card_busy:'Día más intenso',card_streak:'Racha más larga',card_active:'Días activos',card_saved:'Ahorro estimado',card_day:'1 día',card_days:'{n} días',card_hide:'Ocultar importes',card_png:'Descargar PNG',card_copy:'Copiar imagen',card_copied:'Copiada',card_copy_err:'No se pudo copiar la imagen: descárgala.',card_close:'Cerrar',card_note:'Se dibuja en tu navegador y no se sube nada. Suma todos los clientes y nunca muestra proyectos, clientes, ramas ni títulos de sesión.',
- nav_year:'Año',year_title:'Coste equivalente del último año',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: sin gasto',year_none:'{d}: aún sin registros',year_sum:'{n} días con gasto · {c} en total',year_aria:'Calendario del gasto diario del {a} al {b}. Muévete entre los días con las flechas.',year_less:'Menos',year_more:'Más',year_norec:'Aún sin registros',year_note:'Cada color abarca una cuarta parte de los días con gasto, de los más baratos a los más caros.',year_since:'Los registros empiezan el {d}: lo que se gastó antes de ese día no se sabe.',
+ year_title:'Coste equivalente del último año',year_day:'{d}: {c} · {n} tokens',year_zero:'{d}: sin gasto',year_none:'{d}: aún sin registros',year_sum:'{n} días con gasto · {c} en total',year_aria:'Calendario del gasto diario del {a} al {b}. Muévete entre los días con las flechas.',year_less:'Menos',year_more:'Más',year_norec:'Aún sin registros',year_note:'Cada color abarca una cuarta parte de los días con gasto, de los más baratos a los más caros.',year_since:'Los registros empiezan el {d}: lo que se gastó antes de ese día no se sabe.',
  daily_title:'Coste equivalente por día y tipo de token',before_after:'Antes / después del',ba_note:'Mismo número de días a cada lado de la fecha. Respeta el filtro de cliente, no el de periodo. Sirve para ver si un cambio que hiciste (p. ej. un ajuste nuevo) movió las cifras.',
- by_branch:'Por rama / tarea',branch_badge:'de git',branch_none:'sin rama',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones abiertas fuera de un repo git (por ejemplo, una carpeta con varios repos) toman la rama de los comandos git que lanzaron (switch, checkout, push); si no hay ninguno, su coste va a la fila «sin rama». Un número de ticket suelto solo se suma dentro de un mismo cliente (define clientes en clients.json si cada repositorio numera sus incidencias).',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_mcp:'Servidor MCP {n}',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_measured:'Desglose medido en {n} de {s} sesiones.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y la forma de la petición que registra Claude Code. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_cut:'las {n} más caras de {total} (el orden y las sumas de la leyenda son de esas)',ag_cut:'los {n} más caros de {total}',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
+ by_branch:'Por rama / tarea',branch_none:'sin rama',branch:'Rama',task:'Tarea',last_day:'Último',branch_note:'Sesiones agrupadas por la rama de git en la que se trabajó. Si el nombre lleva un ticket (feature/7067, fix/ABC-123) sale como tarea. Las sesiones abiertas fuera de un repo git (por ejemplo, una carpeta con varios repos) toman la rama de los comandos git que lanzaron (switch, checkout, push); si no hay ninguno, su coste va a la fila «sin rama». Un número de ticket suelto solo se suma dentro de un mismo cliente (define clientes en clients.json si cada repositorio numera sus incidencias).',no_branches:'No hay sesiones dentro de un repositorio git en este periodo.',fixed_title:'Coste fijo por sesión',fx_head:'Cada respuesta lleva ~{n} tokens antes incluso de empezar la conversación. En este periodo eso costó {c} ({p}% del total) en {s} sesiones.',fx_system:'Prompt de sistema',fx_builtin:'Herramientas integradas',fx_claude_md:'Tu CLAUDE.md global',fx_rest:'CLAUDE.md del proyecto, memoria, skills y primer mensaje',fx_skills:'Skills: nombres y descripciones',fx_agents:'Agentes: nombres y descripciones',fx_project_md:'CLAUDE.md o AGENTS.md del proyecto',fx_rules:'Reglas (.claude/rules)',fx_memory:'Memoria',fx_hooks:'Lo que añaden los hooks al empezar',fx_first:'Primer mensaje y lo demás',fx_mcp:'Servidor MCP {n}',fx_mcp_rest:'Otros servidores MCP',fx_deferred:'Otras {n} herramientas se cargan bajo demanda (búsqueda de herramientas) y apenas cuentan.',fx_measured:'Desglose medido en {n} de {s} sesiones (~{t} tokens cada una).',fx_unlisted:'{a} no registra lo que carga, así que no hay desglose.',fx_later:'Aún sin desglose: aparece tras una sesión nueva en este periodo.',fx_agent:'Esto es de {a}: elige otro agente arriba para ver lo suyo.',fx_none:'Aún sin medir: aparece tras una sesión nueva en este periodo.',fixed_note:'Medido con el contexto más pequeño de cada sesión y lo que el agente registra al empezar. Va en caché: cada turno lo paga a precio de lectura de caché, más una escritura de caché por sesión.',by_model:'Por modelo',by_client:'Por cliente',costliest_sessions:'Sesiones más caras',sess_cut:'las {n} más caras de {total} (el orden y las sumas de la leyenda son de esas)',ag_cut:'los {n} más caros de {total}',sess_badge:'pincha una fila para el detalle · pincha una cabecera para ordenar',costliest_agents:'Subagentes más caros',
  no_data:'Sin datos',sort:'Ordenar',prev:'Anterior',next:'Siguiente',of:'de',last5:'en las últimas 5 h',in_window:'en esta ventana',of_plan:'del plan',w5:'5 h',wk:'semana',
  live_empty:'No hay ninguna sesión con actividad ahora. En cuanto Claude responda, aparece aquí.',ctx_aria:'Contexto',accumulated:'gastado en esta sesión',message:'mensaje',messages:'mensajes',compactions:'compactaciones',compaction:'compactación',subagents_lc:'subagentes',
- over_compact:'pasa de {n} tokens: buen momento para /compact (resumir) o /clear',mark_compact:'tu límite de autocompact, donde Claude la resume',mark_ref:'el umbral de referencia de Tokenometro',over_mark:'pasa de {n} tokens, la marca de referencia de Tokenometro: buen momento para /compact o /clear',plan_nolecture:'sin lectura del plan: solo lo gastado',last5h:'Últimas 5 horas',last7d:'Últimos 7 días',
- plan_nopct:'{n} tokens. El % del plan solo existe con suscripción (con API no hay límite de 5 h ni semanal) y Claude Code solo se lo da a la statusLine y a los plugins: ejecuta tokenometro install --statusline (ver README) o activa el plugin sub-meter y aquí saldrá el % y el techo estimado.',
+ over_compact:'pasa de {n} tokens: buen momento para /compact (resumir) o /clear',mark_compact:'tu límite de autocompact, donde Claude la resume',mark_ref:'el umbral de referencia de Tokenometro',over_mark:'pasa de {n} tokens, la marca de referencia de Tokenometro: buen momento para /compact o /clear',plan_nolecture:'Sin lectura del plan: solo lo gastado',last5h:'Últimas 5 horas',last7d:'Últimos 7 días',
+ plan_nopct:'El % del plan solo existe con suscripción (con API no hay límite de 5 h ni semanal) y Claude Code solo se lo da a la statusLine y a los plugins: ejecuta tokenometro install --statusline (ver README) o activa el plugin sub-meter y aquí saldrá el % y el techo estimado.',
  plan_src:'Uso de tu plan (dato de {src}, leído a las {at})',plan_ago:', hace {t}',five_h:'5 horas',week:'Semana',
- eta:'Al ritmo actual llegarás al 100 % el {eta}, antes de que se reinicie.',noeta:'Al ritmo actual no lo agotarás antes de que se reinicie ({reset}).',full:'Límite alcanzado; se reinicia el {reset}.',resets:'se reinicia en {t} ({at})',
+ eta:'Al ritmo actual llegarás al 100 % el {eta}, antes de que se reinicie.',noeta:'Al ritmo actual no lo agotarás antes de que se reinicie ({reset}).',full:'Límite alcanzado; se reinicia el {reset}.',full_est:'El {n} % es de hace {t}. Por lo gastado desde entonces, puede que ya estés en el límite.',resets:'se reinicia en {t} ({at})',
  copied:'Copiado',al_demo:'Datos de ejemplo',al_demo_tip:'Estas sesiones son inventadas. Nada de esto sale de tu ordenador ni se guarda.',al_update:'v{n} disponible',al_update_tip:'Tienes la {c} y ya está la {n}. Para actualizar: {h}',apply:'Aplicar',undo:'Deshacer',apply_hint:'Tokenometro puede hacerlo por ti: pone {c} en ~/.claude/settings.json (antes guarda una copia).',applied_on:'Aplicada desde aquí el {d} ({c}).',applied_ba:'Antes: {a} · después: {b} ({n} día(s)).',applied_wait:'El antes/después sale a partir de mañana.',bm:'Benchmark',bm_tip_gaps:'Automático: parte de tu gasto que se va en pausas, desde el hook frente a un máximo de cuatro semanas antes.',bm_tip_reads:'Automático: lecturas de ficheros enteros al día, frente a los 7 días antes del cambio.',bm_tip_dyn:'Automático: coste por turno de los últimos 7 días frente a las tres semanas anteriores.',bm_tip:'Automático: media de lo que la tarjeta dice que desperdicias en los 14 días antes del cambio (el día que se aplicó o dejó de estar pendiente) frente a los días desde entonces, según las fotos diarias. Se juzga a los 7 días; un cambio del 25 % o más cuenta como mejora o empeoramiento.',
  auto_apply:'Piloto automático',auto_apply_tip:'Aplica solo las mejoras con arreglo de un clic cuando pasan el filtro de estudio, de una en una. A los 7 días, las que no mejoran en el benchmark se deshacen y no se vuelven a intentar.',applied_auto:'Aplicada automáticamente por el piloto automático el {d} ({c}).',undo_confirm:'¿Volver a poner el valor anterior en ~/.claude/settings.json?',apply_failed:'No se pudo cambiar settings.json',action_failed:'No se pudo guardar',whole_session:'La sesión completa, sea cual sea el periodo elegido.',reading:'Leyendo tus sesiones… la primera vez puede tardar.',copy_prompt:'Copiar prompt',prompt_for:'Prompt para Claude en',model:'Modelo',cost:'Coste',turns:'Turnos',subag:'(subag.)',segments:'Tramos (entre compactaciones)',from:'Desde',max_ctx:'Contexto máx.',
  al_unp:'{n} modelo(s) sin precio',al_lit:'{n} precio(s) de LiteLLM',al_lit_tip:'No están en prices.json y su precio sale de la lista pública de LiteLLM: {m}. Añádelos a prices.local.json para fijarlo tú.',
@@ -297,13 +369,13 @@ es:{title:'Tokenómetro',leg_tip:'Ver solo este',leg_tip_all:'Volver a ver todos
  load_err:'No se pudo actualizar: ¿sigue en marcha Tokenometro? Se muestran los últimos datos recibidos.',sess_err:'No se pudo cargar esta sesión.',retry:'Reintentar',cut_label:'Fecha de corte para antes / después',
  tools:'Herramientas',tool:'Herramienta',tok_h:'~Tokens',calls:'Llamadas',errors:'Errores',subagents:'Subagentes',subagent:'Subagente',biggest_calls:'Llamadas más gordas',what:'Qué',tokens:'Tokens',sessions:'Sesiones',
  updated:'Actualizado a las {t} · se refresca cada minuto',live_hint:'Sesiones con actividad en los últimos {n} min. La barra es el tamaño de la conversación (contexto), que se reenvía en cada respuesta; la marca es {mark}.',
- today_sub:'<b>{tok}</b> tokens y <b>{n}</b> mensajes hoy · en el periodo, <b>{c}</b>',saved_h:'Has ahorrado unos {x}',saved_since:'Ahorro estimado desde el {d} · unos {r} al día',saved_wait:'Midiendo {n} cambio(s): hacen falta 7 días.',saved_none:'De momento ningún cambio aplicado desde aquí ha bajado el gasto.',saved_first:'Aplica tu primera recomendación y aquí verás el ahorro estimado.',saved_list:'De dónde sale el ahorro',saved_hint:'Ahorro estimado: cuánto menos dice cada tarjeta que desperdicias desde que la aplicaste, por los días que han pasado. Cuenta todo desde entonces, elijas el periodo o el cliente que elijas arriba. Los cambios que han ido a peor salen en la lista, pero no se restan.',saved_day:'{r} al día desde el {d}',saved_v_waiting:'midiendo, hacen falta 7 días',saved_v_same:'sin cambio claro',saved_v_worse:'no mejora',saved_v_nobase:'sin datos de antes del cambio',period_k:'Periodo',per_msg:'Por mensaje tuyo',turns_plus:'Cada mensaje provoca {a} respuestas del modelo («turnos») más {b} de subagentes',of_cost:'del coste va a subagentes, agentes auxiliares que Claude lanza para tareas aparte',
+ today_sub:'<b>{tok}</b> tokens y <b>{n}</b> mensajes',saved_h:'Has ahorrado unos {x}',saved_since:'Ahorro estimado desde el {d} · unos {r} al día',saved_wait:'Midiendo {n} cambio(s): hacen falta 7 días.',saved_none:'De momento ningún cambio aplicado desde aquí ha bajado el gasto.',saved_first:'Aplica tu primera recomendación y aquí verás el ahorro estimado.',saved_list:'De dónde sale el ahorro',saved_hint:'Ahorro estimado: cuánto menos dice cada tarjeta que desperdicias desde que la aplicaste, por los días que han pasado. Cuenta todo desde entonces, elijas el periodo o el cliente que elijas arriba. Los cambios que han ido a peor salen en la lista, pero no se restan.',saved_day:'{r} al día desde el {d}',saved_v_waiting:'midiendo, hacen falta 7 días',saved_v_same:'sin cambio claro',saved_v_worse:'no mejora',saved_v_nobase:'sin datos de antes del cambio',per_msg:'Por mensaje tuyo',turns_plus:'Cada mensaje provoca {a} respuestas del modelo («turnos») más {b} de subagentes',of_cost:'del coste va a subagentes, agentes auxiliares que Claude lanza para tareas aparte',
  cache_write:'Escritura de caché',pct_cost_comp:'Guardar contexto nuevo en la caché cuesta más que leerlo. {p}% del coste; sube tras cada compactación ({n} en el periodo).',over_k:'Sobre {n}',over_sub:'Lo que costó reenviar en cada respuesta el contexto por encima de {n} tokens ({p}% del coste). Con sesiones más cortas o /compact antes, se ahorra.',
  cache_read:'Lectura de caché',input_nc:'Input sin caché',output_think:'Salida (incl. thinking)',output:'Salida',thinking:'Thinking',
  session:'Sesión',best_model:'Modelo rentable',went_on:'Se fue en',top_tool:'Herramienta top',messages_h:'Mensajes',compact_h:'Compact.',
  st_todo:'Pendiente',st_warn:'Aplicada · revisar',st_ok:'Aplicada · funciona',st_info:'Informativa',pending_since:'pendiente desde el {d}',review_since:'en revisión desde el {d}',fine_since:'bien desde el {d}',current_since:'vigente desde el {d}',
- same_as:'igual que el {d}',trend:'{a} → {b} desde el {d}',short_sample:'muestra corta: {n} día(s) desde el corte, hacen falta 7',hist_start:'el historial empieza hoy',observing:'En observación',before_approx:'antes ≈',paused:' · refresco automático en pausa',data_table:'Datos en tabla',day_h:'Día',daily_aria:'Coste por día: {n} días, {c} en total, como mucho {m} en un día',al_folders:'{n} carpetas de Claude',al_folders_tip:'Las cifras suman {f}. Los ajustes solo se leen de {s}, así que «Aplicar» y el piloto automático quedan desactivados.',hour_h:'Hora',now_approx:'ahora ≈',
- evidence:'Evidencia',what_to_do:'Qué hacer',with_:'Con qué',check:'Comprobar',tradeoff_h:'Contrapartida, cálculo y confianza',tradeoff:'Contrapartida',calc:'Cálculo',confidence:'Confianza',nothing:'Nada que recomendar en este periodo.',nothing_yet:'Nada probado todavía: {n} en estudio, aquí debajo.',study_h:'En estudio ({n})',study_hint:'Detectadas en tus datos pero aún sin probar. Suben solas cuando se repiten 3 días y ahorran lo suficiente para ti.',dismissed_h:'Descartadas ({n})',dismissed_hint:'Ocultadas por ti. Las que tienen importe vuelven solas si se duplica.',dismiss:'No aplica',dismiss_tip:'Oculta esta tarjeta; vuelve si su coste se duplica',restore:'Recuperar',
+ same_as:'igual que el {d}',trend:'{a} → {b} desde el {d}',short_sample:'muestra corta: {n} día(s) desde el corte, hacen falta 7',hist_start:'el historial empieza hoy',observing:'En observación',paused:' · refresco automático en pausa',data_table:'Datos en tabla',day_h:'Día',daily_aria:'Coste por día: {n} días, {c} en total, como mucho {m} en un día',al_folders:'{n} carpetas de Claude',al_folders_tip:'Las cifras suman {f}. Los ajustes solo se leen de {s}, así que «Aplicar» y el piloto automático quedan desactivados.',hour_h:'Hora',now_approx:'ahora ≈',
+ evidence:'Evidencia',what_to_do:'Qué hacer',with_:'Con qué',check:'Comprobar',tradeoff:'Contrapartida',calc:'Cálculo',confidence:'Confianza',nothing:'Nada que recomendar en este periodo.',nothing_yet:'Nada probado todavía: {n} en estudio, aquí debajo.',study_h:'En estudio ({n})',study_hint:'Detectadas en tus datos pero aún sin probar. Suben solas cuando se repiten 3 días y ahorran lo suficiente para ti.',dismissed_h:'Descartadas ({n})',dismissed_hint:'Ocultadas por ti. Las que tienen importe vuelven solas si se duplica.',dismiss:'No aplica',dismiss_tip:'Oculta esta tarjeta; vuelve si su coste se duplica',restore:'Recuperar',
  cost_day:'Coste por día',cost_msg:'Coste por mensaje',turns_msg:'Turnos por mensaje',avg_ctx:'Contexto medio',change:'Cambio',partial_warn:'El histórico solo cubre {n} día(s) del periodo anterior.',short_warn:'Muestra corta: {n} día(s) por lado. No concluyente (depende mucho del tipo de tarea).',
  win_cap:'Llevas <b>{c}</b> eq. ({tok} tokens) de unos <b>{cap}</b> que parece permitir esta ventana; te quedan ≈<b>{left}</b>{now}.',win_now:' (≈{n} % contando hasta este minuto)',win_nocap:'Llevas <b>{c}</b> eq. ({tok} tokens) en esta ventana. El límite solo se estima cuando pasas del 10 % del plan.',period_sub:'{n} tokens en total',help_period:'Coste equivalente total del periodo elegido y los tokens (trozos de texto) procesados.',help_msg:'Coste medio de cada mensaje que envías. Un turno es una respuesta del modelo; un mensaje puede provocar varios.',help_sub:'Los subagentes son agentes auxiliares que Claude lanza solo (buscar, revisar…). Su coste forma parte del total.',help_cw:'Escritura de caché: guardar la conversación para reenviarla barato. Se paga al abrir sesión, tras compactar, al cambiar de modelo y tras una pausa larga.',help_over:'Contexto sobre {n}: cuando la conversación pasa de ese tamaño, cada respuesta reenvía el exceso. Compactar es que Claude resuma la charla para reducirla.',help_best:'Modelo más barato que habría bastado según lo que hizo la sesión; la cifra es el ahorro estimado.',help_went:'En qué se fue la mayor parte del coste de esta sesión.',help_compact:'Veces que Claude resumió la conversación por ser demasiado larga.',help_msgs:'Mensajes que enviaste en la sesión.',daily_note:'Lectura de caché: reenviar la conversación desde la caché (barato por token). Escritura de caché: guardar contexto nuevo (más caro). Input sin caché: texto nuevo enviado sin cachear. Salida: lo que escribe el modelo, incluido su razonamiento (thinking).',odo_eur:'euros hoy',odo_usd:'dólares hoy',h_title:'{h} h: {v}'}};
 let LANGSEL='';try{LANGSEL=localStorage.getItem('tk-lang')||''}catch(e){}
@@ -316,7 +388,9 @@ function applyI18n(){document.documentElement.lang=LANG;document.title=t('title'
  document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.dataset.i18n));
  document.querySelectorAll('[data-i18n-aria]').forEach(e=>e.setAttribute('aria-label',t(e.dataset.i18nAria)));
  document.querySelectorAll('[data-i18n-title]').forEach(e=>e.title=t(e.dataset.i18nTitle));
- $('lang').value=LANG;const o=$('client').querySelector('[value=otros]');if(o)o.textContent=t('others')}
+ $('lang').value=LANG;const o=$('client').querySelector('[value=otros]');if(o)o.textContent=t('others');
+ // a closed list shows a copy of its option, taken when it was chosen: choosing it again brings the new language
+ document.querySelectorAll('selectedcontent').forEach(e=>{const s=e.closest('select');s.value=s.value})}
 const num=(v,d)=>(v||0).toLocaleString(LOC(),{minimumFractionDigits:d,maximumFractionDigits:d});
 const tok=n=>{n=n||0;return n>=999.95e6?num(n/1e9,1)+(LANG=='es'?'\u00a0mil\u00a0M':'B'):n>=999.5e3?num(n/1e6,1)+'M':n>=1e3?num(n/1e3,n<9950?1:0)+'K':Math.round(n)+''};
 let CUR={code:'USD',sym:'$',rate:1};
@@ -327,21 +401,21 @@ const dm=d=>d?new Date(d.slice(0,10)+'T00:00:00Z').toLocaleDateString(LOC(),{tim
 const dmh=s=>s?dm(s)+' '+s.slice(11,16):'';
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const short=p=>esc((p||'').replace(/^(?:[A-Za-z]:)?[\\/](?:home|Users)[\\/][^\\/]+/,'~'));
-const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+// a paged table passes the maximum of all its rows: every page draws its bars on the same scale
 function table(rows,cols,top){if(!rows.length)return '<p class="mut">'+t('no_data')+'</p>';
- // a paged table passes the maximum of all its rows: every page draws its bars on the same scale
  const max=top||Math.max(...rows.map(r=>cols[1].v(r)||0),1e-9);
- return '<table><tr>'+cols.map(c=>'<th>'+c.h+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+cols.map((c,i)=>'<td>'+(i==1&&c.bar!==false?'<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">'+c.f(c.v(r))+'<div class="bar" style="width:'+Math.max(2,44*(c.v(r)||0)/max)+'px"></div></div>':c.f(c.v(r),r))+'</td>').join('')+'</tr>').join('')+'</table>'}
+ return '<table><tr>'+cols.map(c=>'<th>'+c.h+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+cols.map((c,i)=>{const s=c.f(c.v(r),r),bar=i==1&&c.bar!==false,cls=bar||c.wide?'wide':s==='-'||s===0?'z':'';
+  return '<td data-h="'+esc(c.h)+'"'+(cls?' class="'+cls+'"':'')+'>'+(bar?'<div class="vb"><span>'+s+'</span><span class="bar" style="width:'+100*(c.v(r)||0)/max+'%"></span></div>':i?'<div>'+s+'</div>':s)+'</td>'}).join('')+'</tr>').join('')+'</table>'}
 // a real button inside the cell: its click reaches the handler of the header or the row
 const asButton=cell=>{const b=document.createElement('button');b.type='button';b.className='cell';while(cell.firstChild)b.appendChild(cell.firstChild);cell.appendChild(b);return b};
-function fixed(el,f){if(!f.measured){el.innerHTML='<p class="empty">'+t('fx_none')+'</p>';return}
- const C=['--a','--b','--c','--d','--e','--f','--g','--h'],tot=f.parts.reduce((s,p)=>s+p.tokens,0)||1;
- const N={system:t('fx_system'),builtin:t('fx_builtin'),claude_md:t('fx_claude_md'),rest:t('fx_rest')};
+function fixed(el,f,several){if(!f.sessions){el.innerHTML='<p class="empty">'+t('fx_none')+'</p>';return}
+ const max=Math.max(...f.parts.map(p=>p.tokens),1),tot=f.parts.reduce((s,p)=>s+p.tokens,0),a=AGENTS[f.agent];
+ const N={system:t('fx_system'),builtin:t('fx_builtin'),skills:t('fx_skills'),agents:t('fx_agents'),claude_md:t('fx_claude_md'),project_md:t('fx_project_md'),rules:t('fx_rules'),memory:t('fx_memory'),hooks:t('fx_hooks'),mcp_rest:t('fx_mcp_rest'),first:t('fx_first'),rest:t('fx_rest')};
+ const how=f.measured?t('fx_measured',{n:f.listed||f.measured,s:f.sessions,t:tok(tot)}):['claude','codex','pi'].includes(f.agent)?t('fx_later'):t('fx_unlisted',{a});
  const nm=k=>k.startsWith('mcp:')?t('fx_mcp',{n:esc(k.slice(4))}):(N[k]||esc(k));
- el.innerHTML='<p style="margin:4px 0 0">'+t('fx_head',{n:tok(f.base),c:usd(f.cost),p:f.share.toFixed(0),s:f.sessions})+' '+t('fx_measured',{n:f.measured,s:f.sessions})+'</p>'
-  +'<div class="fxbar">'+f.parts.map((p,i)=>'<i style="width:'+(100*p.tokens/tot)+'%;background:'+css(C[i%C.length])+'" title="'+nm(p.k)+'"></i>').join('')+'</div>'
-  +'<div class="fxl">'+f.parts.map((p,i)=>'<i style="background:'+css(C[i%C.length])+'"></i><span>'+nm(p.k)+'</span><span class="n">~'+tok(p.tokens)+'</span>').join('')+'</div>'
-  +(f.deferred?'<p class="mut" style="font-size:12px;margin:8px 0 0">'+t('fx_deferred',{n:f.deferred})+'</p>':'')}
+ el.innerHTML=t('fx_head',{n:tok(f.base),c:usd(f.cost),p:f.share.toFixed(0),s:f.sessions})+' '+how+(several?' '+t('fx_agent',{a}):'')
+  +(f.measured?'<div class="fx">'+f.parts.map(p=>'<span>'+nm(p.k)+'</span><span class="bar" style="width:'+100*p.tokens/max+'%"></span><b>~'+tok(p.tokens)+'</b>').join('')+'</div>':'')
+  +(f.deferred?'<p class="note">'+t('fx_deferred',{n:f.deferred})+'</p>':'')}
 function tbl(el,rows,cols,opt){opt=opt||{};el._st=el._st||{k:null,d:-1};const PS=opt.page||8;el._pg=el._pg||0;
  const draw=()=>{let rs=rows.slice();const st=el._st;if(st.k!=null){const c=cols[st.k],f=c.s||c.v;rs.sort((a,b)=>{const x=f(a),y=f(b);return (typeof x=='string'?String(x).localeCompare(y):(x||0)-(y||0))*st.d})}
   if(opt.goto){const i=rs.findIndex(opt.goto);if(i>=0){el._pg=Math.floor(i/PS);GOTO=null}}
@@ -358,31 +432,41 @@ function tbl(el,rows,cols,opt){opt=opt||{};el._st=el._st||{k:null,d:-1};const PS
  draw()}
 const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
 function odometer(el,v){const txt=((v||0)*CUR.rate).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),sep=LANG=='es'?',':'.';el.setAttribute('aria-label',txt.replace(/[.,]/g,c=>c=='.'?sep:LANG=='es'?'.':',')+' '+t(CUR.code=='EUR'?'odo_eur':'odo_usd'));if(el.dataset.cur!=CUR.sym||el.dataset.sep!=sep){el.dataset.len='';el.dataset.cur=CUR.sym;el.dataset.sep=sep}
- if(el.dataset.len!=txt.length){el.innerHTML=[...txt].map((ch,i)=>ch=='.'||ch==','?'<span class="sep">'+(ch=='.'?sep:LANG=='es'?'.':',')+'</span>':'<span class="dg'+(i>txt.length-3?' dec':'')+'"><span class="reel">'+'0123456789'.split('').map(d=>'<span>'+d+'</span>').join('')+'</span></span>').join('')+'<span class="cur'+(LANG=='es'?'':' pre')+'">'+CUR.sym+'</span>';el.dataset.len=txt.length}
- const reels=el.querySelectorAll('.reel'),ds=txt.replace(/[.,]/g,'');
- requestAnimationFrame(()=>requestAnimationFrame(()=>reels.forEach((r,i)=>{r.style.transitionDelay=(RM?0:i*90)+'ms';r.style.transform='translateY(-'+(+ds[i]*1.15)+'em)'})))}
+ const ds=txt.replace(/[.,]/g,'');
+ if(el.dataset.len!=txt.length){el.innerHTML=[...txt].map((ch,i)=>ch=='.'||ch==','?'<span class="sep">'+(ch=='.'?sep:LANG=='es'?'.':',')+'</span>':'<span class="dg'+(i>txt.length-3?' dec':'')+'"><span class="reel">'+'0123456789'.split('').map(d=>'<span>'+d+'</span>').join('')+'</span></span>').join('')+'<span class="cur'+(LANG=='es'?'':' pre')+'">'+CUR.sym+'</span>';el.dataset.len=txt.length;
+  // width of the whole counter in em, so that a long amount shrinks to fit instead of overflowing
+  el.style.setProperty('--n',(ds.length*.7+(txt.length-ds.length)*.26+.6).toFixed(2))}
+ const reels=el.querySelectorAll('.reel');
+ requestAnimationFrame(()=>requestAnimationFrame(()=>reels.forEach((r,i)=>{r.style.transitionDelay=(RM?0:i*90)+'ms';r.style.transform='translateY(-'+(+ds[i]*1.22)+'em)'})))}
 const GW={};
-function planShare(x){const p=x.plan;if(!p)return '';const five=p.five_hour,head=five&&five.pct==null?' · '+usd(five.cost)+' '+t(five.window?'in_window':'last5'):'';const f=(k,n)=>p[k]&&p[k].pct!=null?n+' '+num(p[k].pct,p[k].pct<10?1:0)+' %':'';
- const a=[f('five_hour',t('w5')),f('seven_day',t('wk'))].filter(Boolean);return head+(a.length?' · <b>'+a.join(' · ')+'</b> '+t('of_plan'):'')}
+function planShare(x){const p=x.plan,o=[];if(!p)return o;const five=p.five_hour,f=(k,n)=>p[k]&&p[k].pct!=null?n+' '+num(p[k].pct,p[k].pct<10?1:0)+' %':'';
+ if(five&&five.pct==null)o.push(usd(five.cost)+' '+t(five.window?'in_window':'last5'));
+ const a=[f('five_hour',t('w5')),f('seven_day',t('wk'))].filter(Boolean);if(a.length)o.push('<b>'+a.join(', ')+'</b> '+t('of_plan'));return o}
 function gauges(el,live,L){if(!live.length){el.innerHTML='<p class="empty">'+t($('client').value==='all'?'live_empty':'live_empty_client')+'</p>';return}
  const max=Math.max(L.ctx*4/3,...live.map(x=>x.ctx||0)),cl=L.compact||L.ctx,mk=100*cl/max;
- el.innerHTML=live.map((x,n)=>{const w=Math.min(100,100*(x.ctx||0)/max);return '<div class="gauge'+(x.warn_ctx?' over':'')+'" data-s="'+esc(x.session)+'" data-w="'+w+'">'+
-  '<div class="gh"><b id="g'+n+'">'+sess(x.title,x.session)+'</b><span class="p">'+short(x.project)+'</span><span class="v">'+tok(x.ctx)+'</span></div>'+
+ el.innerHTML=live.map((x,n)=>{const w=Math.min(100,100*(x.ctx||0)/max),meta=[short(x.project),(x.warn_cost?'<span class="w">':'<b>')+usd(x.cost)+(x.warn_cost?'</span>':'</b>')+' '+t('accumulated'),...planShare(x),x.prompts+' '+t(x.prompts==1?'message':'messages')];
+  if(x.compacts)meta.push(x.compacts+' '+t(x.compacts==1?'compaction':'compactions'));if(x.sub_cost)meta.push(t('subagents_lc')+' '+usd(x.sub_cost));
+  if(x.warn_ctx)meta.push('<span class="w">'+t(L.compact?'over_compact':'over_mark',{n:tok(cl)})+'</span>');
+  return '<div class="gauge'+(x.warn_ctx?' over':'')+'" data-s="'+esc(x.session)+'" data-w="'+w+'"><div class="gh"><b id="g'+n+'">'+sess(x.title,x.session)+'</b><span class="v">'+tok(x.ctx)+'</span></div>'+
   '<div class="track" role="meter" aria-valuemin="0" aria-valuemax="'+Math.round(max)+'" aria-valuenow="'+(x.ctx||0)+'" aria-labelledby="g'+n+'" aria-valuetext="'+t('ctx_aria')+': '+tok(x.ctx)+'"><i class="fill" style="--w:'+(GW[x.session]??0)+'%"></i><span class="mark" style="left:'+mk+'%" data-l="'+tok(cl)+'"></span></div>'+
-  '<div class="gm"><span class="'+(x.warn_cost?'w':'')+'">'+usd(x.cost)+' '+t('accumulated')+'</span>'+planShare(x)+' · '+x.prompts+' '+t(x.prompts==1?'message':'messages')+' · '+x.compacts+' '+t(x.compacts==1?'compaction':'compactions')+' · '+t('subagents_lc')+' '+usd(x.sub_cost)+
-  (x.warn_ctx?' · <span class="w">'+t(L.compact?'over_compact':'over_mark',{n:tok(cl)})+'</span>':'')+'</div></div>'}).join('');
+  '<div class="gm">'+meta.map(m=>'<span>'+m+'</span>').join('')+'</div></div>'}).join('');
  requestAnimationFrame(()=>requestAnimationFrame(()=>el.querySelectorAll('.gauge').forEach(g=>{g.querySelector('.fill').style.setProperty('--w',g.dataset.w+'%');GW[g.dataset.s]=g.dataset.w})))}
 let FIRST=true,PREV={},RECS=[];
 const hm=m=>m<60?m+' min':m<1440?Math.floor(m/60)+' h '+(m%60)+' min':Math.floor(m/1440)+' d '+Math.floor(m%1440/60)+' h';
-const roll=(w,reset)=>'<div class="pl"><div class="gh"><b>'+(w.kind=='five_hour'?t('last5h'):t('last7d'))+'</b><span class="v">'+usd(w.cost)+'</span></div><div class="gm">'+t(reset?'plan_reset':'plan_nopct',{n:tok(w.tokens)})+'</div></div>';
-function plan(p){const c=$('plancard');c.hidden=!p;$('nav_plan').hidden=!p;if(!p)return;
- if(!p.source){$('planage').textContent=t('plan_nolecture');$('plan').innerHTML=p.windows.map(w=>roll(w)).join('');return}
- $('planage').textContent=t('plan_src',{src:p.source,at:p.at})+(p.age_min>5?t('plan_ago',{t:hm(p.age_min)}):'');
- $('plan').innerHTML=p.windows.map(w=>{if(w.pct==null)return roll(w,true);const n=w.kind=='five_hour'?t('five_h'):t('week'),lv=w.pct>=90?' red':w.pct>=75?' amb':'';
-  const cap=w.cap?t('win_cap',{c:usd(w.cost),tok:tok(w.tokens),cap:usd(w.cap),left:usd(w.left),now:(w.pct_now!=null&&Math.abs(w.pct_now-w.pct)>=3?t('win_now',{n:w.pct_now.toFixed(0)}):'')})+' '+(w.full?'<span class="w">'+t('full',{reset:dmh(w.reset)})+'</span>':w.eta?'<span class="w">'+t('eta',{eta:dmh(w.eta)})+'</span>':t('noeta',{reset:dmh(w.reset)})):t('win_nocap',{c:usd(w.cost),tok:tok(w.tokens)})+(w.full?' <span class="w">'+t('full',{reset:dmh(w.reset)})+'</span>':'');
-  return '<div class="pl'+lv+'"><div class="gh"><b>'+n+'</b><span class="p">'+t('resets',{t:hm(Math.max(0,w.reset_min)),at:dmh(w.reset)})+'</span><span class="v">'+w.pct.toFixed(0)+' %</span></div>'+
-   '<div class="track" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+w.pct+'" aria-label="'+n+'"><i class="fill" style="--w:'+Math.min(100,w.pct)+'%"></i></div>'+
-   '<div class="gm">'+cap+'</div></div>'}).join('')}
+const nb=s=>s.replace(/ /g,'\u00a0');
+const DIAL='<h3></h3><svg viewBox="0 0 240 136" aria-hidden="true"><path class="tk" d="'+[...Array(11)].map((_,i)=>{const a=Math.PI*i/10,at=r=>(120-r*Math.cos(a)).toFixed(1)+' '+(122-r*Math.sin(a)).toFixed(1);return 'M'+at(107)+'L'+at(i%5?111:116)}).join('')+'"/><path class="tr" d="M30 122A90 90 0 0 1 210 122"/><path class="ar" pathLength="100" d="M30 122A90 90 0 0 1 210 122"/><path class="nd" d="M112.5 124 120 48 127.5 124z"/><circle class="hb" cx="120" cy="122" r="12"/><circle class="hc" cx="120" cy="122" r="4.5"/></svg><b class="num"></b><div></div>';
+// without a reading of the plan there is no dial, only what was spent; a window that has just reset keeps it, at zero.
+// "full" below 100 % is only an estimate made from the last reading, which can be days old
+function dial(el,w,p){el.hidden=!w;if(!w)return;const src=p.source,five=w.kind=='five_hour',has=w.pct!=null,est=w.full&&w.pct<100,old=k=>t(k,{n:num(w.pct,0),d:nb(dmh(p.read))})+(p.off?' '+t('plan_off',{src:p.source}):''),name=t(has?five?'five_h':'week':five?'last5h':'last7d');
+ if(!el.firstChild)el.innerHTML=DIAL;
+ const [h,,n,x]=el.children;h.textContent=name;n.textContent=has?num(w.pct,0)+' %':usd(w.cost);
+ if(has)for(const [k,v] of [['role','meter'],['aria-valuemin',0],['aria-valuemax',100],['aria-valuenow',Math.round(w.pct)],['aria-valuetext',n.textContent],['aria-label',name]])n.setAttribute(k,v);else for(const a of [...n.attributes])if(a.name!='class')n.removeAttribute(a.name);
+ x.innerHTML=(has?[t('resets',{t:nb(hm(Math.max(0,w.reset_min))),at:nb(dmh(w.reset))}),w.cap&&!est&&!p.stale?t('win_left',{l:usd(w.left),c:usd(w.cap)}):'',p.stale&&w.pct<100?old('pct_old'):w.full?'<span class="w">'+(est?t('full_est',{n:num(w.pct,0),t:nb(hm(p.age_min))}):t('full',{reset:dmh(w.reset)}))+'</span>':w.eta?'<span class="w">'+t('eta',{eta:dmh(w.eta)})+'</span>':'']:[t('n_tokens',{n:tok(w.tokens)}),src?p.stale?old('plan_old'):t('plan_reset'):'']).filter(Boolean).map(s=>'<p>'+s+'</p>').join('');
+ el.className='dial'+(src?'':' flat')+(w.pct>0?'':' zero');
+ requestAnimationFrame(()=>requestAnimationFrame(()=>el.style.setProperty('--p',Math.min(100,w.pct||0))))}
+function plan(p){const by=k=>p.windows.find(w=>w.kind==k);dial($('d5'),by('five_hour'),p);dial($('d7'),by('seven_day'),p);
+ $('planage').textContent=p.source?t('plan_src',{src:p.source,at:p.at})+(p.age_min>5?t('plan_ago',{t:hm(p.age_min)}):''):t('plan_nolecture');
+ $('plan').innerHTML=(p.source?p.windows.filter(w=>w.pct!=null).map(w=>'<b>'+t(w.kind=='five_hour'?'five_h':'week')+'.</b> '+(p.stale?t('win_old',{c:usd(w.cost),tok:tok(w.tokens)}):w.cap?t('win_cap',{c:usd(w.cost),tok:tok(w.tokens),cap:usd(w.cap),left:usd(w.left),now:w.pct_now!=null&&Math.abs(w.pct_now-w.pct)>=3?t('win_now',{n:w.pct_now.toFixed(0)}):''}):t('win_nocap',{c:usd(w.cost),tok:tok(w.tokens)}))+(p.stale||w.full||w.eta||!w.cap?'':' '+t('noeta',{reset:dmh(w.reset)}))).concat(t(p.stale?'plan_back':'plan_note')):[t('plan_nopct')]).map(s=>'<p>'+s+'</p>').join('')}
 const PTOK='__PAGETOKEN__';
 document.addEventListener('click',async e=>{const b=e.target.closest('.ap');if(!b)return;e.preventDefault();e.stopPropagation();
  if(b.dataset.u&&!confirm(t('undo_confirm')))return;
@@ -401,32 +485,33 @@ $('autoap').onchange=async e=>{const on=e.target.checked;let res;try{res=await f
  load()};
 // daily chart legend: a click shows that cost alone, on its own scale; another click (or "All") shows them all again
 let DSEL=null,DROWS=[],DKEYS=[],SSEL=null,SDRAW=()=>{};
-function legend(el,keys,sel,rows){el.innerHTML=keys.map(k=>'<button type="button" class="lg'+(sel&&sel!=k.k?' off':'')+'" data-k="'+k.k+'" aria-pressed="'+(sel==k.k)+'" title="'+esc(t(sel==k.k?'leg_tip_all':'leg_tip'))+'"><i style="background:'+css(k.c)+'"></i>'+k.n+(sel==k.k?' · '+usd(rows.reduce((a,r)=>a+(r[k.k]||0),0)):'')+'</button>').join('')
-  +(sel?'<button type="button" class="lg all" data-k="">'+t('leg_all')+'</button>':'')}
+function legend(el,keys,sel,rows){el.innerHTML=keys.map(k=>'<button type="button" class="lg'+(sel&&sel!=k.k?' off':'')+'" data-k="'+k.k+'" aria-pressed="'+(sel==k.k)+'" title="'+esc(t(sel==k.k?'leg_tip_all':'leg_tip'))+'"><i style="background:var('+k.c+')"></i>'+k.n+(sel==k.k?' <b>'+usd(rows.reduce((a,r)=>a+(r[k.k]||0),0))+'</b>':'')+'</button>').join('')
+ +(sel?'<button type="button" class="lg all" data-k="">'+t('leg_all')+'</button>':'')}
 // days without spend are part of the series: without them two distant days look consecutive
 function everyDay(rows){if(!rows.length)return rows;const by=new Map(rows.map(r=>[r.day,r])),out=[],d=new Date(rows[0].day+'T12:00:00Z'),end=rows[rows.length-1].day;
  for(let i=0;i<4000;i++,d.setUTCDate(d.getUTCDate()+1)){const k=d.toISOString().slice(0,10);if(k>end)break;out.push(by.get(k)||{day:k})}return out}
 function drawDaily(){legend($('leg'),DKEYS,DSEL,DROWS);stacked($('daily'),everyDay(DROWS),DSEL?DKEYS.filter(k=>k.k==DSEL):DKEYS)}
 new ResizeObserver(()=>{const el=$('daily'),w=el.clientWidth;if(w&&w!==el._w){el._w=w;if(DROWS.length)requestAnimationFrame(drawDaily)}}).observe($('daily'));
-function stacked(el,rows,keys){const W=Math.max(el.clientWidth,320),H=180,P=28;
- if(!rows.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
- const tot=rows.map(r=>keys.reduce((s,k)=>s+(r[k.k]||0),0)),max=Math.max(...tot,1e-9),bw=(W-P)/rows.length;
- let s='<svg role="img" aria-label="'+esc(t('daily_aria',{n:rows.length,c:usd(tot.reduce((x,y)=>x+y,0)),m:usd(max)}))+'" width="'+W+'" height="'+(H+20)+'"'+(FIRST?' class="grow"':'')+'>';
- rows.forEach((r,i)=>{let y=H;keys.forEach(k=>{const h=(H-10)*(r[k.k]||0)/max;y-=h;s+='<rect x="'+(P+i*bw+1)+'" y="'+y+'" width="'+Math.max(1,bw-2)+'" height="'+h+'" rx="'+(bw>12?2:0)+'" fill="'+css(k.c)+'" style="animation-delay:'+(i*40)+'ms"><title>'+r.day+' · '+k.n+': '+usd(r[k.k])+'</title></rect>'});
-  if((i%Math.ceil(rows.length/10)==0))s+='<text x="'+(P+i*bw+bw/2)+'" y="'+(H+14)+'" text-anchor="middle">'+dm(r.day)+'</text>'});
- s+='<text x="0" y="12">'+usd(max)+'</text></svg>';
+function stacked(el,rows,keys){if(!rows.length){el.innerHTML='<p class="mut">'+t('no_data')+'</p>';return}
+ const tot=rows.map(r=>keys.reduce((s,k)=>s+(r[k.k]||0),0)),max=Math.max(...tot,1e-9),slot=(el.clientWidth-52)/rows.length,every=Math.max(1,Math.ceil(54/slot));
+ // the axis goes in round steps of the currency on screen, not of the dollars the data comes in
+ const m=max*CUR.rate,p=10**Math.floor(Math.log10(m/4)),step=p*([1,2,2.5,5].find(q=>q*p*4>=m)||10),top=step*Math.ceil(m/step),lab=v=>v?v.toLocaleString(LOC(),{style:'currency',currency:CUR.code,currencyDisplay:'narrowSymbol',minimumFractionDigits:step<1?2:0,maximumFractionDigits:2}):'0';
+ let s='<div class="chart'+(FIRST?' grow':'')+'" role="img" aria-label="'+esc(t('daily_aria',{n:rows.length,c:usd(tot.reduce((x,y)=>x+y,0)),m:usd(max)}))+'">';
+ for(let i=0;i<=Math.round(top/step);i++)s+='<i class="gl" style="bottom:'+100*i*step/top+'%"><b>'+lab(i*step)+'</b></i>';
+ s+='<div class="cols">'+rows.map((r,i)=>'<div class="col">'+(slot>=58&&tot[i]?'<span class="top">'+usd(tot[i])+'</span>':'')+'<div class="stk" style="--i:'+i+';height:'+100*tot[i]*CUR.rate/top+'%">'+keys.map(k=>r[k.k]>0?'<i style="flex:'+100*r[k.k]/tot[i]+' 0 0;background:var('+k.c+')"></i>':'').join('')+'</div>'+((rows.length-1-i)%every?'':'<span class="x">'+dm(r.day)+'</span>')+'</div>').join('')+'</div></div>';
  const open=el.querySelector('details[open]')?' open':'';
- el.innerHTML=s+'<details class="more"'+open+'><summary>'+t('data_table')+'</summary><div class="scroll">'+table(rows,[{h:t('day_h'),v:x=>x.day,f:v=>v}].concat(keys.map(k=>({h:k.n,v:x=>x[k.k]||0,f:usd}))))+'</div></details>'}
+ el.innerHTML=s+'<details class="more"'+open+'><summary>'+t('data_table')+'</summary>'+table(rows,[{h:t('day_h'),v:x=>x.day,f:v=>v}].concat(keys.map(k=>({h:k.n,v:x=>x[k.k]||0,f:usd}))))+'</details>';
+ el.querySelectorAll('.col').forEach((c,i)=>c._tip=()=>'<table><tr><td><b>'+dm(rows[i].day)+'</b></td><td><b>'+usd(tot[i])+'</b></td></tr>'+(keys.length>1?[...keys].reverse().map(k=>'<tr><td><i style="background:var('+k.c+')"></i>'+k.n+'</td><td>'+usd(rows[i][k.k])+'</td></tr>').join(''):'')+'</table>')}
 async function loadYear(c,my){let y=null;
  try{const res=await fetch('/api/year?client='+encodeURIComponent(c)+'&src='+$('src').value+'&cur='+CUR.code);if(res.ok)y=await res.json()}catch(e){}
  if(my!==SEQ)return;
- $('s-year').hidden=$('nav_y').hidden=!y;$('card_open').hidden=!(y&&y.first);if(y)drawYear(y)}
+ $('s-year').hidden=!y;$('card_open').hidden=!(y&&y.first);if(y)drawYear(y)}
 // ---- card to share: fixed colors, so that it looks the same whatever the theme of the dashboard
 let CARD=null;
 async function openCard(){const b=$('card_open');b.classList.add('busy');
  try{const res=await fetch('/api/year-card?cur='+CUR.code);if(!res.ok)throw new Error(res.status);CARD=await res.json()}catch(e){$('gen').textContent=t('load_err');return}finally{b.classList.remove('busy')}
  $('card_copy').hidden=!(navigator.clipboard&&window.ClipboardItem);$('card_msg').textContent='';drawCard();$('card_dlg').showModal()}
-const AGENTS={claude:'Claude Code',codex:'Codex',opencode:'OpenCode'};
+const AGENTS={claude:'Claude Code',codex:'Codex',opencode:'OpenCode',pi:'Pi',kilo:'Kilo Code',commandcode:'Command Code'};
 function drawCard(){const y=CARD,hide=$('card_hide').checked,cv=$('card_cv'),g=cv.getContext('2d'),W=1200,M=64,IN=W-2*M;
  const css=getComputedStyle(document.documentElement),FD=css.getPropertyValue('--fd'),FB=css.getPropertyValue('--fb');
  const DAY=864e5,at=Date.parse,date=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',day:'numeric',month:'short',year:'numeric',...o});
@@ -469,7 +554,7 @@ function drawYear(y){const el=$('heat'),info=$('heat_info'),old=el.querySelector
  const fmt=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',...o}),long=d=>fmt(d,{weekday:'long',day:'numeric',month:'long',year:'numeric'}),date=d=>fmt(d,{day:'numeric',month:'long',year:'numeric'});
  const by={};y.days.forEach(r=>by[r.day]=r);
  const paid=y.days.map(r=>r.cost||0).filter(v=>v>0).sort((p,q)=>p-q),cuts=[1,2,3].map(q=>paid[Math.ceil(q*paid.length/4)-1]);
- const L=34,T=16,weeks=Math.ceil((off+n)/7),G=Math.max(14,Math.min(24,Math.floor((el.clientWidth-L)/weeks)));
+ const L=36,T=18,weeks=Math.ceil((off+n)/7),G=Math.max(14,Math.min(26,Math.floor((el.clientWidth-L)/weeks)));
  let s='',lastX=-99;
  for(let i=0;i<7;i+=2)s+='<text x="0" y="'+(T+i*G+G/2+2)+'">'+esc(fmt(a+(i-off)*DAY,{weekday:'short'}))+'</text>';
  for(let i=0;i<n;i++){const d=a+i*DAY,k=new Date(d).toISOString().slice(0,10),r=by[k],x=L+Math.floor((i+off)/7)*G,v=r?r.cost||0:0;
@@ -489,7 +574,7 @@ function drawYear(y){const el=$('heat'),info=$('heat_info'),old=el.querySelector
  $('heat_note').textContent=t('year_note')+(cut?' '+t('year_since',{d:date(Date.parse(y.first))}):'')}
 const pct=v=>(v||0).toFixed(0)+'%';
 const FITN={opus:'Opus',opusplan:'opusplan',sonnet:'Sonnet',haiku:'Haiku'};
-const fit=x=>{const f=x.fit;if(!f)return '<span class="mut">-</span>';return '<span class="fit fit-'+f.model+'" tabindex="0" title="'+esc(f.why)+'">'+FITN[f.model]+'</span>'+(f.save>=0.5?'<br><span class="mut">−'+usd(f.save)+'</span>':'')};
+const fit=x=>{const f=x.fit;if(!f)return '-';return '<span class="fit" tabindex="0" title="'+esc(f.why)+'">'+FITN[f.model]+'</span>'+(f.save>=0.5?' <br><span class="good">−'+usd(f.save)+'</span>':'')};
 let OPENS=null,ODD=null,GOTO=null;
 // the alert names a session: show a period that has it and open it, on whichever page of the table it is
 $('alerts').addEventListener('click',e=>{if(!e.target.closest('a.odd'))return;OPENS=GOTO=ODD;if($('days').value=='1')$('days').value='7';load()});
@@ -501,9 +586,9 @@ async function openSession(x,tr,n){const nx=tr.nextElementSibling;if(nx&&nx.clas
  if(!d){tr.insertAdjacentHTML('afterend','<tr class="det"><td colspan="'+n+'"><div class="detin open"><div><p class="mut" role="alert">'+t('sess_err')+' <button type="button" class="btn">'+t('retry')+'</button></p></div></div></td></tr>');
   const row=tr.nextElementSibling;row.querySelector('button').onclick=()=>{row.remove();openSession(x,tr,n)};return}const tb=(rows,cols)=>table(rows,cols);
  const html='<p class="mut">'+t('whole_session')+'</p><div class="g"><div><h3>'+t('by_model')+'</h3>'+tb(d.by_model,[{h:t('model'),v:y=>y,f:y=>esc(y.model.replace('claude-',''))+(y.sidechain?' <span class="mut">'+t('subag')+'</span>':'')},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v}])+
-  '<h3 style="margin-top:10px">'+t('segments')+'</h3>'+tb(d.segments,[{h:t('from'),v:y=>y.from,f:v=>dmh(dt(v).replace(' ','T'))},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v},{h:t('max_ctx'),v:y=>y.peak,f:tok}])+'</div>'+
+  '<h3>'+t('segments')+'</h3>'+tb(d.segments,[{h:t('from'),v:y=>y.from,f:v=>dmh(dt(v))},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('turns'),v:y=>y.turns,f:v=>v},{h:t('max_ctx'),v:y=>y.peak,f:tok}])+'</div>'+
   '<div><h3>'+t('tools')+(d.tools_total>d.tools.length?' <span class="mut">'+d.tools.length+' / '+d.tools_total+'</span>':'')+'</h3>'+tb(d.tools,[{h:t('tool'),v:y=>y.name,f:esc},{h:t('tok_h'),v:y=>(y.chars||0)/4,f:tok},{h:t('calls'),v:y=>y.calls,f:v=>v},{h:t('errors'),v:y=>y.errors,f:v=>v}])+
-  '<h3 style="margin-top:10px">'+t('subagents')+(d.agents_total>d.agents.length?' <span class="mut">'+d.agents.length+' / '+d.agents_total+'</span>':'')+'</h3>'+tb(d.agents,[{h:t('subagent'),v:y=>y,f:y=>esc(y.description||y.agent.slice(0,10))+' <span class="mut">'+esc(y.type||'')+'</span>'},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('model'),v:y=>y.models,f:v=>esc((v||'').replace(/claude-/g,''))},{h:t('turns'),v:y=>y.turns,f:v=>v}])+'</div>'+
+  '<h3>'+t('subagents')+(d.agents_total>d.agents.length?' <span class="mut">'+d.agents.length+' / '+d.agents_total+'</span>':'')+'</h3>'+tb(d.agents,[{h:t('subagent'),v:y=>y,f:y=>esc(y.description||y.agent.slice(0,10))+' <span class="mut">'+esc(y.type||'')+'</span>'},{h:t('cost'),v:y=>y.cost,f:usd},{h:t('model'),v:y=>y.models,f:v=>esc((v||'').replace(/claude-/g,''))},{h:t('turns'),v:y=>y.turns,f:v=>v}])+'</div>'+
   '<div><h3>'+t('biggest_calls')+'</h3>'+tb(d.big_calls,[{h:t('what'),v:y=>y,f:y=>'<div class="code"><b>'+esc(y.name)+'</b> '+esc((y.input_head||'').replace(/\/(home|Users)\/[^/\s]+/g,'~'))+'</div>'},{h:t('tok_h'),v:y=>(y.result_chars||0)/4,f:tok}])+'</div></div>';
  tr.insertAdjacentHTML('afterend','<tr class="det"><td colspan="'+n+'"><div class="detin"><div>'+html+'</div></div></td></tr>');
  const di=tr.nextElementSibling.querySelector('.detin');requestAnimationFrame(()=>requestAnimationFrame(()=>di.classList.add('open')))}
@@ -531,7 +616,7 @@ function csvLinks(){const d=new Date(),m=$('month').value||d.getFullYear()+'-'+S
  const u=by=>'/api/report.csv?month='+encodeURIComponent(m)+'&by='+by+'&client='+encodeURIComponent(c)+'&src='+$('src').value+'&cur='+CUR.code+'&lang='+LANG;$('csv_s').href=u('session');$('csv_c').href=u('client')}
 let SEQ=0;
 let CUTSET=false;
-const FOCUSABLE='button,a[href],summary,[tabindex]';
+const FOCUSABLE='button,a[href],summary,[tabindex]',main=document.querySelector('main');
 // the control holding the focus is found again after a redraw by its data, or else by its position
 function focusKey(){const a=document.activeElement,box=a&&a!==document.body&&a.parentElement&&a.parentElement.closest('[id]');if(!box)return null;
  return {a:a,box:box.id,tag:a.tagName,cls:a.classList[0]||'',d:JSON.stringify(a.dataset),i:[...box.querySelectorAll(FOCUSABLE)].indexOf(a)}}
@@ -542,7 +627,7 @@ let FKEY='';
 const toFirstPage=()=>document.querySelectorAll('main *').forEach(e=>{if(e._pg)e._pg=0});
 let BUSY=0;
 async function load(auto){const d=$('days').value,c=$('client').value,my=++SEQ;let r;BUSY++;
- if(FIRST)$('gen').textContent=t('reading');
+ if(FIRST)$('todaysub').textContent=t('reading');
  // other filters are other figures: nothing has "changed" and the tables start over
  const key=d+'|'+c+'|'+$('src').value;if(key!==FKEY){FKEY=key;PREV={};toFirstPage()}
  csvLinks();
@@ -551,71 +636,74 @@ async function load(auto){const d=$('days').value,c=$('client').value,my=++SEQ;l
  // a server that stopped or restarted mid-request must not leave "Updating..." on screen forever
  const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),60000);
  try{const res=await fetch('/api/data?days='+d+'&client='+encodeURIComponent(c)+'&src='+$('src').value+'&cut='+encodeURIComponent(CUTSET?$('cut').value:'')+'&cur='+CURSEL+'&lang='+LANGSEL,{signal:ac.signal});if(res.status===403)return location.reload();if(!res.ok){let m='';try{m=(await res.json()).error}catch(e){}throw {http:res.status,msg:m}}r=await res.json()}
- catch(e){if(my===SEQ){const msg=e&&e.http?t('http_err',{n:e.http+(e.msg?': '+e.msg:'')}):t('load_err');$('gen').textContent=msg;$('err').textContent=msg}return}
+ catch(e){if(my===SEQ){const msg=e&&e.http?t('http_err',{n:e.http+(e.msg?': '+e.msg:'')}):t('load_err');$('gen').textContent=msg;$('err').textContent=msg;if(FIRST)$('todaysub').textContent=msg}return}
  finally{clearTimeout(tm);BUSY--}
  // a session opened while the automatic refresh was on its way stays open
  if(auto===true&&document.querySelector('tr.det'))return;
  if(my!==SEQ)return;
- CPT=r.chars_per_token||CPT;
+ CPT=r.chars_per_token||CPT;main.classList.remove('boot');
  if(!LANGSEL&&r.lang&&r.lang!=LANG){LANG=r.lang;applyI18n()}
  CUR=r.currency||CUR;$('cur').value=CUR.code;$('eqn').textContent=CUR.code=='EUR'?t('eq_eur',{rate:num(CUR.eur_rate,2)})+(CUR.eur_date?' ('+CUR.eur_date+')':'')+'.':t('eq_usd');$('cur').querySelector('[value=EUR]').disabled=!(CUR.eur_rate>0);
  $('cut').max=r.generated.slice(0,10);if(document.activeElement!==$('cut'))$('cut').value=r.compare.cut;
  const L=r.limits;$('livehint').textContent=t('live_hint',{mark:t(r.limits.compact?'mark_compact':'mark_ref'),n:L.live_min});
  {const hm={};r.today_hours.forEach(h=>hm[h.hour]=h.cost);const mx=Math.max(...Object.values(hm),1e-9),nh=new Date().getHours();
   $('sparkt').innerHTML=table([...Array(24)].map((_,h)=>({h:h,c:hm[h]||0})).filter(x=>x.c),[{h:t('hour_h'),v:x=>x.h,f:v=>v+' h'},{h:t('cost'),v:x=>x.c,f:usd}]);
-  $('spark').className='spark'+(FIRST?' grow':'');$('spark').innerHTML=[...Array(24)].map((_,h)=>{const v=hm[h]||0;return '<i class="'+(h==nh?'cur':v?'':'z')+'" style="height:'+Math.max(3,100*v/mx)+'%;animation-delay:'+(h*25)+'ms" title="'+t('h_title',{h:String(h).padStart(2,'0'),v:usd(v)})+'"></i>'}).join('')}
+  $('spark').className='hours'+(FIRST?' grow':'');$('spark').innerHTML=[...Array(24)].map((_,h)=>{const v=hm[h]||0;return '<i class="'+(h==nh?'cur':v?'':'z')+'" style="--i:'+h+';--h:'+100*v/mx+'%" data-tip="'+t('h_title',{h:String(h).padStart(2,'0'),v:usd(v)})+'"></i>'}).join('')}
  $('pulse').classList.toggle('on',r.live.length>0);$('autoap').checked=!!r.auto_apply;plan(r.plan);alerts(r);csvLinks();gauges($('live'),r.live,L);odometer($('odo'),r.kpi_today.cost);
  // a client renamed or removed from clients.json: the figures are everybody's, so the selector says so
  if(r.client!==c)$('client').value=r.client;requestAnimationFrame(()=>dispatchEvent(new Event('scroll')));
  const tt0=r.kpi_today,k=r.kpi_range;
- $('todaysub').innerHTML=t('today_sub',{tok:tok(tt0.tokens),n:tt0.prompts,c:usd(k.cost)});
+ $('todaysub').innerHTML=t('today_sub',{tok:tok(tt0.tokens),n:tt0.prompts});
  {const p=r.pace;$('pace').innerHTML=p&&p.month>0.01?t('pace',{m:usd(p.month),p:usd(p.proj)})+(p.last_month>0.01?t('pace_last',{l:usd(p.last_month)}):''):''}$('gen').textContent=t('updated',{t:r.generated.slice(11,16)});
- $('kpis').innerHTML=[[t('period_k'),usd(k.cost),t('period_sub',{n:tok(k.tokens)}),'help_period'],
+ $('kpis').innerHTML=[[$('days').selectedOptions[0].textContent,usd(k.cost),t('period_sub',{n:tok(k.tokens)}),'help_period'],
   [t('per_msg'),usd(k.cost_per_prompt),t('turns_plus',{a:(k.prompts?num(k.main_turns/k.prompts,1):0),b:(k.prompts?num(k.sub_turns/k.prompts,1):0)}),'help_msg'],
   [t('subagents'),(k.cost?100*k.sub_cost/k.cost:0).toFixed(0)+'%',t('of_cost'),'help_sub'],
   [t('cache_write'),usd(k.c_cw),t('pct_cost_comp',{p:(k.cost?100*k.c_cw/k.cost:0).toFixed(0),n:k.compacts}),'help_cw'],[t('over_k',{n:tok(L.ctx)}),'~'+usd(k.over),t('over_sub',{p:(k.cost?100*k.over/k.cost:0).toFixed(0),n:tok(L.ctx)}),'help_over']].map(x=>'<div class="k" tabindex="0" title="'+esc(t(x[3],{n:tok(L.ctx)}))+'"><span>'+x[0]+'</span><b>'+x[1]+'</b><span>'+x[2]+'</span></div>').join('');
- const keys=[{k:'c_cr',n:t('cache_read'),c:'--b'},{k:'c_cw',n:t('cache_write'),c:'--c'},{k:'c_inp',n:t('input_nc'),c:'--e'},{k:'c_out',n:t('output_think'),c:'--d'}];
+ const keys=[{k:'c_cr',n:t('cache_read'),c:'--s1'},{k:'c_cw',n:t('cache_write'),c:'--s2'},{k:'c_inp',n:t('input_nc'),c:'--s3'},{k:'c_out',n:t('output_think'),c:'--s4'}];
  DROWS=r.daily;DKEYS=keys;drawDaily();FIRST=false;loadYear(c,my);
  tbl($('models'),r.models,[{h:t('model'),v:x=>x.model,f:esc},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('tokens'),v:x=>x.tokens,f:tok},{h:t('turns'),v:x=>x.turns,f:v=>v}]);
- if(r.branches.length)tbl($('branches'),r.branches,[{h:t('branch'),v:x=>x.branch,f:(v,x)=>x.none?'<span class="mut">'+t('branch_none')+'</span>':'<b>'+esc(x.task||v)+'</b>'+(x.task?' <span class="mut">'+esc(v)+'</span>':'')+'<br><span class="mut">'+esc(x.repos.join(', '))+(x.clients.length?' · '+esc(x.clients.join(', ')):'')+'</span>'},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('sessions'),v:x=>x.sessions,f:v=>v},{h:t('last_day'),v:x=>x.last,f:v=>esc(v)}]);
+ if(r.branches.length)tbl($('branches'),r.branches,[{h:t('branch'),v:x=>x.branch,f:(v,x)=>x.none?'<span class="mut">'+t('branch_none')+'</span>':'<b>'+esc(x.task||v)+'</b>'+(x.task?' <span class="mut">'+esc(v)+'</span>':'')+'<br><span class="mut">'+esc(x.repos.join(', '))+(x.clients.length?' · '+esc(x.clients.join(', ')):'')+'</span>'},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('sessions'),v:x=>x.sessions,f:v=>v},{h:t('last_day'),v:x=>x.last,f:dm}]);
  else $('branches').innerHTML='<p class="empty">'+t('no_branches')+'</p>';
  const F=focusKey();
- $('err').textContent='';fixed($('fixed'),r.fixed);
+ $('err').textContent='';fixed($('fixed'),r.fixed,r.sources.length>1);
  tbl($('clients'),r.clients,[{h:t('client'),v:x=>x.client,f:v=>esc(v=='otros'?t('others'):v)},{h:t('cost'),v:x=>x.cost,f:usd},{h:t('tokens'),v:x=>x.tokens,f:tok},{h:t('sessions'),v:x=>x.sessions,f:v=>v}]);
- const sk=[{k:'c_cr',n:t('cache_read'),c:'--b'},{k:'c_cw',n:t('cache_write'),c:'--c'},{k:'c_inp',n:t('input_nc'),c:'--e'},{k:'c_out',n:t('output'),c:'--d'},{k:'c_think',n:t('thinking'),c:'--h'},{k:'sub_cost',n:t('subagents'),c:'--g'}];
+ const sk=[{k:'c_cr',n:t('cache_read'),c:'--s1'},{k:'c_cw',n:t('cache_write'),c:'--s2'},{k:'c_inp',n:t('input_nc'),c:'--s3'},{k:'c_out',n:t('output'),c:'--s4'},{k:'c_think',n:t('thinking'),c:'--s5'},{k:'sub_cost',n:t('subagents'),c:'--s6'}];
  SDRAW=()=>{if(SSEL&&!sk.some(k=>k.k==SSEL))SSEL=null;
  legend($('sleg'),sk,SSEL,r.sessions);
  const rows=SSEL?[...r.sessions].sort((a,b)=>(b[SSEL]||0)-(a[SSEL]||0)):r.sessions,vk=SSEL?sk.filter(k=>k.k==SSEL):sk,cv=x=>SSEL?(x[SSEL]||0):(x.cost||0);
  const smax=Math.max(...rows.map(cv),1e-9);
- const sbar=x=>'<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">'+usd(cv(x))+'<div class="sbar" style="width:'+Math.max(4,84*cv(x)/smax)+'px">'+vk.map(k=>'<i style="width:'+(cv(x)?100*(x[k.k]||0)/cv(x):0)+'%;background:'+css(k.c)+'" title="'+k.n+': '+usd(x[k.k])+'"></i>').join('')+'</div></div>';
- const fue=x=>{if(!x.cost)return '-';const m=sk.reduce((b,k)=>(x[k.k]||0)>(x[b.k]||0)?k:b,sk[0]);return '<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:8px;height:8px;border-radius:2px;background:'+css(m.c)+'"></i>'+m.n+' '+(100*(x[m.k]||0)/x.cost).toFixed(0)+'%</span>'};
- const tt=x=>x.top_tool?esc(x.top_tool.name)+' <span class="mut">~'+tok((x.top_tool.chars||0)/CPT)+' · '+x.top_tool.calls+'</span>':'-';
- tbl($('sessions'),rows,[{h:t('session'),v:x=>x,f:(x)=>'<b>'+esc(x.title||x.session.slice(0,8))+'</b>'+(x.src!='claude'?' <span class="badge">'+AGENTS[x.src]+'</span>':'')+'<br><span class="mut">'+short(x.project)+' · '+dt(x.first)+'</span>'},
-  {h:t('cost'),v:x=>x,s:cv,f:sbar,bar:false},{h:t('best_model'),help:t('help_best'),v:x=>x,s:x=>x.fit?x.fit.save:-1,f:fit},{h:t('went_on'),help:t('help_went'),v:x=>x,f:fue},{h:t('top_tool'),v:x=>x,f:tt},{h:t('messages_h'),help:t('help_msgs'),v:x=>x.prompts,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('over_k',{n:tok(L.ctx)}),help:t('help_over',{n:tok(L.ctx)}),v:x=>x.over,f:v=>v>0.5?'~'+usd(v):'-'},{h:t('compact_h'),help:t('help_compact'),v:x=>x.compacts,f:v=>v},{h:t('subagents'),v:x=>x,s:x=>x.cost?x.sub_cost/x.cost:0,f:x=>x.cost?(100*x.sub_cost/x.cost).toFixed(0)+'%':'-'}],{click:openSession,goto:x=>x.session===GOTO,keep:(x,on)=>{OPENS=on?x.session:null},isOpen:x=>x.session===OPENS})};SDRAW();
+ const sbar=x=>'<div class="vb"><span>'+usd(cv(x))+'</span><span class="sbar" style="width:'+100*cv(x)/smax+'%">'+vk.map(k=>x[k.k]>0?'<i style="flex:'+100*x[k.k]/cv(x)+' 0 0;background:var('+k.c+')" title="'+k.n+': '+usd(x[k.k])+'"></i>':'').join('')+'</span></div>';
+ const fue=x=>{if(!x.cost)return '-';const m=sk.reduce((b,k)=>(x[k.k]||0)>(x[b.k]||0)?k:b,sk[0]);return '<span class="fue"><i style="background:var('+m.c+')"></i>'+m.n+'</span> <br><span class="mut">'+(100*(x[m.k]||0)/x.cost).toFixed(0)+'%</span>'};
+ const tt=x=>x.top_tool?esc(x.top_tool.name)+' <br><span class="mut">~'+tok((x.top_tool.chars||0)/CPT)+' · '+x.top_tool.calls+'</span>':'-';
+ tbl($('sessions'),rows,[{h:t('session'),v:x=>x,f:(x)=>'<b>'+esc(x.title||x.session.slice(0,8))+'</b>'+(x.src!='claude'?' <span class="badge">'+AGENTS[x.src]+'</span>':'')+'<br><span class="mut">'+short(x.project)+' · '+nb(dmh(dt(x.first)))+'</span>'},
+  {h:t('cost'),v:x=>x,s:cv,f:sbar,bar:false,wide:true},{h:t('best_model'),help:t('help_best'),v:x=>x,s:x=>x.fit?x.fit.save:-1,f:fit,wide:true},{h:t('went_on'),help:t('help_went'),v:x=>x,f:fue,wide:true},{h:t('top_tool'),v:x=>x,f:tt,wide:true},{h:t('messages_h'),help:t('help_msgs'),v:x=>x.prompts,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('over_k',{n:tok(L.ctx)}),help:t('help_over',{n:tok(L.ctx)}),v:x=>x.over,f:v=>v>0.5?'~'+usd(v):'-'},{h:t('compact_h'),help:t('help_compact'),v:x=>x.compacts,f:v=>v||'-'},{h:t('subagents'),v:x=>x,s:x=>x.cost?x.sub_cost/x.cost:0,f:x=>x.sub_cost?(100*x.sub_cost/x.cost).toFixed(0)+'%':'-'}],{click:openSession,goto:x=>x.session===GOTO,keep:(x,on)=>{OPENS=on?x.session:null},isOpen:x=>x.session===OPENS})};SDRAW();
  const stl={todo:t('st_todo'),warn:t('st_warn'),ok:t('st_ok'),info:t('st_info')};
  const openK=new Set([...document.querySelectorAll('#recs details[open],#recs_more details[open],#saved details[open]')].map(d=>d.dataset.k));
  
  const fm=v=>v==null?'-':(Math.round(v*10)/10).toLocaleString(LOC());
- $('src').hidden=r.src=='all'&&(r.sources||[]).length<2;
+ const has=(r.sources||[]).map(x=>x.src);$('src').hidden=r.src=='all'&&has.length<2;
+ if(r.src=='all')for(const o of $('src').options)o.hidden=o.disabled=o.value!='all'&&!has.includes(o.value);
  RECS=r.recs;const FILE=(r.recs_file||'').replace(/^\/home\/[^/]+/,'~');
  const SH=r.recs.filter(x=>x.stage!='study'&&x.stage!='dismissed'),ST=r.recs.filter(x=>x.stage=='study'),DM=r.recs.filter(x=>x.stage=='dismissed');
  const npend=SH.filter(x=>x.status=='todo'||x.status=='warn').length;$('nav_recs_n').textContent=npend;$('nav_recs_n').hidden=!npend;
- $('recs').innerHTML=SH.map(x=>{const ix=r.recs.indexOf(x);const sig=x.status+'|'+Math.round(x.impact||0)+'|'+x.metric;const chg=PREV[x.id]!=null&&PREV[x.id]!=sig;PREV[x.id]=sig;
+ const dd=(k,v)=>v?'<div><dt>'+t(k)+'</dt><dd>'+v+'</dd></div>':'',most=Math.max(...SH.map(x=>x.impact||0),1e-9);
+ const rec=x=>{const sig=x.status+'|'+Math.round(x.impact||0)+'|'+x.metric;const chg=PREV[x.id]!=null&&PREV[x.id]!=sig?' chg':'';PREV[x.id]=sig;
   const pend=x.status=='todo'||x.status=='warn';const short=x.sample_days!=null&&x.sample_days<7&&x.status!='todo';
   const hist=(x.hist||[]).map(e=>'<i class="h-'+e.s+'" tabindex="0" role="img" aria-label="'+dm(e.d)+' · '+stl[e.s]+'" title="'+dm(e.d)+' · '+stl[e.s]+'">'+({ok:'✓',warn:'!'}[e.s]||'·')+'</i>').join('');
   const since=x.since?t(x.status=='warn'?'review_since':pend?'pending_since':x.status=='ok'?'fine_since':'current_since',{d:dm(x.since)}):'';
   const mm=v=>x.metric_money?usd(v):fm(v),lab=x.metric_money&&(x.metric_label||'').startsWith(CUR.sym+' ')?x.metric_label.slice(CUR.sym.length+1):x.metric_label;
   const tr=x.trend&&x.trend.m!=null&&x.metric!=null?(x.trend.m==x.metric?t('same_as',{d:dm(x.trend.d)}):(x.trend.m>x.metric?'▼':'▲')+' '+t('trend',{a:mm(x.trend.m),b:mm(x.metric),d:dm(x.trend.d)})):'';
-  return '<div class="rec st-'+x.status+(chg?' chg':'')+'"><h3><span>'+esc(x.title)+'<span class="badge">'+(short?t('observing'):stl[x.status])+'</span></span>'+(x.impact?'<span class="imp'+(x.status=='ok'?' mut':'')+'" title="'+esc(x.impact_note)+'">'+(x.status!='ok'?'≈'+usd(x.impact):x.benchmark&&x.benchmark.unit=='money'&&x.benchmark.before!=null?t('before_approx')+usd(x.benchmark.before):t('now_approx')+usd(x.impact))+'</span>':'')+'</h3>'+
-  '<div class="hist">'+(hist?'<span class="sq">'+hist+'</span>':'')+'<span>'+esc([x.metric!=null?mm(x.metric)+' '+lab:'',since,tr,short?t('short_sample',{n:x.sample_days}):''].filter(Boolean).join(' · ')||t('hist_start'))+'</span></div>'+
-  (x.benchmark?'<div class="bench b-'+esc(x.benchmark.verdict)+'" title="'+esc(t(x.id=='gaps'?'bm_tip_gaps':x.id=='reads'?'bm_tip_reads':x.id.startsWith('dyn-')?'bm_tip_dyn':'bm_tip'))+'"><b>'+t('bm')+'</b> '+esc(x.benchmark.text)+'</div>':'')+
-  '<dl><dt>'+t('evidence')+'</dt><dd>'+esc(x.evidence)+'</dd><dt>'+t('what_to_do')+'</dt><dd>'+esc(x.action)+'</dd>'+
-  ((x.tools||[]).length?'<dt>'+t('with_')+'</dt><dd class="tools">'+x.tools.map(o=>'<span><b>'+esc(o.n)+'</b> <em>'+esc(o.k)+'</em> '+esc(o.why)+' <em>· '+esc(o.cost)+'</em></span>').join('')+'</dd>':'')+
-  '<dt>'+t('check')+'</dt><dd>'+esc(x.verify)+'</dd></dl>'+
-  (x.can_apply?'<div class="pr ap-row"><span>'+t('apply_hint',{c:'<code>'+esc(x.change)+'</code>'})+'</span><button type="button" class="ap" data-id="'+esc(x.id)+'">'+t('apply')+'</button></div>':'')+
-  (x.applied?'<div class="pr ap-row"><span>'+t(x.applied.auto?'applied_auto':'applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:mm(x.applied.before),b:mm(x.applied.after)+' '+lab,n:x.applied.days}):' '+t('applied_wait'))+'</span><button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button></div>':'')+
-  (x.prompt?'<div class="pr"><span>'+t('prompt_for')+' <code>'+esc(FILE)+'</code></span><button type="button" class="cp" data-i="'+ix+'">'+t('copy_prompt')+'</button></div>':'')+
-  '<details data-k="d-'+x.id+'"'+(openK.has('d-'+x.id)?' open':'')+'><summary>'+t('tradeoff_h')+'</summary><dl><dt>'+t('tradeoff')+'</dt><dd>'+esc(x.tradeoff)+'</dd>'+(x.impact_note?'<dt>'+t('calc')+'</dt><dd>'+esc(x.impact_note)+'</dd>':'')+'<dt>'+t('confidence')+'</dt><dd>'+esc(x.confidence)+'</dd></dl></details>'+(x.status=='todo'?'<button type="button" class="dm" data-id="'+esc(x.id)+'" title="'+esc(t('dismiss_tip'))+'">'+t('dismiss')+'</button>':'')+'</div>'}).join('')||'<p class="mut">'+(ST.length?t('nothing_yet',{n:ST.length}):t('nothing'))+'</p>';
+  const state='<span class="st"><span>'+(short?t('observing'):since||stl[x.status])+'</span></span>',now=x.metric!=null?mm(x.metric)+' '+lab:'';
+  const btip=t(x.id=='gaps'?'bm_tip_gaps':x.id=='reads'?'bm_tip_reads':x.id.startsWith('dyn-')?'bm_tip_dyn':'bm_tip'),bench=x.benchmark?'<p class="fine" title="'+esc(btip)+'"><b>'+t('bm')+'</b> <span class="'+({better:'good',worse:'bad'}[x.benchmark.verdict]||'')+'">'+esc(x.benchmark.text)+'</span></p>':'';
+  const did=x.applied?'<p class="fine">'+t(x.applied.auto?'applied_auto':'applied_on',{d:dm(x.applied.day),c:'<code>'+esc(x.change||'')+'</code>'})+(x.applied.before!=null&&x.applied.after!=null&&x.applied.days>0?' '+t('applied_ba',{a:mm(x.applied.before),b:mm(x.applied.after)+' '+lab,n:x.applied.days}):' '+t('applied_wait'))+'</p>':'';
+  const undo=x.applied?'<button type="button" class="ap" data-u="1" data-id="'+esc(x.id)+'">'+t('undo')+'</button>':'',copy=x.prompt?'<button type="button" class="cp" data-i="'+r.recs.indexOf(x)+'">'+t('copy_prompt')+'</button>':'';
+  const more=(pend?'':did)+'<dl class="dts">'+(pend?'':dd('what_to_do',esc(x.action)))+dd('evidence',esc(x.evidence))+dd('with_',(x.tools||[]).length?'<div class="tl">'+x.tools.map(o=>'<span><b>'+esc(o.n)+'</b> <em>'+esc(o.k)+'</em> '+esc(o.why)+' <em>('+esc(o.cost)+')</em></span>').join('')+'</div>':'')+dd('check',esc(x.verify))+dd('tradeoff',esc(x.tradeoff))+dd('calc',esc(x.impact_note))+dd('confidence',esc(x.confidence))+dd('history','<span class="sq">'+hist+'</span>'+esc(tr||t('hist_start')))+'</dl>'+
+   '<div class="foot">'+(copy?'<span>'+t('prompt_for')+' <code>'+esc(FILE)+'</code></span>'+(pend&&!x.can_apply&&!undo?'':copy):'')+(pend?'':undo)+(x.status=='todo'?'<button type="button" class="dm" data-id="'+esc(x.id)+'" title="'+esc(t('dismiss_tip'))+'">'+t('dismiss')+'</button>':'')+'</div>',key=' data-k="d-'+x.id+'"'+(openK.has('d-'+x.id)?' open':'');
+  if(!pend)return '<details class="rec st-'+x.status+chg+'"'+key+'><summary><b>'+esc(x.title)+'</b><span class="mut"'+(x.benchmark?' title="'+esc(btip)+'"':'')+'>'+esc(x.benchmark?x.benchmark.text:(x.impact?(x.status=='ok'?t('now_approx'):'≈')+usd(x.impact)+(now?', ':''):'')+now)+'</span>'+state+'</summary>'+more+'</details>';
+  return '<div class="rec st-'+x.status+chg+'"><div class="amt">'+(x.impact?'<span title="'+esc(x.impact_note)+'">≈'+usd(x.impact)+'</span><i style="--w:'+100*x.impact/most+'%"></i>':'')+'</div><div><h3>'+esc(x.title)+'</h3><div class="ml">'+state+[now,short?t('short_sample',{n:x.sample_days}):''].filter(Boolean).map(s=>'<span>'+esc(s)+'</span>').join('')+'</div><p>'+esc(x.action)+'</p>'+bench+
+   (x.can_apply?'<p class="fine">'+t('apply_hint',{c:'<code>'+esc(x.change)+'</code>'})+'</p>':'')+did+'</div><div class="act">'+(x.can_apply?'<button type="button" class="ap" data-id="'+esc(x.id)+'">'+t('apply')+'</button>':undo||copy)+'</div><details'+key+'><summary>'+t('details')+'</summary>'+more+'</details></div>'};
+ const todo=SH.filter(x=>x.status=='todo'||x.status=='warn'),rest=SH.filter(x=>!todo.includes(x));
+ $('recs').innerHTML=todo.map(rec).join('')+(rest.length?'<div class="rest"><h3>'+t('rest_h',{n:rest.length})+'</h3>'+rest.map(rec).join('')+'</div>':'')||'<p class="empty">'+(ST.length?t('nothing_yet',{n:ST.length}):t('nothing'))+'</p>';
  const mo=(k,h,hint,list,row)=>list.length?'<details class="more" data-k="'+k+'"'+(openK.has(k)?' open':'')+'><summary>'+h+'</summary><p class="mut">'+hint+'</p><ul>'+list.map(row).join('')+'</ul></details>':'';
  $('recs_more').innerHTML=mo('m-study',t('study_h',{n:ST.length}),t('study_hint'),ST,x=>'<li><b>'+esc(x.title)+'</b>'+(x.impact?' <span class="mut">≈'+usd(x.impact)+'</span>':'')+'<br><span class="mut">'+esc((x.missing||[]).join(' · '))+'</span></li>')+
   mo('m-dismissed',t('dismissed_h',{n:DM.length}),t('dismissed_hint'),DM,x=>'<li><b>'+esc(x.title)+'</b> <button type="button" class="rs" data-id="'+esc(x.id)+'">'+t('restore')+'</button></li>');
@@ -624,16 +712,18 @@ async function load(auto){const d=$('days').value,c=$('client').value,my=++SEQ;l
   (V.waiting?' <span class="mut">'+t('saved_wait',{n:V.waiting})+'</span>':'')+
   mo('m-saved',t('saved_list'),t('saved_hint'),V.items,x=>'<li><b>'+esc(x.title)+'</b><br><span class="mut">'+(x.verdict=='better'?'≈'+usd(x.total)+' · '+t('saved_day',{r:usd(x.per_day),d:dm(x.day)}):dm(x.day)+' · '+t(`saved_v_${x.verdict}`))+'</span></li>'):'';
  const B=r.compare.before,A=r.compare.after;
- const dl=(a,b,good)=>{if(!b)return a?'<span style="color:'+css(good?'--b':'--f')+'">'+t('is_new')+'</span>':'';let v=100*(a-b)/b;if(Math.abs(v)<0.5)v=0;return '<span style="color:'+css(Math.abs(v)<0.5?'--mut':((v<0)==good)?'--b':'--f')+'">'+(v>0?'+':'')+v.toFixed(0)+'%</span>'};
+ const dl=(a,b)=>{if(!b)return a?t('is_new'):'';let v=100*(a-b)/b;if(Math.abs(v)<0.5)v=0;return '<span class="'+(v?v<0?'good':'bad':'mut')+'">'+(v>0?'+':'')+v.toFixed(0)+'%</span>'};
  // a share is compared in points: a percentage of a percentage reads as something else
- const dpp=(a,b)=>{const v=Math.round(a||0)-Math.round(b||0);return v?'<span style="color:'+css(v<0?'--b':'--f')+'">'+(v>0?'+':'')+v+' pp</span>':''};
+ const dpp=(a,b)=>{const v=Math.round(a||0)-Math.round(b||0);return v?'<span class="'+(v<0?'good':'bad')+'">'+(v>0?'+':'')+v+' pp</span>':''};
  const cr=[[t('cost_day'),x=>x.cost_day,usd,1],[t('cost_msg'),x=>x.prompts?x.cost_per_prompt:null,v=>v==null?'-':usd(v),1],[t('turns_msg'),x=>x.prompts?x.turns_per_prompt:null,v=>v==null?'-':num(v,1),1],
   [t('avg_ctx'),x=>x.avg_ctx,tok,1],[t('subagents'),x=>x.sub_pct,pct,1],[t('over_k',{n:tok(L.ctx)}),x=>x.over_pct,pct,1],[t('messages_h'),x=>x.prompts,v=>v,null]];
- $('cmp').innerHTML=(B.partial?'<p class="warn" style="margin:0 0 6px;font-size:12px">'+t('partial_warn',{n:B.days})+'</p>':'')+(A.days<5?'<p class="warn" style="margin:0 0 6px;font-size:12px">'+t('short_warn',{n:A.days})+'</p>':'')+'<table class="cmp"><tr><th></th><th>'+dm(B.frm)+' → '+dm(B.to)+'</th><th>'+dm(A.frm)+' → '+dm(A.to)+'</th><th>'+t('change')+'</th></tr>'+cr.map(m=>'<tr><td>'+m[0]+'</td><td>'+m[2](m[1](B))+'</td><td>'+m[2](m[1](A))+'</td><td>'+(m[3]&&m[1](A)!=null&&m[1](B)!=null?(m[2]===pct?dpp(m[1](A),m[1](B)):m[2](m[1](A))===m[2](m[1](B))?'':dl(m[1](A),m[1](B),true)):'')+'</td></tr>').join('')+'</table>';
+ // each pair of bars has its own scale: the rows are in different units
+ const pair=(b,a)=>{const top=Math.max(b||0,a||0,1e-9);return '<td class="pair" aria-hidden="true"><i class="pv" style="width:'+100*(b||0)/top+'%"></i><i class="nw" style="width:'+100*(a||0)/top+'%"></i></td>'};
+ $('cmp').innerHTML=(B.partial?'<p class="warn">'+t('partial_warn',{n:B.days})+'</p>':'')+(A.days<5?'<p class="warn">'+t('short_warn',{n:A.days})+'</p>':'')+'<table class="cmp"><tr><th></th><th><i class="pv"></i>'+dm(B.frm)+' → '+dm(B.to)+'</th><th><i class="nw"></i>'+dm(A.frm)+' → '+dm(A.to)+'</th><th>'+t('change')+'</th><th class="pair" aria-hidden="true"></th></tr>'+cr.map(m=>'<tr><td>'+m[0]+'</td><td>'+m[2](m[1](B))+'</td><td>'+m[2](m[1](A))+'</td><td>'+(m[3]&&m[1](A)!=null&&m[1](B)!=null?(m[2]===pct?dpp(m[1](A),m[1](B)):m[2](m[1](A))===m[2](m[1](B))?'':dl(m[1](A),m[1](B))):'')+'</td>'+pair(...[B,A].map(s=>m[2]===pct?Math.round(m[1](s)||0):m[1](s)))+'</tr>').join('')+'</table>';
  const cut=(el,n,total,k)=>{$(el).textContent=total>n?t(k,{n:n,total:total}):'';$(el).hidden=!(total>n)};
  cut('sess_n',r.sessions.length,r.sessions_total,'sess_cut');
  cut('ag_n',r.agents.length,r.agents_total,'ag_cut');
- tbl($('agents'),r.agents,[{h:t('subagent'),v:x=>x,f:x=>'<b>'+esc(x.description||x.agent.slice(0,10))+'</b><br><span class="mut">'+esc(x.type||'?')+' · '+sess(x.title,x.session)+' · '+dt(x.first)+'</span>'},
+ tbl($('agents'),r.agents,[{h:t('subagent'),v:x=>x,f:x=>'<b>'+esc(x.description||x.agent.slice(0,10))+'</b><br><span class="mut">'+esc(x.type||'?')+' · '+sess(x.title,x.session)+' · '+nb(dmh(dt(x.first)))+'</span>'},
   {h:t('cost'),v:x=>x.cost,f:usd},{h:t('model'),v:x=>x.models,f:v=>esc((v||'').replace(/claude-/g,''))},{h:t('turns'),v:x=>x.turns,f:v=>v},{h:t('max_ctx'),v:x=>x.peak_ctx,f:tok},{h:t('tools'),v:x=>x,s:x=>x.chars,f:x=>x.calls+' <span class="mut">~'+tok((x.chars||0)/4)+'</span>'}]);
 
  focusBack(F)}
@@ -642,38 +732,44 @@ let CURSEL='';try{CURSEL=localStorage.getItem('tk-cur')||''}catch(e){}
 if(!CURSEL&&LANGSEL)CURSEL=CUR_OF_LANG(LANGSEL);
 $('cur').onchange=()=>{CURSEL=$('cur').value;try{localStorage.setItem('tk-cur',CURSEL)}catch(e){};load()};
 $('theme').value=document.documentElement.dataset.theme||'system';
-$('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=v;try{v==='system'?localStorage.removeItem('tk-theme'):localStorage.setItem('tk-theme',v)}catch(e){};load()};
-try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(!document.documentElement.dataset.theme)load()})}catch(e){}
+$('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=v;try{v==='system'?localStorage.removeItem('tk-theme'):localStorage.setItem('tk-theme',v)}catch(e){}};
 $('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;CURSEL=CUR_OF_LANG(LANG);
  try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();load()};
-['days','client','src'].forEach(i=>$(i).onchange=load);let CUTT;$('cut').min='2020-01-01';$('cut').onchange=()=>{clearTimeout(CUTT);CUTT=setTimeout(()=>{CUTSET=!!$('cut').value;load()},700)};$('re').onclick=async()=>{$('re').classList.add('busy');$('re').textContent=t('refreshing');try{await load()}finally{$('re').classList.remove('busy');$('re').textContent=t('refresh')}};
-applyI18n();
+['days','client','src'].forEach(i=>$(i).onchange=load);let CUTT;$('cut').min='2020-01-01';$('cut').onchange=()=>{clearTimeout(CUTT);CUTT=setTimeout(()=>{CUTSET=!!$('cut').value;load()},700)};$('re').onclick=async()=>{const b=$('re');b.classList.add('busy');b.setAttribute('aria-label',t('refreshing'));try{await load()}finally{b.classList.remove('busy');b.setAttribute('aria-label',t('refresh'))}};
+{const p=$('prefs');addEventListener('click',e=>{if(!p.contains(e.target))p.open=false});p.addEventListener('keydown',e=>{if(e.key=='Escape'&&p.open&&!e.target.closest('option')){p.open=false;p.firstElementChild.focus()}})}
+applyI18n();odometer($('odo'),0);
 {const d=new Date();$('month').value=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');$('month').max=$('month').value;$('month').onchange=csvLinks}
 fetch('/api/clients').then(r=>r.json()).then(cs=>cs.forEach(c=>$('client').insertAdjacentHTML('beforeend','<option value="'+esc(c)+'">'+esc(c)+'</option>'))).catch(()=>{}).then(()=>{applyI18n();load()});
 const legClick=(el,get,set,draw)=>el.onclick=e=>{const b=e.target.closest('button');if(!b)return;const k=b.dataset.k;set(!k||get()==k?null:k);draw();
  const f=el.querySelector(k&&get()?'[data-k="'+k+'"]':'.lg');if(f)f.focus()};
 legClick($('leg'),()=>DSEL,v=>DSEL=v,drawDaily);legClick($('sleg'),()=>SSEL,v=>SSEL=v,()=>{toFirstPage();SDRAW()});
-// sticky bar: shadow line once it sticks, and the section you are reading marked in it
-{const bar=$('topbar'),links=[...document.querySelectorAll('#nav a')];let tick=0;
- const mark=()=>{tick=0;const h=bar.offsetHeight;document.documentElement.style.setProperty('--barh',h+'px');
-  bar.classList.toggle('stuck',bar.getBoundingClientRect().top<=0&&scrollY>0);
-  let cur=links[0];for(const a of links){const s=a.hidden?null:document.querySelector(a.getAttribute('href'));if(s&&!s.hidden&&s.getBoundingClientRect().top<=h+40)cur=a}
-  if(scrollY>0&&innerHeight+scrollY>=document.documentElement.scrollHeight-4)cur=links.filter(a=>!a.hidden).pop();
+// sticky bar: when it wraps, everything above the links scrolls away; the section you are reading is marked in it
+{const bar=$('topbar'),nav=$('nav'),links=[...nav.children];let tick=0;
+ const more=()=>nav.classList.toggle('more',nav.scrollWidth-nav.clientWidth-nav.scrollLeft>2);
+ const mark=()=>{tick=0;const off=nav.offsetTop,h=bar.offsetHeight-off;bar.style.top=-off+'px';document.documentElement.style.setProperty('--barh',h+'px');
+  bar.classList.toggle('stuck',scrollY>off);
+  let cur=links[0];for(const a of links){const s=document.querySelector(a.getAttribute('href'));if(s.offsetHeight&&s.getBoundingClientRect().top<=h+40)cur=a}
+  if(scrollY>0&&!main.classList.contains('boot')&&innerHeight+scrollY>=document.documentElement.scrollHeight-4)cur=links[links.length-1];
   links.forEach(a=>a===cur?a.setAttribute('aria-current','true'):a.removeAttribute('aria-current'));
-  if(cur){const n=$('nav'),l=cur.offsetLeft-n.offsetLeft;if(l<n.scrollLeft||l+cur.offsetWidth>n.scrollLeft+n.clientWidth)n.scrollLeft=l-16}};
- const ask=()=>{if(!tick)tick=requestAnimationFrame(mark)};addEventListener('scroll',ask,{passive:true});addEventListener('resize',ask);mark()}
+  const l=cur.offsetLeft-nav.offsetLeft;if(l<nav.scrollLeft||l+cur.offsetWidth>nav.scrollLeft+nav.clientWidth)nav.scrollLeft=l-16;more()};
+ const ask=()=>{if(!tick)tick=requestAnimationFrame(mark)};addEventListener('scroll',ask,{passive:true});nav.addEventListener('scroll',more,{passive:true});
+ const size=new ResizeObserver(ask);[bar,...links].forEach(e=>size.observe(e))}
 // the minute refresh waits while you have a session open or are moving through a table or the calendar with the keyboard
 let KEYAT=0;addEventListener('keydown',()=>KEYAT=Date.now(),true);
 setInterval(()=>{const a=document.activeElement;
  if(BUSY)return;
  if(!document.querySelector('tr.det')&&!(Date.now()-KEYAT<120000&&a&&a.closest&&a.closest('table,.pager,#heat')))return load(true);
  if(!$('gen').textContent.endsWith(t('paused')))$('gen').textContent+=t('paused')},60000);
-// titles only show on mouse hover: the same text on focus and on tap
+// one tooltip for the charts, on hover and on tap, and for the titles, which the browser itself only shows on hover
 {const tip=document.createElement('div');tip.id='tip';tip.setAttribute('role','tooltip');tip.hidden=true;document.body.appendChild(tip);
- const show=e=>{const el=e.target.closest&&e.target.closest('[tabindex][title],[tabindex][aria-label],.k[title]');
-  if(!el||!el.title){tip.hidden=true;return}
-  const r=el.getBoundingClientRect();tip.textContent=el.title;tip.hidden=false;
-  tip.style.left=Math.max(8,Math.min(r.left,document.documentElement.clientWidth-tip.offsetWidth-8))+scrollX+'px';tip.style.top=(r.bottom+6+scrollY)+'px'};
- addEventListener('focusin',show);addEventListener('click',show);
+ const show=(e,sel)=>{const el=e.target.closest&&e.target.closest(sel),html=el&&(el._tip?el._tip():esc(el.dataset.tip||el.title));
+  if(!html){tip.hidden=true;return}
+  tip.innerHTML=html;tip.hidden=false;tip.style.left='0px';const r=el.getBoundingClientRect(),w=tip.offsetWidth,W=document.documentElement.clientWidth;
+  // beside a column of the chart, above an hour, below the rest: never over the mark it explains
+  const x=el._tip?r.right+w+16<W?r.right+8:r.left-w-8:el.dataset.tip?r.left+r.width/2-w/2:r.left,y=el._tip?r.top:el.dataset.tip?r.top-tip.offsetHeight-6:r.bottom+6;
+  tip.style.left=Math.max(8,Math.min(x,W-w-8))+scrollX+'px';tip.style.top=y+scrollY+'px'};
+ const marks='.col,[data-tip]',all=marks+',[tabindex][title],[tabindex][aria-label],.k[title]';let over=false;
+ addEventListener('pointerover',e=>{const on=!!(e.target.closest&&e.target.closest(marks));if(on||over)show(e,marks);over=on});
+ addEventListener('focusin',e=>show(e,all));addEventListener('click',e=>show(e,all));
  addEventListener('keydown',e=>{if(e.key=='Escape')tip.hidden=true})}
 </script></body></html>

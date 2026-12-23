@@ -5,6 +5,7 @@ use crate::config::{reclassify, App};
 use crate::db::{self, SqlArg};
 use crate::opencode;
 use crate::paths::{join, sep, Paths};
+use crate::pi;
 use crate::pyfmt::{
     clen, dumps_ascii, dumps_utf8_obj, join_split_ws, py_str_value, py_truthy, read_json,
     small_json, take_chars, val_i, val_s, Obj,
@@ -14,7 +15,7 @@ use fancy_regex::Regex as FancyRegex;
 use regex::bytes::Regex as BytesRegex;
 use rusqlite::Connection;
 use serde_json::{Number, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::OnceLock;
@@ -31,7 +32,7 @@ fn wanted_any_re() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
         BytesRegex::new(
-            r#"(?-u)"type"\s*:\s*"(?:assistant|user|queued_command|ai-title)"|"compact_boundary""#,
+            r#"(?-u)"type"\s*:\s*"(?:assistant|user|queued_command|ai-title|skill_listing|agent_listing_delta|deferred_tools_delta|mcp_instructions_delta|instructions|hook_additional_context)"|"compact_boundary""#,
         )
         .unwrap()
     })
@@ -202,6 +203,20 @@ pub fn py_count(hay: &str, needle: &str) -> usize {
     hay.matches(needle).count()
 }
 
+/// The part of the fixed cost a tool belongs to: its MCP server, or the built-in ones.
+pub(crate) fn part_of(tool: &str) -> String {
+    if tool.starts_with("mcp__") && py_count(tool, "__") >= 2 {
+        format!("mcp:{}", tool.split("__").nth(1).unwrap_or(""))
+    } else {
+        "builtin".to_string()
+    }
+}
+
+pub(crate) fn add_to(sizes: &mut Obj, key: String, size: i64) {
+    let prev = sizes.get(&key).and_then(Value::as_i64).unwrap_or(0);
+    sizes.insert(key, val_i(prev + size));
+}
+
 /// What a request carries before the conversation: system prompt and tool definitions, in characters.
 pub fn shape_parts(shape: &Obj) -> Result<(i64, Obj, i64), HErr> {
     let mut parts = Obj::new();
@@ -222,14 +237,7 @@ pub fn shape_parts(shape: &Obj) -> Result<(i64, Obj, i64), HErr> {
                     let Value::String(name) = &name_val else {
                         return Err(HErr::Skip);
                     };
-                    let key = if name.starts_with("mcp__") && py_count(name, "__") >= 2 {
-                        format!("mcp:{}", name.split("__").nth(1).unwrap_or(""))
-                    } else {
-                        "builtin".to_string()
-                    };
-                    let size = clen(&dumps_utf8_obj(tl)) as i64;
-                    let prev = parts.get(&key).and_then(|v| v.as_i64()).unwrap_or(0);
-                    parts.insert(key, val_i(prev + size));
+                    add_to(&mut parts, part_of(name), clen(&dumps_utf8_obj(tl)) as i64);
                 }
             }
             Value::Object(_) | Value::String(_) => {} // iterating keys/chars: none is a dict
@@ -257,6 +265,153 @@ pub fn shape_parts(shape: &Obj) -> Result<(i64, Obj, i64), HErr> {
         _ => {}
     }
     Ok((system, parts, deferred))
+}
+
+/// Size of the lines of each name in a list. A description can bring its own bullets, so the list is
+/// cut at its names, in the order they come. One with another name keeps both: `name (other)`.
+fn sizes_by_name(list: &str, names: &[&str]) -> Obj {
+    let mut starts: Vec<(usize, &str)> = Vec::new();
+    let mut at = 0;
+    for name in names {
+        let line = format!("\n- {name}");
+        let found = list[at..].match_indices(&line).find_map(|(i, _)| {
+            let (start, end) = (at + i, at + i + line.len());
+            let other = list[end..].strip_prefix(" (").and_then(|x| x.find(')'));
+            let end = end + other.map_or(0, |n| n + 3);
+            let next = list[end..].chars().next();
+            matches!(next, None | Some(':' | '\n')).then_some((start, end))
+        });
+        if let Some((start, end)) = found {
+            starts.push((start, &list[start + 3..end]));
+            at = end;
+        }
+    }
+    let ends = starts.iter().skip(1).map(|(i, _)| *i).chain([list.len()]);
+    let mut sizes = Obj::new();
+    for ((start, name), end) in starts.iter().zip(ends) {
+        add_to(
+            &mut sizes,
+            name.to_string(),
+            clen(&list[*start..end]) as i64,
+        );
+    }
+    sizes
+}
+
+/// A server as Claude Code writes it in the name of its tools.
+pub(crate) fn tool_prefix(server: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    server.replace(|c| !plain(c), "_")
+}
+
+/// What one of the records Claude Code writes at the start adds to the context: kind, characters and,
+/// when it is a list, those of each of its names.
+fn startup_parts(a: &Obj) -> Vec<(String, i64, Option<Obj>)> {
+    let texts = |k: &str| -> Vec<&str> {
+        let list = a.get(k).and_then(Value::as_array).into_iter().flatten();
+        list.filter_map(Value::as_str).collect()
+    };
+    let total = |sizes: &Obj| sizes.values().filter_map(Value::as_i64).sum::<i64>();
+    // one line each
+    let size = |line: &str| clen(line) as i64 + 1;
+    match a.get("type").and_then(Value::as_str) {
+        Some("skill_listing") => {
+            let list = a.get("content").and_then(Value::as_str).unwrap_or("");
+            let list = format!("\n{list}");
+            let sizes = sizes_by_name(&list, &texts("names"));
+            vec![("skills".into(), clen(&list) as i64, Some(sizes))]
+        }
+        Some("agent_listing_delta") => {
+            let lines = texts("addedLines");
+            let built_in = [texts("builtInTypes"), texts("builtInPluginTypes")].concat();
+            let mut own = Obj::new();
+            for (name, line) in texts("addedTypes").iter().zip(&lines) {
+                if !built_in.contains(name) {
+                    add_to(&mut own, name.to_string(), size(line));
+                }
+            }
+            let all = lines.iter().map(|l| size(l)).sum();
+            vec![("agents".into(), all, Some(own))]
+        }
+        Some("deferred_tools_delta") => {
+            let mut sizes = Obj::new();
+            for line in texts("addedLines") {
+                add_to(&mut sizes, part_of(line), size(line));
+            }
+            vec![("tool_names".into(), total(&sizes), Some(sizes))]
+        }
+        Some("mcp_instructions_delta") => {
+            let mut sizes = Obj::new();
+            for (name, block) in texts("addedNames").iter().zip(texts("addedBlocks")) {
+                let key = format!("mcp:{}", tool_prefix(name));
+                add_to(&mut sizes, key, clen(block) as i64);
+            }
+            vec![("mcp_text".into(), total(&sizes), Some(sizes))]
+        }
+        Some("instructions") => {
+            let mut kinds = Obj::new();
+            let files = a.get("files").and_then(Value::as_array);
+            for f in files.into_iter().flatten() {
+                let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("");
+                let path = text("path").replace('\\', "/");
+                let kind = match text("type") {
+                    _ if path.contains("/.claude/rules/") => "rules",
+                    "User" => "claude_md",
+                    t if t.ends_with("Mem") => "memory",
+                    _ => "project_md",
+                };
+                add_to(&mut kinds, kind.to_string(), clen(text("content")) as i64);
+            }
+            let chars = |v: Value| v.as_i64().unwrap_or(0);
+            kinds
+                .into_iter()
+                .map(|(k, v)| (k, chars(v), None))
+                .collect()
+        }
+        Some("hook_additional_context") if a.get("hookEvent") == Some(&val_s("SessionStart")) => {
+            let all = texts("content").iter().map(|t| clen(t) as i64).sum();
+            vec![("hooks".into(), all, None)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Only names and sizes, never the text. The agents repeat these records later (after compacting, on
+/// resuming), so the ones that come after an answer are not part of the start.
+pub(crate) fn keep_startup(
+    con: &Connection,
+    src: &str,
+    session: SqlArg,
+    ts: SqlArg,
+    kind: &str,
+    chars: i64,
+    names: Option<Obj>,
+) -> Result<(), String> {
+    let names = names.map_or_else(db::n, |n| db::s(&Value::Object(n).to_string()));
+    db::exec(
+        con,
+        "INSERT OR IGNORE INTO startup(session, kind, src, ts, chars, names) SELECT ?1,?2,?3,?4,?5,?6 \
+         WHERE NOT EXISTS (SELECT 1 FROM msgs WHERE session=?1 AND sidechain=0 AND ts<?4)",
+        &[session, db::s(kind), db::s(src), ts, db::i(chars), names],
+    )?;
+    Ok(())
+}
+
+/// A skill or an agent that was called, however it was.
+pub(crate) fn mark_used(
+    con: &Connection,
+    src: &str,
+    kind: &str,
+    name: Option<&str>,
+) -> Result<(), String> {
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        db::exec(
+            con,
+            "INSERT OR IGNORE INTO used(src, kind, name) VALUES(?,?,?)",
+            &[db::s(src), db::s(kind), db::s(name)],
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -502,12 +657,17 @@ fn read_known(
 }
 
 pub(crate) fn walk_jsonl(root: &str, out: &mut Vec<String>) {
-    walk_once(root, &mut std::collections::HashSet::new(), out);
+    walk_files(root, ".jsonl", out);
+}
+
+pub(crate) fn walk_files(root: &str, ext: &str, out: &mut Vec<String>) {
+    walk_once(root, ext, &mut std::collections::HashSet::new(), out);
 }
 
 /// Linked folders are followed (projects moved to another disk), and `seen` stops the loops.
 fn walk_once(
     root: &str,
+    ext: &str,
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
     out: &mut Vec<String>,
 ) {
@@ -530,13 +690,13 @@ fn walk_once(
         }
     }
     for f in files {
-        if f.ends_with(".jsonl") {
+        if f.ends_with(ext) {
             out.push(f);
         }
     }
     // the real folders first, so their files keep their own path
     for d in dirs.into_iter().chain(links) {
-        walk_once(&d, seen, out);
+        walk_once(&d, ext, seen, out);
     }
 }
 
@@ -569,6 +729,23 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
     for d in &app.paths.every_projects_dir() {
         walk_jsonl(d, &mut paths);
     }
+    let mut logs: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (src, dirs) in [
+        ("pi", &app.paths.pi_dirs),
+        ("commandcode", &app.paths.commandcode_dirs),
+    ] {
+        let mut found = Vec::new();
+        for d in dirs {
+            walk_jsonl(d, &mut found);
+        }
+        logs.extend(
+            found
+                .into_iter()
+                .filter(|p| pi::is_session(p))
+                .map(|p| (p, src)),
+        );
+    }
+    paths.extend(logs.keys().cloned());
     // oldest first, so that a fork is read after the session it copies
     paths.sort_by_cached_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let mut found: Vec<String> = Vec::new();
@@ -637,6 +814,8 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
         keep_agent_meta(&con, path)?;
         let (n, err) = if rollouts.contains(path) {
             codex::ingest_file(&con, app, path, off, size, &head)
+        } else if let Some(src) = logs.get(path) {
+            pi::ingest_file(&con, app, src, path, off, size, &head)
         } else {
             ingest_file(&con, app, path, off, size, &head)
         };
@@ -649,12 +828,17 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
     for index in &app.paths.codex_indexes {
         codex::read_titles(&con, &known, index);
     }
-    for path in opencode::databases(&app.paths.opencode_dirs) {
-        let (n, err) = opencode::ingest_db(&con, app, &path);
-        if let Some(e) = err {
-            errors.push((path, e));
-        } else {
-            n_lines += n;
+    for (agent, dirs) in [
+        (&opencode::OPENCODE, &app.paths.opencode_dirs),
+        (&opencode::KILO, &app.paths.kilo_dirs),
+    ] {
+        for path in opencode::databases(agent, dirs) {
+            let (n, err) = opencode::ingest_db(&con, app, agent, &path);
+            if let Some(e) = err {
+                errors.push((path, e));
+            } else {
+                n_lines += n;
+            }
         }
     }
     {
@@ -800,7 +984,9 @@ fn keep_agent_meta(con: &Connection, path: &str) -> Result<(), String> {
         "INSERT OR REPLACE INTO agents(agent, session, meta) VALUES(?,?,?)",
         &[db::s(agent), db::s(session), db::s(&meta.to_string())],
     )?;
-    Ok(())
+    // a workflow starts its agents without calling the Agent tool
+    let agent_type = meta.get("agentType").and_then(Value::as_str);
+    mark_used(con, "claude", "agents", agent_type)
 }
 
 /// What was kept at ingest, or else what is still on disk.
@@ -871,9 +1057,13 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
             Some(v) if py_truthy(v) => db::from_json(v),
             _ => db::s(""),
         };
+        // what a session starts with is in its first request: the next ones add what a tool search finds
         db::exec(
             con,
-            "INSERT OR REPLACE INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) VALUES(?,?,?,?,?,?) \
+             ON CONFLICT(session) DO UPDATE SET ts=excluded.ts, system_chars=excluded.system_chars, \
+             tools_chars=excluded.tools_chars, deferred=excluded.deferred, parts=excluded.parts \
+             WHERE excluded.ts < shapes.ts",
             &[
                 db::from_json(dobj.get("sessionId").unwrap_or(&Value::Null)),
                 ts,
@@ -1048,6 +1238,14 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                                 file.as_deref().map_or_else(db::n, db::s),
                             ],
                         )?;
+                        let input = |k: &str| b.get("input")?.get(k)?.as_str();
+                        match b_name.as_str() {
+                            Some("Skill") => mark_used(con, "claude", "skills", input("skill"))?,
+                            Some("Agent" | "Task") => {
+                                mark_used(con, "claude", "agents", input("subagent_type"))?
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Value::Object(_) | Value::String(_) => {}
@@ -1056,10 +1254,16 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
             _ => {}
         }
     } else if t_str == Some("attachment") {
-        // what you send while Claude is working arrives as an attachment, not as a user record
         let Some(a) = dobj.get("attachment").and_then(Value::as_object) else {
             return Ok(());
         };
+        if side == 0 && !sub && truthy_val(dobj.get("sessionId")) {
+            for (kind, chars, names) in startup_parts(a) {
+                let (session, ts) = (db::from_json(&session_val), db::from_json(&ts_val));
+                keep_startup(con, "claude", session, ts, &kind, chars, names)?;
+            }
+        }
+        // what you send while Claude is working arrives as an attachment, not as a user record
         let text = a.get("prompt").and_then(Value::as_str).unwrap_or("");
         if a.get("type").and_then(Value::as_str) == Some("queued_command")
             && a.get("commandMode").and_then(Value::as_str) == Some("prompt")
@@ -1140,6 +1344,12 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                     db::i(clen(text) as i64),
                 ],
             )?;
+            // typing /name uses that skill without the Skill tool
+            let typed = text
+                .split_once("<command-name>")
+                .and_then(|(_, x)| x.split_once("</command-name>"));
+            let name = typed.map(|(x, _)| x.trim().trim_start_matches('/'));
+            mark_used(con, "claude", "skills", name)?;
         }
         let expansion = truthy_val(dobj.get("isMeta"))
             && !text.is_empty()

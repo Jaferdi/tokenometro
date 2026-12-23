@@ -95,6 +95,121 @@ fn test_expired_window_falls_back_to_rolling() {
     assert!(w["pct"].is_null());
 }
 
+/// A week's reading taken three hours ago, with Claude's last reply `reply_min` minutes ago.
+fn old_reading(env: &Env, file: &std::path::Path, reply_min: i64) -> Value {
+    let v = json!({
+        "at": (Utc::now() - Duration::hours(3)).timestamp_millis(),
+        "limits": [{"kind": "seven_day", "percentUsed": 70,
+            "resetsAt": (Utc::now() + Duration::hours(40)).format("%Y-%m-%dT%H:%M:%S.000Z").to_string()}]
+    });
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, dumps_ascii(&v)).unwrap();
+    env.write("s.jsonl", &[rec("s", &now_ts(reply_min), "m1")]);
+    let app = App::new();
+    ingest(&app).unwrap();
+    plan(env, &app)
+}
+
+#[test]
+fn test_a_reading_is_stale_when_claude_kept_replying_without_a_new_one() {
+    let _g = lock();
+    let env = Env::new();
+    let p = old_reading(&env, &env.app_path("plan.json"), 5);
+    assert_eq!(p["stale"], json!(true));
+    let day = p["read"].as_str().unwrap();
+    assert!(
+        chrono::NaiveDateTime::parse_from_str(day, "%Y-%m-%dT%H:%M").is_ok(),
+        "{day}"
+    );
+}
+
+#[test]
+fn test_a_reading_is_not_stale_when_claude_has_not_been_used_since() {
+    let _g = lock();
+    let env = Env::new();
+    let p = old_reading(&env, &env.app_path("plan.json"), 170);
+    assert_eq!(p["stale"], json!(false));
+    assert_eq!(p["off"], json!(false));
+}
+
+#[test]
+fn test_a_stale_reading_says_when_its_source_is_off() {
+    let _g = lock();
+    let env = Env::new();
+    let own = env.app_path("plan.json");
+    assert_eq!(old_reading(&env, &own, 5)["off"], json!(true));
+    env.write_settings(r#"{"statusLine": {"type": "command", "command": "x"}}"#);
+    assert_eq!(old_reading(&env, &own, 5)["off"], json!(false));
+    std::fs::remove_file(&own).unwrap();
+
+    let plugin = App::new()
+        .paths
+        .sub_meter_glob
+        .replace('*', "better-claude-1");
+    let plugin = std::path::Path::new(&plugin);
+    for (on, off) in [
+        ("true", false),
+        ("false", true),
+        (r#"true, "sub-meter@old": false"#, false),
+    ] {
+        env.write_settings(&format!(
+            r#"{{"enabledPlugins": {{"sub-meter@better-claude": {on}}}}}"#
+        ));
+        let p = old_reading(&env, plugin, 5);
+        assert_eq!(p["source"], json!("sub-meter"));
+        assert_eq!(p["off"], json!(off), "enabled: {on}");
+    }
+}
+
+/// Runs `tokenometro statusline` as Claude Code does, with the week at `pct`.
+fn run_statusline(pct: i64, resets_at: i64) {
+    use std::io::Write;
+    let mut child = std::process::Command::new(bin_path())
+        .arg("statusline")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let sent =
+        json!({"rate_limits": {"seven_day": {"used_percentage": pct, "resets_at": resets_at}}});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(sent.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn test_a_statusline_that_repeats_the_same_figure_is_not_stale() {
+    let _g = lock();
+    let env = Env::new();
+    let file = env.app_path("plan.json");
+    let read =
+        || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+    assert_eq!(old_reading(&env, &file, 5)["stale"], json!(true));
+    let (app, before) = (App::new(), read());
+    let reset = DateTime::parse_from_rfc3339(before["limits"][0]["resetsAt"].as_str().unwrap())
+        .unwrap()
+        .timestamp();
+
+    // an idle session repeats the lower figure it saw long ago
+    run_statusline(60, reset);
+    assert_eq!(plan(&env, &app)["stale"], json!(true));
+
+    run_statusline(70, reset);
+    assert_eq!(plan(&env, &app)["stale"], json!(false));
+    // each `at` is a row of plan_hist, and the same % with more spent would raise the estimated cap
+    assert_eq!(read()["at"], before["at"]);
+
+    let mut stopped = read();
+    let seen = Utc::now() - Duration::hours(2);
+    stopped["seen"] = json!(seen.timestamp_millis());
+    std::fs::write(&file, dumps_ascii(&stopped)).unwrap();
+    let p = plan(&env, &app);
+    assert_eq!(p["stale"], json!(true));
+    let shown = tokenometro::timeutil::to_local(seen.fixed_offset());
+    assert_eq!(p["read"], json!(shown.format("%Y-%m-%dT%H:%M").to_string()));
+}
+
 // ---------------------------------------------------------------- StatuslineForecastTest
 
 #[test]

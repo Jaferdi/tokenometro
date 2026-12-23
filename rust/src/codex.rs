@@ -2,10 +2,13 @@
 
 use crate::config::{client_of, App};
 use crate::db::{self, SqlArg};
-use crate::ingest::{input_head, save_file_row, HErr, BATCH_LINES};
+use crate::ingest::{
+    add_to, input_head, keep_startup, mark_used, parse_record, save_file_row, HErr, BATCH_LINES,
+};
 use crate::pyfmt::{clen, dumps_ascii, py_str_value, py_truthy, Obj};
 use crate::timeutil::local;
 use regex::bytes::Regex as BytesRegex;
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -17,10 +20,68 @@ fn wanted_re() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
         BytesRegex::new(
-            r#"(?-u)"type"\s*:\s*"(?:session_meta|turn_context|token_usage_record|token_count|compacted|message|custom_tool_call|custom_tool_call_output|function_call|function_call_output)""#,
+            r#"(?-u)"type"\s*:\s*"(?:session_meta|turn_context|token_usage_record|token_count|compacted|message|additional_tools|custom_tool_call|custom_tool_call_output|function_call|function_call_output)""#,
         )
         .unwrap()
     })
+}
+
+/// A skill is used by reading its SKILL.md, before any of its scripts: its folder has its name.
+pub(crate) fn skill_file_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"([^\\/"'\s]+)[\\/]+SKILL\.md\b"#).unwrap())
+}
+
+/// The name in a line of the list of skills Codex gives the model: `- name: description (file: …)`.
+fn skill_name(line: &str) -> Option<&str> {
+    let skill = line.strip_prefix("- ")?;
+    let end = [skill.find(": "), skill.find(" [")]
+        .into_iter()
+        .flatten()
+        .min();
+    Some(&skill[..end.unwrap_or(skill.len())])
+}
+
+/// Size of the line of each skill in that list.
+fn skill_sizes(text: &str) -> Obj {
+    let mut sizes = Obj::new();
+    let mut listed = false;
+    for line in text.lines() {
+        if line.starts_with("### ") {
+            listed = line.starts_with("### Available");
+        } else if let (true, Some(name)) = (listed, skill_name(line)) {
+            add_to(&mut sizes, name.to_string(), clen(line) as i64 + 1);
+        }
+    }
+    sizes
+}
+
+/// The skills of that list with another name than their folder, which is the last one in the line: name -> folder.
+fn renamed_skills(text: &str) -> Obj {
+    let renamed = text.lines().filter_map(|line| {
+        let name = skill_name(line)?;
+        let folder = &skill_file_re().captures_iter(line).last()?[1];
+        let same = name.rsplit(':').next() == Some(folder);
+        (!same).then(|| (name.to_string(), json!(folder)))
+    });
+    renamed.collect()
+}
+
+/// What Codex adds to the context before the conversation comes as messages, one block after another.
+fn startup_block(role: &str, text: &str) -> Option<(String, Option<Obj>)> {
+    let tag = text.strip_prefix('<').and_then(|x| x.split_once('>'));
+    let plain = |c: char| c.is_ascii_lowercase() || "_- ".contains(c);
+    match (role, tag.map(|x| x.0)) {
+        ("developer", Some("skills_instructions")) => {
+            Some(("skills".to_string(), Some(skill_sizes(text))))
+        }
+        ("developer", Some(tag)) if tag.chars().all(plain) => Some((tag.to_string(), None)),
+        ("user", Some(tag @ "environment_context")) => Some((tag.to_string(), None)),
+        ("user", None) if text.starts_with("# AGENTS.md instructions") => {
+            Some(("project_md".to_string(), None))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn text_of(v: Option<&Value>) -> String {
@@ -141,6 +202,17 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             let cwd = either(p.get("cwd"), st.get("cwd"));
             let git = p.get("git").and_then(Value::as_object);
             let branch = either(git.and_then(|g| g.get("branch")), st.get("branch"));
+            // a fork repeats its parent's line after its own
+            let own = st.entry("own").or_insert_with(|| thread.clone()).clone();
+            let system = clen(&text_of(p.get("base_instructions")));
+            if own == session && system > 0 {
+                db::exec(
+                    con,
+                    "INSERT OR IGNORE INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) \
+                     VALUES(?,?,?,0,0,'{}')",
+                    &[db::from_json(&session), db::from_json(&ts), db::i(system as i64)],
+                )?;
+            }
             st.insert("thread".into(), thread);
             st.insert("session".into(), session);
             st.insert("sub".into(), json!(sub));
@@ -227,9 +299,36 @@ fn response_item(
 ) -> Result<(), HErr> {
     let client = client_of(app, cwd_of(st));
     let sub = truthy(st.get("sub"));
+    let main = st.get("own") == st.get("session");
     let call_id = p.get("call_id").filter(|v| py_truthy(v));
     match (kind, call_id) {
-        ("message", _) if p.get("role").and_then(Value::as_str) == Some("user") && !sub => {
+        // its first request carries them; the ones that come later are changes
+        ("additional_tools", _) if main => {
+            let mut parts = Obj::new();
+            let tools = p.get("tools").and_then(Value::as_array);
+            for tool in tools.into_iter().flatten() {
+                let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+                let part = match name.strip_prefix("mcp__") {
+                    Some(server) => format!("mcp:{}", server.split("__").next().unwrap_or("")),
+                    None => "builtin".to_string(),
+                };
+                add_to(&mut parts, part, clen(&tool.to_string()) as i64);
+            }
+            let size = parts.values().filter_map(Value::as_i64).sum();
+            db::exec(
+                con,
+                "UPDATE shapes SET tools_chars=?1, parts=?2 WHERE session=?3 AND parts='{}' \
+                 AND NOT EXISTS (SELECT 1 FROM msgs WHERE session=?3 AND sidechain=0 AND ts<?4)",
+                &[
+                    db::i(size),
+                    db::s(&Value::Object(parts).to_string()),
+                    arg_of(st, "session"),
+                    db::s(ts),
+                ],
+            )?;
+        }
+        ("message", _) => {
+            let role = p.get("role").and_then(Value::as_str).unwrap_or("");
             let texts: Vec<String> = p
                 .get("content")
                 .and_then(Value::as_array)
@@ -238,9 +337,33 @@ fn response_item(
                 .filter(|c| c.get("type").and_then(Value::as_str) == Some("input_text"))
                 .map(|c| text_of(Some(c)))
                 .collect();
+            for list in texts
+                .iter()
+                .filter(|x| x.starts_with("<skills_instructions>"))
+            {
+                let skills = st.entry("skills").or_insert_with(|| json!({}));
+                if let Value::Object(skills) = skills {
+                    skills.extend(renamed_skills(list)); // the lists after the first only bring what changes
+                }
+            }
+            if sub {
+                return Ok(());
+            }
+            for text in &texts {
+                if let (true, Some((block, names))) = (main, startup_block(role, text)) {
+                    let (session, size) = (arg_of(st, "session"), clen(text) as i64);
+                    keep_startup(con, "codex", session, db::s(ts), &block, size, names)?;
+                }
+                if let Some((name, _)) = text
+                    .strip_prefix("<skill>\n<name>")
+                    .and_then(|x| x.split_once("</name>"))
+                {
+                    mark_used(con, "codex", "skills", Some(name))?;
+                }
+            }
             // context the app injects (<environment_context>…) comes as a user message too
             let typed = |x: &String| !x.trim().is_empty() && !x.trim_start().starts_with('<');
-            if texts.iter().any(typed) {
+            if role == "user" && texts.iter().any(typed) {
                 db::exec(
                     con,
                     "INSERT OR IGNORE INTO prompts(uuid, day, session, client, chars, src) VALUES(?,?,?,?,?,'codex')",
@@ -284,6 +407,13 @@ fn response_item(
                     db::s(&input_head(&name, &arg)),
                 ],
             )?;
+            for m in skill_file_re().captures_iter(&arg.to_string()) {
+                mark_used(con, "codex", "skills", Some(&m[1]))?;
+                let renamed = st.get("skills").and_then(Value::as_object);
+                for (name, _) in renamed.into_iter().flatten().filter(|x| x.1 == &m[1]) {
+                    mark_used(con, "codex", "skills", Some(name))?;
+                }
+            }
             if let Value::Array(calls) = st.entry("calls").or_insert_with(|| json!([])) {
                 calls.push(id.clone());
             }
@@ -328,8 +458,26 @@ pub(crate) fn ingest_file(
     size: i64,
     head: &[u8],
 ) -> (i64, Option<String>) {
+    read_file(con, path, off, size, head, |line, st| {
+        if !wanted_re().is_match(&line[..line.len().min(400)]) {
+            return Err(HErr::Skip);
+        }
+        handle(con, app, &parse_record(line).ok_or(HErr::Skip)?, st)
+    })
+}
+
+/// The new lines of a session file that only grows. `handle` gets each one, with a state that lasts from one read to
+/// the next.
+pub(crate) fn read_file(
+    con: &Connection,
+    path: &str,
+    off: i64,
+    size: i64,
+    head: &[u8],
+    handle: impl FnMut(&[u8], &mut Obj) -> Result<(), HErr>,
+) -> (i64, Option<String>) {
     let mut n = 0i64;
-    let res = read_rollout(con, app, path, off, size, head, &mut n);
+    let res = read_lines(con, path, off, size, head, &mut n, handle);
     if res.is_err() || !con.is_autocommit() {
         let _ = con.execute_batch("ROLLBACK");
     }
@@ -339,14 +487,14 @@ pub(crate) fn ingest_file(
     }
 }
 
-fn read_rollout(
+fn read_lines(
     con: &Connection,
-    app: &App,
     path: &str,
     mut off: i64,
     size: i64,
     head: &[u8],
     n: &mut i64,
+    mut handle: impl FnMut(&[u8], &mut Obj) -> Result<(), HErr>,
 ) -> Result<(), String> {
     let mut st = Obj::new();
     if off != 0 {
@@ -379,13 +527,7 @@ fn read_rollout(
             break; // the end, or a line still being written
         }
         off += buf.len() as i64;
-        if !wanted_re().is_match(&buf[..buf.len().min(400)]) {
-            continue;
-        }
-        let Some(d) = crate::ingest::parse_record(&buf) else {
-            continue;
-        };
-        match handle(con, app, &d, &mut st) {
+        match handle(&buf, &mut st) {
             Ok(()) => {
                 *n += 1;
                 pending += 1;

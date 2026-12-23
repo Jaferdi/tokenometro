@@ -21,6 +21,9 @@ pub const SEED: u64 = 7;
 const DAYS: i64 = 365;
 /// The last days are busy; the older ones only feed the views that look back a year.
 const BUSY_DAYS: i64 = 30;
+/// Days ago when the agents used the least have a session for sure: the page opens on the last 7 days and only offers
+/// the agents with something in them.
+const SURE_DAY: i64 = 2;
 const COMPACT_AT: i64 = 300_000;
 /// The compaction limit is the recommendation the demo already applied, so there are savings to show.
 const APPLIED: &str = "ctx";
@@ -88,11 +91,38 @@ const PROMPTS: [&str; 7] = [
 const AGENTS: [(&str, &str); 6] = [
     ("Explore", "Find where orders are created"),
     ("Explore", "Map the payment flow"),
-    ("general-purpose", "Check test coverage of cart"),
+    ("test-writer", "Check test coverage of cart"),
     ("Plan", "Plan the OAuth migration"),
     ("Explore", "List endpoints without auth"),
     ("general-purpose", "Compare caching libraries"),
 ];
+
+/// Skills and agents on offer in every session, with the size of their descriptions. Of all of them only
+/// the agent that writes tests is ever used.
+const SKILLS: [(&str, usize); 10] = [
+    ("release-notes", 720),
+    ("brand-voice", 1_060),
+    ("db-migrations", 940),
+    ("load-testing", 860),
+    ("pdf-report", 1_180),
+    ("incident-report", 790),
+    ("design-review", 1_100),
+    ("translate-docs", 640),
+    ("ab-tests", 880),
+    ("legal-check", 970),
+];
+const OWN_AGENTS: [(&str, usize); 3] = [
+    ("test-writer", 620),
+    ("security-auditor", 1_240),
+    ("accessibility-checker", 930),
+];
+const OTHER_SKILLS: [(&str, usize); 3] =
+    [("commit", 260), ("release-notes", 640), ("pdf-report", 900)];
+
+fn on_offer(list: &[(&str, usize)]) -> Vec<String> {
+    let line = |(name, size): &(&str, usize)| format!("- {name}: {}", "x".repeat(*size));
+    list.iter().map(line).collect()
+}
 
 impl Kind {
     fn titles(self) -> &'static [&'static str] {
@@ -160,7 +190,7 @@ const CODEX_TITLES: [&str; 6] = [
     "Clean up order service",
 ];
 
-/// Models that others would call through OpenCode: one of each provider with a published price.
+/// Models that others would call through OpenCode and the like: one of each provider with a published price.
 const OPENCODE_MODELS: [(&str, &str); 3] = [
     ("anthropic", "claude-sonnet-5-5"),
     ("anthropic", "claude-haiku-5-5"),
@@ -286,7 +316,7 @@ impl<'a> Session<'a> {
             "Bash", "Read", "Edit", "Write", "Grep", "Glob", "Agent", "WebFetch",
         ]
         .iter()
-        .map(|n| tool(n.to_string(), 4_000))
+        .map(|n| tool(n.to_string(), 2_200))
         .collect();
         // most sessions load a docs MCP server they rarely use
         if self.rnd.chance(70) {
@@ -303,7 +333,21 @@ impl<'a> Session<'a> {
         }
         json!({"type": "api-request-shape", "sessionId": self.sid, "timestamp": iso(self.t), "version": "2.1.0",
                "shapeHash": &self.sid[..12],
-               "shape": {"system": [{"type": "text", "text": "x".repeat(9_000)}], "tools": tools}})
+               "shape": {"system": [{"type": "text", "text": "x".repeat(6_000)}], "tools": tools}})
+    }
+
+    /// The lists and instructions Claude Code logs before the first message.
+    fn startup(&mut self) -> Lines {
+        let names = |list: &[(&'static str, usize)]| list.iter().map(|x| x.0).collect::<Vec<_>>();
+        let file = |kind: &str, size: usize| json!({"type": kind, "content": "x".repeat(size)});
+        [
+            json!({"type": "skill_listing", "content": on_offer(&SKILLS).join("\n"), "names": names(&SKILLS)}),
+            json!({"type": "agent_listing_delta", "addedTypes": names(&OWN_AGENTS), "addedLines": on_offer(&OWN_AGENTS)}),
+            json!({"type": "instructions", "files": [file("User", 1_400), file("Project", 1_000), file("AutoMem", 500)]}),
+        ]
+        .into_iter()
+        .map(|a| self.record("attachment", json!({"attachment": a})))
+        .collect()
     }
 
     fn record(&mut self, typ: &str, extra: Value) -> (DateTime<Utc>, Value) {
@@ -381,6 +425,7 @@ impl<'a> Session<'a> {
         )];
         let shape = self.shape();
         out.push((self.t, shape));
+        out.extend(self.startup());
         let mut agent = None;
         for turn in 0..self.turns {
             if o.pause_at == Some(turn) {
@@ -448,8 +493,8 @@ fn write_lines(path: &Path, lines: &Lines, until: DateTime<Utc>) -> std::io::Res
     f.flush()
 }
 
-/// Writes a year of made-up sessions under `home` the way Claude Code, Codex and OpenCode would, and returns how many.
-/// Same seed and same `now`, same files.
+/// Writes a year of made-up sessions under `home` the way each agent would, and returns how many. Same seed and same
+/// `now`, same files.
 pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<usize> {
     // xorshift gets stuck at 0
     let mut rnd = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
@@ -551,7 +596,13 @@ pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<u
     }
     // last, so that the Claude Code part does not depend on them
     total += generate_codex(home, &mut rnd, now)?;
-    total += generate_opencode(home, &mut rnd, now).map_err(std::io::Error::other)?;
+    for (name, days) in [("opencode", (15, 40)), ("kilo", (5, 15))] {
+        total +=
+            generate_opencode(home, name, days, &mut rnd, now).map_err(std::io::Error::other)?;
+    }
+    for src in ["pi", "commandcode"] {
+        total += generate_pi(home, src, &mut rnd, now)?;
+    }
     Ok(total)
 }
 
@@ -578,7 +629,30 @@ fn rollout(
         meta["parent_thread_id"] = json!(p);
         meta["thread_source"] = json!("guardian_review");
     }
-    let mut lines = vec![rollout_line(at, "session_meta", meta)];
+    meta["base_instructions"] = json!({"text": "x".repeat(18_000)});
+    let block = |tag: &str, text: String| {
+        let content = json!([{"type": "input_text", "text": format!("<{tag}>{text}</{tag}>")}]);
+        json!({"type": "message", "role": "developer", "content": content})
+    };
+    let tool = |name: &str, size: usize| json!({"name": name, "description": "x".repeat(size)});
+    let skills = format!(
+        "\n### Available skills\n{}\n",
+        on_offer(&OTHER_SKILLS).join("\n")
+    );
+    let mut lines = vec![
+        rollout_line(at, "session_meta", meta),
+        rollout_line(
+            at,
+            "response_item",
+            json!({"type": "additional_tools", "tools": [tool("exec", 10_000), tool("mcp__browser__open", 2_600)]}),
+        ),
+        rollout_line(
+            at,
+            "response_item",
+            block("permissions instructions", "x".repeat(1_300)),
+        ),
+        rollout_line(at, "response_item", block("skills_instructions", skills)),
+    ];
     let (mut context, mut cached) = (rnd.int(9_000, 14_000), 0);
     for n in 0..turns {
         let turn = format!("{sid}-{n}");
@@ -677,7 +751,7 @@ fn generate_codex(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> std::io::Re
     Ok(total)
 }
 
-/// The messages of one OpenCode session, up to `until`. Returns when it ended.
+/// The messages of one OpenCode or Kilo Code session, up to `until`. Returns when it ended.
 fn opencode_messages(
     con: &rusqlite::Connection,
     rnd: &mut Rng,
@@ -737,11 +811,19 @@ fn opencode_messages(
     Ok(at)
 }
 
-/// The same year for OpenCode, on even fewer days, in the only database it keeps. Returns how many sessions.
-fn generate_opencode(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> Result<usize, String> {
-    let dir = home.join(".local").join("share").join("opencode");
+/// The same year for OpenCode or Kilo Code, in the only database each one keeps, on some percent of the days (`few`, and
+/// `many` lately). Returns how many sessions.
+fn generate_opencode(
+    home: &Path,
+    name: &str,
+    (few, many): (i64, i64),
+    rnd: &mut Rng,
+    now: DateTime<Utc>,
+) -> Result<usize, String> {
+    let dir = home.join(".local").join("share").join(name);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut con = rusqlite::Connection::open(dir.join("opencode.db")).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{name}.db"));
+    let mut con = rusqlite::Connection::open(file).map_err(|e| e.to_string())?;
     let until = now - Duration::minutes(2);
     let mut write = || -> rusqlite::Result<usize> {
         let tx = con.transaction()?;
@@ -760,7 +842,7 @@ fn generate_opencode(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> Result<u
         let mut total = 0;
         for ago in (0..DAYS).rev() {
             let light = ago > BUSY_DAYS;
-            if !rnd.chance(if light { 15 } else { 40 }) {
+            if ago != SURE_DAY && !rnd.chance(if light { few } else { many }) {
                 continue;
             }
             let start = (now - Duration::days(ago))
@@ -784,6 +866,140 @@ fn generate_opencode(home: &Path, rnd: &mut Rng, now: DateTime<Utc>) -> Result<u
         Ok(total)
     };
     write().map_err(|e| e.to_string())
+}
+
+/// One session of Pi, or of Command Code, which writes the same with other names.
+fn pi_session(
+    rnd: &mut Rng,
+    pi: bool,
+    sid: &str,
+    (cwd, model): (&str, &str),
+    start: DateTime<Utc>,
+    turns: i64,
+) -> Lines {
+    let mut at = start;
+    let entry = |at, kind: &str, rest: Value| {
+        let mut e = json!({"type": kind, "timestamp": iso(at)});
+        e.as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().cloned().unwrap_or_default());
+        (at, e)
+    };
+    let mut lines = vec![entry(
+        at,
+        "session",
+        json!({"version": 3, "id": sid, "cwd": cwd}),
+    )];
+    if pi {
+        lines.push(entry(
+            at,
+            "session_info",
+            json!({"name": rnd.pick(&OPENCODE_TITLES)}),
+        ));
+        let text = |size: usize| "x".repeat(size);
+        let tool = |(name, size): (&str, usize)| json!({"name": name, "description": text(size)});
+        let skill = |(name, size): (&str, usize)| {
+            let about = text(size);
+            format!("  <skill>\n    <name>{name}</name>\n    <description>{about}</description>\n    <location>/skills/{name}/SKILL.md</location>\n  </skill>\n")
+        };
+        let tools = [
+            ("read", 900),
+            ("bash", 1_100),
+            ("edit", 1_300),
+            ("write", 700),
+            ("mcp__docs__search", 1_500),
+        ];
+        lines.push(entry(
+            at,
+            "message",
+            json!({"message": {"role": "system", "content": "", "toolsAdded": tools.map(tool),
+                "sections": {"preamble": text(2_600), "project_context": text(2_400),
+                    "skills": OTHER_SKILLS.map(skill).concat()}}}),
+        ));
+    }
+    let (mut fresh, mut cached) = (rnd.int(5_000, 9_000), 0);
+    for _ in 0..turns {
+        at += Duration::seconds(rnd.int(20, 150));
+        let prompt = json!({"role": "user", "content": rnd.pick(&PROMPTS)});
+        lines.push(entry(at, "message", json!({"message": prompt})));
+        for _ in 0..rnd.int(1, 4) {
+            at += Duration::seconds(rnd.int(4, 25));
+            let out = rnd.int(150, 1_400);
+            let chars = if rnd.chance(4) {
+                rnd.int(24_000, 40_000)
+            } else {
+                rnd.int(200, 5_000)
+            };
+            let call = format!("call_{}", at.timestamp_millis());
+            let input = json!({"command": rnd.pick(&COMMANDS)});
+            let output = json!([{"type": "text", "text": "x".repeat(chars as usize)}]);
+            let (reply, result) = if pi {
+                (
+                    json!({"message": {"role": "assistant", "model": model,
+                        "content": [{"type": "toolCall", "id": call, "name": "bash", "arguments": input}],
+                        "usage": {"input": fresh, "output": out, "reasoning": out / 3, "cacheRead": cached, "cacheWrite": 0}}}),
+                    json!({"role": "toolResult", "toolCallId": call, "toolName": "bash", "content": output, "isError": false}),
+                )
+            } else {
+                (
+                    json!({"model": model, "message": {"role": "assistant",
+                        "content": [{"type": "tool_use", "id": call, "name": "shell", "input": input}]},
+                        "usage": {"inputTokens": fresh + cached, "outputTokens": out, "cacheReadTokens": cached, "cacheWriteTokens": 0}}),
+                    json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": output}]}),
+                )
+            };
+            lines.push(entry(at, "message", reply));
+            lines.push(entry(
+                at + Duration::seconds(2),
+                "message",
+                json!({"message": result}),
+            ));
+            cached += fresh;
+            fresh = out + chars / 4;
+        }
+    }
+    lines
+}
+
+/// The same year for Pi or Command Code, on a few days. Returns how many sessions.
+fn generate_pi(
+    home: &Path,
+    src: &str,
+    rnd: &mut Rng,
+    now: DateTime<Utc>,
+) -> std::io::Result<usize> {
+    let pi = src == "pi";
+    let root = home.join(if pi {
+        ".pi/agent/sessions"
+    } else {
+        ".commandcode/projects"
+    });
+    let mut total = 0;
+    for ago in (0..DAYS).rev() {
+        let light = ago > BUSY_DAYS;
+        if ago != SURE_DAY && !rnd.chance(if light { 5 } else { 15 }) {
+            continue;
+        }
+        let start = (now - Duration::days(ago))
+            .with_hour(rnd.int(8, 18) as u32)
+            .unwrap_or(now)
+            .min(now - Duration::minutes(rnd.int(60, 240)));
+        let cwd = PROJECTS[rnd.int(0, 2) as usize].0;
+        let (_, model) = rnd.pick(&OPENCODE_MODELS);
+        let turns = if light { rnd.int(2, 6) } else { rnd.int(4, 14) };
+        let sid = rnd.sid();
+        let lines = pi_session(rnd, pi, &sid, (cwd, model), start, turns);
+        let dir = root.join(cwd.replace('/', "-"));
+        fs::create_dir_all(&dir)?;
+        let name = if pi {
+            format!("{}_{sid}.jsonl", start.format("%Y-%m-%dT%H-%M-%S-%3fZ"))
+        } else {
+            format!("{sid}.jsonl")
+        };
+        write_lines(&dir.join(name), &lines, now - Duration::minutes(2))?;
+        total += 1;
+    }
+    Ok(total)
 }
 
 /// The demo's folder. Dropping it deletes it, whatever the way out.
@@ -849,7 +1065,14 @@ fn remove_stale(temp: &Path) {
 
 fn fill(folder: &Folder, now: DateTime<Utc>) -> std::io::Result<usize> {
     let (home, app) = (folder.home(), folder.app());
-    fs::create_dir_all(home.join(".claude"))?;
+    let agents = home.join(".claude").join("agents");
+    fs::create_dir_all(&agents)?;
+    for (name, _) in OWN_AGENTS {
+        fs::write(
+            agents.join(format!("{name}.md")),
+            format!("---\nname: {name}\n---\n"),
+        )?;
+    }
     fs::create_dir_all(&app)?;
     fs::write(app.join("prices.json"), crate::start::PRICES)?;
     fs::write(
@@ -917,8 +1140,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// A fake home on every system. CLAUDE_CONFIG_DIR, CODEX_HOME, OpenCode's and the WSL variables would lead to the real
-/// folders, and the user's own TOKENOMETRO_* must not reach the demo.
+/// A fake home on every system. The agents' own variables and the WSL ones would lead to the real folders, and the
+/// user's own TOKENOMETRO_* must not reach the demo.
 fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_uppercase();
@@ -927,6 +1150,8 @@ fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
             || name == "XDG_DATA_HOME"
             || name == "XDG_CONFIG_HOME"
             || name == "OPENCODE_DB"
+            || name == "KILO_DB"
+            || name.starts_with("PI_CODING_AGENT_")
             || name.starts_with("WSL_")
             || name.starts_with("TOKENOMETRO_")
         {
@@ -1065,7 +1290,7 @@ fn serve_until_stopped(a: &Args, open_browser: fn(&str)) -> Result<(), String> {
             }
             return Err(format!("The demo server stopped ({})", status));
         }
-        if !ready && crate::start::listening(&port) {
+        if !ready && crate::start::answers(&port) {
             ready = true;
             let control = folder.app().join(".control");
             let url = crate::start::dashboard_url(&port, &control.to_string_lossy())?;
@@ -1171,8 +1396,16 @@ fn seed_history(app: &App) -> Result<(), String> {
 /// most of the start.
 fn read_ahead(app: &App) {
     let mut files = Vec::new();
-    for d in app.paths.projects_dirs.iter().chain(&app.paths.codex_dirs) {
-        crate::ingest::walk_jsonl(d, &mut files);
+    let p = &app.paths;
+    for dirs in [
+        &p.projects_dirs,
+        &p.codex_dirs,
+        &p.pi_dirs,
+        &p.commandcode_dirs,
+    ] {
+        for d in dirs {
+            crate::ingest::walk_jsonl(d, &mut files);
+        }
     }
     let size = files.len().div_ceil(8).max(1);
     std::thread::scope(|s| {
@@ -1234,6 +1467,9 @@ mod tests {
             "XDG_DATA_HOME",
             "XDG_CONFIG_HOME",
             "OPENCODE_DB",
+            "KILO_DB",
+            "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
             "WSL_DISTRO_NAME",
             "WSL_INTEROP",
             "TOKENOMETRO_AUTO_APPLY",
