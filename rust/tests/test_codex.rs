@@ -916,20 +916,24 @@ fn a_codex_skill_is_also_known_by_its_folder() {
         )
     };
     let mut main = main_session();
-    main.extend([
+    main.push(list(
+        "Available skills",
         // the description can name another file: its own goes last
-        list(
-            "Available skills",
-            "- pdf-tools: see old/SKILL.md (file: r0/pdf/SKILL.md)",
-        ),
-        read(r"C:\Users\x\.codex\skills\pdf\SKILL.md"),
-        list(
-            "Added or updated skills:",
-            "- team:ship: Send it (file: r0/deploy/SKILL.md)",
-        ),
-        read("/h/skills/deploy/SKILL.md"),
-    ]);
-    rollout(&env, "main", &main);
+        "- pdf-tools: see old/SKILL.md (file: r0/pdf/SKILL.md)\n- pdf-forms: Fill it (file: r1/pdf/SKILL.md)",
+    ));
+    let path = rollout(&env, "main", &main);
+    ingest(&app).unwrap(); // the list is kept until the skill is read, maybe hours later
+    append(
+        &path,
+        &[
+            read(r"C:\Users\x\.codex\skills\pdf\SKILL.md"),
+            list(
+                "Added or updated skills:",
+                "- team:ship: Send it (file: r0/deploy/SKILL.md)",
+            ),
+            read("/h/skills/deploy/SKILL.md"),
+        ],
+    );
     let sub = [
         line(
             0,
@@ -952,6 +956,7 @@ fn a_codex_skill_is_also_known_by_its_folder() {
         json!([
             ["deploy"],
             ["pdf"],
+            ["pdf-forms"],
             ["pdf-tools"],
             ["search"],
             ["team:ship"],

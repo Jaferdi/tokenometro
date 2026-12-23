@@ -56,13 +56,13 @@ fn skill_sizes(text: &str) -> Obj {
     sizes
 }
 
-/// The skills of that list with another name than their folder, which is the last one in the line: folder -> name.
+/// The skills of that list with another name than their folder, which is the last one in the line: name -> folder.
 fn renamed_skills(text: &str) -> Obj {
     let renamed = text.lines().filter_map(|line| {
         let name = skill_name(line)?;
         let folder = &skill_file_re().captures_iter(line).last()?[1];
         let same = name.rsplit(':').next() == Some(folder);
-        (!same).then(|| (folder.to_string(), json!(name)))
+        (!same).then(|| (name.to_string(), json!(folder)))
     });
     renamed.collect()
 }
@@ -408,9 +408,11 @@ fn response_item(
                 ],
             )?;
             for m in skill_file_re().captures_iter(&arg.to_string()) {
-                let name = st.get("skills").and_then(|x| x.get(&m[1]));
                 mark_used(con, "codex", "skills", Some(&m[1]))?;
-                mark_used(con, "codex", "skills", name.and_then(Value::as_str))?;
+                let renamed = st.get("skills").and_then(Value::as_object);
+                for (name, _) in renamed.into_iter().flatten().filter(|x| x.1 == &m[1]) {
+                    mark_used(con, "codex", "skills", Some(name))?;
+                }
             }
             if let Value::Array(calls) = st.entry("calls").or_insert_with(|| json!([])) {
                 calls.push(id.clone());
