@@ -1220,7 +1220,11 @@ fn each_plan_only_counts_its_own_agent() {
     ingest(&app).unwrap();
     let alone = by_src(&app, 30, ALL)["plan"].clone();
     let limits = json!({"primary": window(50.0, 300, 100)});
-    rollout(&env, "main", &open_session(&[reading(1, limits)]));
+    rollout(
+        &env,
+        "main",
+        &open_session(&[spent(5, "resp_2"), reading(1, limits)]),
+    );
     ingest(&app).unwrap();
     let r = by_src(&app, 30, ALL);
     for key in ["cost", "tokens", "cap", "cap_n", "left", "pct"] {
