@@ -6,7 +6,8 @@ use crate::db::{self, f, s, SqlArg};
 use crate::ingest::{known_agent_meta, maybe_ingest, walk_files};
 use crate::paths::{self, tenv, Paths};
 use crate::prices::{
-    cost_expr_for, cost_terms_for, load_prices, price_of, py_float, qualify, unpriced_indices,
+    cost_expr_for, cost_terms_for, guessed_indices, load_prices, price_of, py_float, qualify,
+    unpriced_indices,
 };
 use crate::pyfmt::*;
 use crate::recs::{self, Rec};
@@ -812,7 +813,7 @@ pub fn fixed_cost(
         "SELECT session, MIN(MIN(inp+cw5+cw1h+cr), MAX({med}, ({known})/{cpt:?})) base, (SELECT f.model FROM msgs f WHERE f.session = msgs.session AND f.sidechain=0 ORDER BY f.ts LIMIT 1) model FROM msgs WHERE {in_period} GROUP BY session"
     );
     let first = format!(
-        "SELECT * FROM (SELECT id, session, day, client, src, model, inp, cw5, cw1h, cr, \
+        "SELECT * FROM (SELECT id, session, day, client, src, model, inp, out, cw5, cw1h, cr, usd, \
          ROW_NUMBER() OVER (PARTITION BY session ORDER BY ts, rowid) n FROM msgs WHERE {in_period}) WHERE n=1"
     );
     // every reply after the first one reads the base from the cache
@@ -824,7 +825,8 @@ pub fn fixed_cost(
         con,
         &format!(
             "SELECT msgs.session, SUM({reread}) c, COUNT(*) n FROM msgs \
-             JOIN ({base}) b ON b.session=msgs.session JOIN ({first}) f ON f.session=msgs.session \
+             JOIN ({base}) b ON b.session=msgs.session \
+             JOIN (SELECT id, session FROM ({first})) f ON f.session=msgs.session \
              WHERE msgs.sidechain=0 AND msgs.id<>f.id AND {} GROUP BY msgs.session",
             w.replace("day", "msgs.day")
                 .replace("client", "msgs.client")
@@ -837,7 +839,7 @@ pub fn fixed_cost(
     let written = "MIN(b.base, f.cw5+f.cw1h)";
     let read = format!("MIN(b.base-{written}, f.cr)");
     let parts_of_first = format!(
-        "SELECT f.session, f.day, f.client, f.src, f.model, {written}*1.0*f.cw5/MAX(f.cw5+f.cw1h,1) w5, \
+        "SELECT f.*, {written}*1.0*f.cw5/MAX(f.cw5+f.cw1h,1) w5, \
          {written}*1.0*f.cw1h/MAX(f.cw5+f.cw1h,1) w1, {read} rd, b.base-{written}-{read} plain \
          FROM ({first}) f JOIN ({base}) b ON b.session=f.session"
     );
@@ -3003,7 +3005,7 @@ pub fn data_by(
     let models = db::q(
         &con,
         &format!(
-            "SELECT model, COUNT(*) turns, SUM({}) tokens, SUM({}) cost, SUM(think) think, SUM(out) out, MIN(src) src FROM msgs WHERE {} GROUP BY model ORDER BY cost DESC",
+            "SELECT model, COUNT(*) turns, SUM({}) tokens, SUM({}) cost, SUM(think) think, SUM(out) out, MIN(src) src, SUM(usd IS NULL) guessed FROM msgs WHERE {} GROUP BY model ORDER BY cost DESC",
             tot_expr, c_expr, w
         ),
         &a,
@@ -3497,9 +3499,9 @@ pub fn data_by(
     res.insert("plan".to_string(), Value::Object(plan));
     let model_objs: Vec<Obj> = models.clone();
     let unp_idx = unpriced_indices(&model_objs, &prices);
-    let unpriced_rows: Vec<Value> = unp_idx
-        .iter()
-        .map(|i| Value::Object(models[*i].clone()))
+    let unpriced_rows: Vec<Value> = guessed_indices(&model_objs, &prices)
+        .into_iter()
+        .map(|i| Value::Object(models[i].clone()))
         .collect();
     res.insert("unpriced".to_string(), Value::Array(unpriced_rows));
     let src_keys: Vec<String> = match prices.get("_sources") {

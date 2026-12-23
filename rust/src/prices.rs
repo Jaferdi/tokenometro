@@ -353,6 +353,7 @@ pub fn cost_terms(prices: &Obj) -> Vec<(String, String)> {
     cost_terms_for(prices, &[])
 }
 
+/// A model without a price here costs what its agent wrote down (`usd`), if it did.
 pub fn cost_terms_for(prices: &Obj, known: &[String]) -> Vec<(String, String)> {
     let lookup = price_of(prices);
     let PriceLookup { models, default } = price_of(prices);
@@ -369,6 +370,20 @@ pub fn cost_terms_for(prices: &Obj, known: &[String]) -> Vec<(String, String)> {
     };
     let fields: [(&str, &dyn Fn(&Obj) -> String); 4] =
         [("inp", &inp), ("out", &out), ("cr", &cr), ("cw", &cw)];
+    // price first: "out*" and the like are replaced in a term to cost only a part of it
+    let whole = [
+        ("inp", "input"),
+        ("out", "output"),
+        ("cr", "cache_read"),
+        ("cw5", "cache_write_5m"),
+        ("cw1h", "cache_write_1h"),
+    ]
+    .map(|(column, field)| format!("{}*{column}", price_field(&default, field)))
+    .join("+");
+    // the recorded cost is a single figure, shared out among the token types as the default price does
+    let unknown = |v: String| {
+        format!("CASE WHEN usd IS NULL THEN {v} ELSE {v}*usd*1e6/MAX({whole},1e-9) END")
+    };
     let mut terms = Vec::new();
     for (k, func) in fields {
         let whens = models
@@ -378,14 +393,15 @@ pub fn cost_terms_for(prices: &Obj, known: &[String]) -> Vec<(String, String)> {
             .join(" ");
         // SQLite rejects a CASE without any WHEN
         let value = if models.is_empty() {
-            func(&default)
+            unknown(func(&default))
         } else {
-            format!("CASE {} ELSE {} END", whens, func(&default))
+            format!("CASE {} ELSE {} END", whens, unknown(func(&default)))
         };
         let mut same: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for m in known {
             let quoted = format!("'{}'", m.replace('\'', "''"));
-            same.entry(func(lookup.get(m))).or_default().push(quoted);
+            let cost = lookup.find(m).map_or_else(|| unknown(func(&default)), func);
+            same.entry(cost).or_default().push(quoted);
         }
         let value = if same.is_empty() {
             value
@@ -432,13 +448,15 @@ pub struct PriceLookup {
 }
 
 impl PriceLookup {
+    fn find(&self, model: &str) -> Option<&Obj> {
+        self.models
+            .iter()
+            .find(|(m, _)| model_matches(model, m))
+            .map(|(_, p)| p)
+    }
+
     pub fn get(&self, model: &str) -> &Obj {
-        for (m, p) in &self.models {
-            if model_matches(model, m) {
-                return p;
-            }
-        }
-        &self.default
+        self.find(model).unwrap_or(&self.default)
     }
 }
 
@@ -504,6 +522,13 @@ pub fn unpriced_indices(models: &[Obj], prices: &Obj) -> Vec<usize> {
             out.push(idx);
         }
     }
+    out
+}
+
+/// Of those, the ones really valued at _default: `guessed` counts the requests that came without a cost.
+pub fn guessed_indices(models: &[Obj], prices: &Obj) -> Vec<usize> {
+    let mut out = unpriced_indices(models, prices);
+    out.retain(|i| models[*i].get("guessed").and_then(Value::as_i64) != Some(0));
     out
 }
 

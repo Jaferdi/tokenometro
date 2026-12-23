@@ -347,6 +347,13 @@ fn migrate(con: &Connection) -> Result<(), String> {
         con.execute("ALTER TABLE plan_hist ADD COLUMN start TEXT", [])
             .map_err(err_str)?;
     }
+    if !table_columns(con, "msgs")?.iter().any(|c| c == "usd") {
+        // the cost the agent itself wrote down. OpenCode always had it: its databases are read again
+        con.execute_batch(
+            "ALTER TABLE msgs ADD COLUMN usd REAL; DELETE FROM codex_files WHERE state LIKE '%\"sig\"%'",
+        )
+        .map_err(err_str)?;
+    }
     remask(con)?;
     Ok(())
 }

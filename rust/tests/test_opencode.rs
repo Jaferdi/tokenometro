@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use support::*;
 use tokenometro::config::{App, Ctx, ALL};
 use tokenometro::data::{data_by, year_by, year_card};
+use tokenometro::db;
 use tokenometro::ingest::ingest;
 use tokenometro::prices::{cost_expr, load_prices};
 use tokenometro::pyfmt::Obj;
@@ -284,6 +285,71 @@ fn cost_counts_reasoning_as_output() {
     let cost = rows(&app, &sql)[0][0].as_f64().unwrap();
     let expected = (900.0 * 2.0 + 50.0 * 2.5 + 2100.0 * 0.2 + 150.0 * 10.0) / 1e6;
     assert!((cost - expected).abs() < 1e-7, "{} {}", cost, expected);
+}
+
+/// One reply per model, with 1000 input tokens and the cost OpenCode wrote down.
+fn costs(env: &Env, of: &[(&str, Value)]) {
+    let oc = Oc::new(env);
+    oc.tables(V2);
+    oc.session(MAIN, 0, None, "");
+    for (i, (model, cost)) in of.iter().enumerate() {
+        let i = i as i64;
+        let mut data = assistant(i, tokens(1000, 0, 0, 0, 0), json!([]), model);
+        data["cost"] = cost.clone();
+        oc.msg(&format!("msg_{i}"), MAIN, i, "assistant", data);
+    }
+}
+
+#[test]
+fn a_model_without_a_price_costs_what_opencode_says() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    costs(
+        &env,
+        &[
+            ("acme-9", json!(0.5)),
+            ("acme-9-free", json!(0)),
+            // with a subscription it is zero too
+            ("acme-plan", json!(0)),
+            ("claude-opus-5", json!(77)),
+        ],
+    );
+    ingest(&app).unwrap();
+    let r = by_src(&app, 7, "opencode");
+    let cost = |m: &str| {
+        let of = r["models"].as_array().unwrap();
+        of.iter().find(|x| x["model"] == m).unwrap()["cost"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(cost("acme-9"), 0.5);
+    assert_eq!(cost("acme-9-free"), 0.0);
+    assert!(cost("acme-plan") > 0.0);
+    assert!(cost("claude-opus-5") < 1.0);
+    let unpriced = r["unpriced"].as_array().unwrap();
+    assert_eq!(unpriced.len(), 1);
+    assert_eq!(unpriced[0]["model"], "acme-plan");
+}
+
+#[test]
+fn sessions_read_before_the_cost_was_kept_get_it() {
+    let _g = lock();
+    let env = Env::new();
+    costs(&env, &[("acme-9", json!(0.5))]);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let con = db::connect(&app).unwrap();
+    con.execute_batch("ALTER TABLE msgs DROP COLUMN usd")
+        .unwrap();
+    drop(con);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT inp, usd FROM msgs"),
+        json!([[1000, 0.5]])
+    );
+    assert_eq!(ingest(&app).unwrap(), 0);
 }
 
 #[test]

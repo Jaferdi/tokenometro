@@ -157,6 +157,8 @@ pub(crate) struct Usage {
     pub cr: i64,
     pub out: i64,
     pub think: i64,
+    /// What the agent says it cost.
+    pub usd: Option<f64>,
 }
 
 impl Usage {
@@ -220,10 +222,12 @@ impl Msg {
                 .replace_all(&model, "${1}-${2}")
                 .into_owned();
         }
+        // a row from before `usd` existed gets it when its database is read again
         db::exec(
             con,
-            "INSERT OR IGNORE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent, inp, cw5, \
-             cw1h, cr, out, think, web, branch, miss, src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?)",
+            "INSERT INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent, inp, cw5, cw1h, cr, \
+             out, think, web, branch, miss, src, usd) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?) \
+             ON CONFLICT(id) DO UPDATE SET usd=excluded.usd",
             &[
                 db::s(&self.id),
                 db::s(&self.ts),
@@ -242,6 +246,7 @@ impl Msg {
                 db::i(u.out),
                 db::i(u.think),
                 db::s(self.src),
+                u.usd.map_or(SqlArg::Null, db::f),
             ],
         )?;
         Ok(true)
@@ -326,6 +331,11 @@ fn tokens(con: &Connection, m: &Msg, data: &Obj, model: Option<&str>) -> Result<
     let cache = dict(&t, "cache");
     let model = model.unwrap_or("?");
     let think = num(&t, "reasoning");
+    // with a subscription the cost is zero too: that only says "free" of a model with that name
+    let free = [":free", "-free", "/free"]
+        .iter()
+        .any(|x| model.ends_with(x));
+    let cost = data.get("cost").and_then(Value::as_f64);
     m.request(
         con,
         model,
@@ -335,6 +345,7 @@ fn tokens(con: &Connection, m: &Msg, data: &Obj, model: Option<&str>) -> Result<
             cr: num(&cache, "read"),
             out: num(&t, "output") + think,
             think,
+            usd: cost.filter(|c| *c > 0.0 || free),
             ..Usage::default()
         },
     )
