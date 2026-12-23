@@ -681,7 +681,8 @@ async function load(auto){const d=$('days').value,c=$('client').value,my=++SEQ;l
  const openK=new Set([...document.querySelectorAll('#recs details[open],#recs_more details[open],#saved details[open]')].map(d=>d.dataset.k));
  
  const fm=v=>v==null?'-':(Math.round(v*10)/10).toLocaleString(LOC());
- $('src').hidden=r.src=='all'&&(r.sources||[]).length<2;
+ const has=(r.sources||[]).map(x=>x.src);$('src').hidden=r.src=='all'&&has.length<2;
+ if(r.src=='all')for(const o of $('src').options)o.hidden=o.disabled=o.value!='all'&&!has.includes(o.value);
  RECS=r.recs;const FILE=(r.recs_file||'').replace(/^\/home\/[^/]+/,'~');
  const SH=r.recs.filter(x=>x.stage!='study'&&x.stage!='dismissed'),ST=r.recs.filter(x=>x.stage=='study'),DM=r.recs.filter(x=>x.stage=='dismissed');
  const npend=SH.filter(x=>x.status=='todo'||x.status=='warn').length;$('nav_recs_n').textContent=npend;$('nav_recs_n').hidden=!npend;
