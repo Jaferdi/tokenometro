@@ -191,7 +191,8 @@ pub fn _bench_rows(
     let day_date = parse_date(&day)?;
     let after: Vec<(&str, f64)> = rows
         .iter()
-        .filter(|(d, _, _)| d.as_str() >= day.as_str())
+        // a snapshot of that day where the card is still pending was taken before the change
+        .filter(|(d, st, _)| d.as_str() > day.as_str() || (*d == day && st != "todo"))
         .filter_map(|(d, _, imp)| Some((d.as_str(), (*imp)?)))
         .collect();
     let last = after.last()?.0.to_string();
@@ -1660,6 +1661,10 @@ pub fn reread_rec(
     Ok(Some(rec))
 }
 
+fn long_cache(rows: &[ChainRow]) -> bool {
+    rows.iter().map(|r| r.cw1h).sum::<f64>() > rows.iter().map(|r| r.cw5).sum::<f64>()
+}
+
 /// Which cache duration pays off, measured on the user's own pauses.
 pub fn ttl_rec(
     con: &rusqlite::Connection,
@@ -1681,27 +1686,44 @@ pub fn ttl_rec(
     }
     let done_rows = db::q(
         con,
-        "SELECT id, day FROM applied WHERE id IN ('ttl-1h', 'ttl-5m')",
+        "SELECT id, at, day FROM applied WHERE id IN ('ttl-1h', 'ttl-5m')",
         &[],
     )?;
     let done: HashMap<String, Option<String>> = done_rows
         .iter()
         .map(|r| (str_of(r, "id"), opt_str(r, "day")))
         .collect();
-    // after applying, only what happened since says whether the setting works
-    let changed = |id: &str, day: &str| {
-        done.get(id)
-            .and_then(Option::as_deref)
-            .is_some_and(|d| day < d)
-    };
+    // one row at most: applying one of the two closes the other
+    let since = done_rows.first().and_then(|r| local(r.get("at")?));
+    let mut replied_since = false;
     let mut one = Acc::default();
     let mut five = Acc::default();
     // the longer cache is wasted most where there are no pauses: every session that paid it counts
     let mut paid_long = Acc::default();
+    let mut parts: Vec<&[ChainRow]> = Vec::new();
     for (_, rows) in chain {
-        let h1 = rows.iter().map(|r| r.cw1h).sum::<f64>() > rows.iter().map(|r| r.cw5).sum::<f64>();
-        let applied_as = if h1 { "ttl-5m" } else { "ttl-1h" };
-        for r in rows.iter().filter(|r| !changed(applied_as, &r.day)) {
+        // the setting reaches open sessions too, so what each one wrote before and after is judged apart
+        let cut = since.map_or(rows.len(), |at| {
+            rows.partition_point(|r| r.t.is_none_or(|t| t < at))
+        });
+        let (before, after) = rows.split_at(cut);
+        // the first reply after the change may have been asked for before it
+        let after = after.get(before.len().min(1)..).unwrap_or_default();
+        replied_since |= !after.is_empty();
+        // after applying, only what happened since says whether the setting works
+        let applied_as = if long_cache(before) {
+            "ttl-5m"
+        } else {
+            "ttl-1h"
+        };
+        if !done.contains_key(applied_as) {
+            parts.push(before);
+        }
+        parts.push(after);
+    }
+    for rows in parts {
+        let h1 = long_cache(rows);
+        for r in rows {
             let p = lookup.get(&r.model);
             let extra = r.cw * (price_f(p, "cache_write_1h") - price_f(p, "cache_write_5m")) / 1e6;
             if h1 {
@@ -1719,7 +1741,7 @@ pub fn ttl_rec(
                 continue;
             };
             let dt = total_seconds(rt, pt);
-            if !(dt > 300.0 && dt <= 3600.0) || changed(applied_as, &r.day) {
+            if !(dt > 300.0 && dt <= 3600.0) {
                 continue;
             }
             let p = lookup.get(&r.model);
@@ -1756,7 +1778,7 @@ pub fn ttl_rec(
     if to5 == 0.0 && to1 == 0.0 && done.is_empty() {
         return Ok(None);
     }
-    let rid = if if to5 != 0.0 || to1 != 0.0 {
+    let advice = if if to5 != 0.0 || to1 != 0.0 {
         to5 >= to1
     } else {
         done.contains_key("ttl-5m")
@@ -1765,18 +1787,29 @@ pub fn ttl_rec(
     } else {
         "ttl-1h"
     };
-    let save = if rid == "ttl-5m" { to5 } else { to1 };
-    let d = if rid == "ttl-5m" { &paid_long } else { &five };
+    let save = if advice == "ttl-5m" { to5 } else { to1 };
+    let d = if advice == "ttl-5m" {
+        &paid_long
+    } else {
+        &five
+    };
+    // a pause or two prove nothing: for a week the applied card stays, instead of giving way to the opposite one
+    let today = timeutil::today_local();
+    let on_trial = done_rows.first().filter(|r| {
+        parse_date(&str_of(r, "day"))
+            .is_some_and(|day| timeutil::days_between(today, day) < BENCH_DAYS)
+    });
+    let rid = &on_trial.map_or(advice.to_string(), |r| str_of(r, "id"));
     let applied_day = done.get(rid).cloned().flatten().filter(|x| !x.is_empty());
     let status = if applied_day.is_none() {
         "todo"
-    } else if save != 0.0 {
+    } else if save != 0.0 || !replied_since {
         "warn"
     } else {
         "ok"
     };
     let es = ctx.is_es(app);
-    let (mut evidence, action) = if rid == "ttl-5m" {
+    let (mut evidence, action) = if advice == "ttl-5m" {
         let ev = ctx.trf(app,
             format!("Your sessions use the 1-hour cache: writing it cost {} more than a 5-minute one, and it only saved {} across {} pause(s) of 5 to 60 minutes. Net: {} lost.", ctx.money(app, one.extra, 1), ctx.money(app, one.kept, 1), one.pauses, ctx.money(app, save, 1)),
             format!("Tus sesiones usan la caché de 1 hora: escribirla costó {} más que la de 5 minutos, y solo ahorró {} en {} pausa(s) de 5 a 60 minutos. Neto: {} perdidos.", ctx.money(app, one.extra, 1), ctx.money(app, one.kept, 1), one.pauses, ctx.money(app, save, 1)));
@@ -1801,14 +1834,28 @@ pub fn ttl_rec(
         );
         evidence = prefix
             + if save != 0.0 {
-                evidence.push_str(ctx.tr(
-                    app,
-                    " The other duration keeps being written, so the setting is not taking effect.",
-                    " Se sigue escribiendo la otra duración, así que el ajuste no está surtiendo efecto.",
-                ));
+                evidence.push_str(if rid == advice {
+                    ctx.tr(
+                        app,
+                        " The other duration keeps being written, so the setting is not taking effect.",
+                        " Se sigue escribiendo la otra duración, así que el ajuste no está surtiendo efecto.",
+                    )
+                } else {
+                    ctx.tr(
+                        app,
+                        " The setting is working, but with less than a week of data it is too soon to change it back.",
+                        " El ajuste funciona, pero con menos de una semana de datos es pronto para cambiarlo.",
+                    )
+                });
                 &evidence
-            } else {
+            } else if replied_since {
                 ctx.tr(app, "The sessions in this period no longer lose money on the cache duration.", "Las sesiones de este periodo ya no pierden dinero por la duración de la caché.")
+            } else {
+                ctx.tr(
+                    app,
+                    "No replies since then in this period to check it with.",
+                    "Desde entonces no hay respuestas en este periodo para comprobarlo.",
+                )
             };
     }
     let sample = if applied_day.is_none() {
