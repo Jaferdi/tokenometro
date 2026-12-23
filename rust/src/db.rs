@@ -354,6 +354,21 @@ fn migrate(con: &Connection) -> Result<(), String> {
         )
         .map_err(err_str)?;
     }
+    // the limits of the plan of Codex are in sessions that were already read
+    let limits: bool = con
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='i_plan_hist_kind'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err_str)?;
+    if !limits {
+        con.execute_batch(
+            "CREATE INDEX i_plan_hist_kind ON plan_hist(kind, at);
+             UPDATE files SET offset=0 WHERE path LIKE '%rollout-%.jsonl'",
+        )
+        .map_err(err_str)?;
+    }
     remask(con)?;
     Ok(())
 }
