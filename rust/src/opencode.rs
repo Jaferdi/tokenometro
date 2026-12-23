@@ -6,7 +6,7 @@ use crate::config::{client_of, App};
 use crate::db::{self, SqlArg};
 use crate::ingest::input_head;
 use crate::paths::join;
-use crate::pyfmt::{clen, dumps_ascii, Obj};
+use crate::pyfmt::{clen, dumps_ascii, take_chars, Obj};
 use crate::timeutil::local;
 use regex::Regex;
 use rusqlite::types::ValueRef;
@@ -487,12 +487,14 @@ fn sessions(
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut rest = Vec::new();
     while let Some(r) = found.next().map_err(db::err_str)? {
-        // the tasks Kilo Code brings from its old extension come without tokens: their prompts alone would mislead
-        let Some(id) = text(r, 0).filter(|id| !id.starts_with("ses_migrated_")) else {
+        let Some(id) = text(r, 0) else {
             continue;
         };
         let parent = text(r, 1).filter(|p| !p.is_empty());
-        if let (Some(title), None) = (text(r, 3).filter(|t| !t.is_empty()), &parent) {
+        // a task from Kilo Code's old extension has its whole first prompt as the title
+        let title = text(r, 3).unwrap_or_default();
+        let title = take_chars(title.trim().lines().next().unwrap_or(""), 100);
+        if !title.is_empty() && parent.is_none() {
             db::exec(
                 con,
                 "INSERT OR REPLACE INTO titles VALUES(?,?)",
@@ -572,6 +574,10 @@ fn read(
         let created = int(r, 4).unwrap_or(0);
         new_last = new_last.max(int(r, 0).unwrap_or(0));
         new_mark = new_mark.max(int(r, 5).unwrap_or(0));
+        // what Kilo Code brings from its old extension comes without tokens: the prompts alone would mislead
+        if mid.starts_with("msg_migrated_") {
+            return Ok(mid);
+        }
         let Some(s) = text(r, 2).and_then(|sid| info.get(&sid)) else {
             return Ok(mid);
         };

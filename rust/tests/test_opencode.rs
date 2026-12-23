@@ -154,16 +154,20 @@ impl Oc {
     }
 
     fn add_v1(&self, id: &str, s: i64, data: Value, parts: &[Value]) {
+        self.add_v1_to(MAIN, id, s, data, parts);
+    }
+
+    fn add_v1_to(&self, sid: &str, id: &str, s: i64, data: Value, parts: &[Value]) {
         let con = self.con();
         con.execute(
             "INSERT INTO message VALUES(?1,?2,?3,?3,?4)",
-            params![id, MAIN, ms(s), data.to_string()],
+            params![id, sid, ms(s), data.to_string()],
         )
         .unwrap();
         for (i, p) in parts.iter().enumerate() {
             con.execute(
                 "INSERT INTO part VALUES(?1,?2,?3,?4,?4,?5)",
-                params![format!("{}_{}", id, i), id, MAIN, ms(s), p.to_string()],
+                params![format!("{}_{}", id, i), id, sid, ms(s), p.to_string()],
             )
             .unwrap();
         }
@@ -779,30 +783,7 @@ fn kilo_code_has_its_own_databases_filter_and_cards() {
     let _g = lock();
     let env = Env::new();
     let app = App::new();
-    let kilo = Oc::kilo(&env, "kilo.db").with_version_1();
-    // what its new version brings from the old extension: the text, without the tokens
-    let imported = "ses_migrated_1";
-    let con = kilo.con();
-    con.execute(
-        "INSERT INTO session VALUES(?,NULL,'/work/shop','Old task',?)",
-        params![imported, ms(0)],
-    )
-    .unwrap();
-    con.execute(
-        "INSERT INTO message VALUES('msg_migrated_1',?1,?2,?2,?3)",
-        params![imported, ms(1), json!({"role": "user"}).to_string()],
-    )
-    .unwrap();
-    con.execute(
-        "INSERT INTO part VALUES('p','msg_migrated_1',?1,?2,?2,?3)",
-        params![
-            imported,
-            ms(1),
-            json!({"type": "text", "text": "old"}).to_string()
-        ],
-    )
-    .unwrap();
-    drop(con);
+    Oc::kilo(&env, "kilo.db").with_version_1();
     let other = Oc::new(&env);
     other.tables(V2);
     other.session("ses_other", 0, None, "");
@@ -829,6 +810,62 @@ fn kilo_code_has_its_own_databases_filter_and_cards() {
         assert!(c["id"].as_str().unwrap().starts_with("kilo-"));
         assert!(!c.to_string().to_lowercase().contains("opencode"), "{c}");
     }
+}
+
+#[test]
+fn kilo_code_counts_what_is_added_to_a_task_of_its_old_extension() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let kilo = Oc::kilo(&env, "kilo.db");
+    kilo.tables(V1);
+    // it brings the text without the tokens, with the whole first prompt as the title
+    let task = "ses_migrated_1";
+    kilo.con()
+        .execute(
+            "INSERT INTO session VALUES(?,NULL,'/work/shop',?,?)",
+            params![task, format!("Old task\n{}", "x".repeat(500)), ms(0)],
+        )
+        .unwrap();
+    let user = |text: &str| {
+        (
+            json!({"role": "user"}),
+            [json!({"type": "text", "text": text})],
+        )
+    };
+    let reply = |tok: Value| json!({"role": "assistant", "modelID": "gpt-9", "tokens": tok});
+    let call = json!({"type": "tool", "callID": "call_1", "tool": "bash",
+        "state": {"status": "completed", "input": {"command": "ls"}, "output": "a b"}});
+    let (data, parts) = user("old");
+    kilo.add_v1_to(task, "msg_migrated_1", 1, data, &parts);
+    kilo.add_v1_to(
+        task,
+        "msg_migrated_2",
+        2,
+        reply(tokens(0, 0, 0, 0, 0)),
+        &[call],
+    );
+    ingest(&app).unwrap();
+    for table in ["msgs", "prompts", "tools"] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        assert_eq!(rows(&app, &sql), json!([[0]]), "{table}");
+    }
+    let (data, parts) = user("carry on");
+    kilo.add_v1_to(task, "msg_1", 3, data, &parts);
+    kilo.add_v1_to(task, "msg_2", 4, reply(tokens(400, 30, 0, 600, 0)), &[]);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, session, inp, src FROM msgs"),
+        json!([["msg_2", task, 400, "kilo"]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT chars FROM prompts"),
+        json!([["carry on".len()]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT title FROM titles"),
+        json!([["Old task"]])
+    );
 }
 
 #[test]
