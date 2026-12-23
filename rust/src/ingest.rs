@@ -204,7 +204,7 @@ pub fn py_count(hay: &str, needle: &str) -> usize {
 }
 
 /// The part of the fixed cost a tool belongs to: its MCP server, or the built-in ones.
-fn part_of(tool: &str) -> String {
+pub(crate) fn part_of(tool: &str) -> String {
     if tool.starts_with("mcp__") && py_count(tool, "__") >= 2 {
         format!("mcp:{}", tool.split("__").nth(1).unwrap_or(""))
     } else {

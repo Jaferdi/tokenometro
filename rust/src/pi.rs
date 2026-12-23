@@ -1,15 +1,17 @@
 //! Pi and Command Code: reading their sessions (`~/.pi/agent/sessions`, `~/.commandcode/projects`) into the same tables
 //! as Claude Code, with src='pi' or 'commandcode'. Command Code writes Pi's format with some names of its own.
 
-use crate::codex::{read_file, text_of};
+use crate::codex::{read_file, skill_file_re, text_of};
 use crate::config::App;
 use crate::db;
-use crate::ingest::{parse_record, HErr};
+use crate::ingest::{add_to, keep_startup, mark_used, parse_record, part_of, HErr};
 use crate::opencode::{dict, flag, num, str_in, Msg, Usage};
 use crate::pyfmt::{clen, Obj};
+use regex::Regex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Command Code keeps other files next to each session.
 pub(crate) fn is_session(path: &str) -> bool {
@@ -58,7 +60,94 @@ fn result(
     }
 }
 
-/// One entry of a session. `st` carries what earlier ones said: session, folder, model and calls without a result.
+/// Each skill in the list Pi gives the model: its name and its file.
+fn skill_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^ *<skill>\s*<name>([^<]*)</name>\s*<description>[^<]*</description>\s*<location>([^<]*)</location>\s*</skill>\n?",
+        )
+        .unwrap()
+    })
+}
+
+/// What a session carries before the conversation comes in its first message: the prompt by sections and the tools.
+fn startup(
+    con: &Connection,
+    src: &str,
+    session: &str,
+    ts: &str,
+    message: &Obj,
+    st: &mut Obj,
+) -> Result<(), String> {
+    let mut tools = Obj::new();
+    let added = message.get("toolsAdded").and_then(Value::as_array);
+    for tool in added.into_iter().flatten() {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        add_to(&mut tools, part_of(name), clen(&tool.to_string()) as i64);
+    }
+    db::exec(
+        con,
+        "INSERT OR IGNORE INTO shapes(session, ts, system_chars, tools_chars, deferred, parts) SELECT ?1,?2,0,?3,0,?4 \
+         WHERE NOT EXISTS (SELECT 1 FROM msgs WHERE session=?1 AND sidechain=0 AND ts<?2)",
+        &[
+            db::s(session),
+            db::s(ts),
+            db::i(tools.values().filter_map(Value::as_i64).sum()),
+            db::s(&Value::Object(tools).to_string()),
+        ],
+    )?;
+
+    let mut kinds = Obj::new();
+    let whole = clen(&text_of(message.get("content"))) as i64;
+    add_to(&mut kinds, "system".into(), whole);
+    let sections = dict(message, "sections");
+    for (section, text) in sections.iter() {
+        let kind = match section.as_str() {
+            "skills" => "skills",
+            "project_context" => "project_md",
+            _ => "system",
+        };
+        let size = clen(text.as_str().unwrap_or("")) as i64;
+        add_to(&mut kinds, kind.into(), size);
+    }
+    let mut skills = Obj::new();
+    // a later change only brings the sections that change
+    if let Some(list) = str_in(&sections, "skills") {
+        let mut renamed = Obj::new();
+        for m in skill_re().captures_iter(list) {
+            add_to(&mut skills, m[1].to_string(), clen(&m[0]) as i64);
+            let file = m[2].replace('\\', "/");
+            let end = file.rmatch_indices('/').nth(1).map_or(0, |(i, _)| i);
+            if file[end..] != format!("/{}/SKILL.md", &m[1]) {
+                renamed.insert(file[end..].to_string(), json!(m[1]));
+            }
+        }
+        st.insert("skills".into(), Value::Object(renamed));
+    }
+    for (kind, chars) in kinds {
+        let names = (kind == "skills").then(|| std::mem::take(&mut skills));
+        let (session, ts) = (db::s(session), db::s(ts));
+        let chars = chars.as_i64().unwrap_or(0);
+        keep_startup(con, src, session, ts, &kind, chars, names)?;
+    }
+    Ok(())
+}
+
+/// A skill is used by reading its file. `renamed`: the ones that do not have the name of their folder.
+fn skills_read(con: &Connection, src: &str, input: &Value, renamed: &Obj) -> Result<(), String> {
+    let text = input.to_string().replace(r"\\", "/");
+    for m in skill_file_re().captures_iter(&text) {
+        mark_used(con, src, "skills", Some(&m[1]))?;
+    }
+    for (_, name) in renamed.iter().filter(|(file, _)| text.contains(*file)) {
+        mark_used(con, src, "skills", name.as_str())?;
+    }
+    Ok(())
+}
+
+/// One entry of a session. `st` carries what earlier ones said: session, folder, model, calls without a result and
+/// skills with another name.
 fn handle(
     con: &Connection,
     app: &App,
@@ -130,6 +219,7 @@ fn handle(
     };
 
     match str_in(&message, "role").unwrap_or(kind) {
+        "system" if src == "pi" => startup(con, src, &session, ts, &message, st)?,
         "user" => {
             let results = parts(&["tool_result"]);
             for r in &results {
@@ -144,6 +234,10 @@ fn handle(
                 )?;
             }
             let text = text_of(content);
+            // what `/skill:name` becomes
+            let skill = text.strip_prefix("<skill name=\"");
+            let skill = skill.and_then(|x| x.split_once('"')).map(|x| x.0);
+            mark_used(con, src, "skills", skill)?;
             let chars = clen(&text);
             if results.is_empty() && chars > 0 {
                 m.id = own(&chars.to_string());
@@ -160,6 +254,7 @@ fn handle(
                 let input = input.unwrap_or(&Value::Null);
                 let name = str_in(p, "name").unwrap_or("?");
                 m.call(con, &own(call), name, input)?;
+                skills_read(con, src, input, &dict(st, "skills"))?;
                 if let Value::Object(calls) = st.entry("calls").or_insert_with(|| json!({})) {
                     calls.insert(call.to_string(), json!(own(call)));
                 }

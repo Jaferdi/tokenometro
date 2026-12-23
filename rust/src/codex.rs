@@ -27,7 +27,7 @@ fn wanted_re() -> &'static BytesRegex {
 }
 
 /// A skill is used by reading its SKILL.md, before any of its scripts: its folder has its name.
-fn skill_file_re() -> &'static Regex {
+pub(crate) fn skill_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"([^\\/"'\s]+)[\\/]+SKILL\.md\b"#).unwrap())
 }

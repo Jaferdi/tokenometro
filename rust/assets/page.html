@@ -411,7 +411,7 @@ const asButton=cell=>{const b=document.createElement('button');b.type='button';b
 function fixed(el,f,several){if(!f.sessions){el.innerHTML='<p class="empty">'+t('fx_none')+'</p>';return}
  const max=Math.max(...f.parts.map(p=>p.tokens),1),tot=f.parts.reduce((s,p)=>s+p.tokens,0),a=AGENTS[f.agent];
  const N={system:t('fx_system'),builtin:t('fx_builtin'),skills:t('fx_skills'),agents:t('fx_agents'),claude_md:t('fx_claude_md'),project_md:t('fx_project_md'),rules:t('fx_rules'),memory:t('fx_memory'),hooks:t('fx_hooks'),mcp_rest:t('fx_mcp_rest'),first:t('fx_first'),rest:t('fx_rest')};
- const how=f.measured?t('fx_measured',{n:f.listed||f.measured,s:f.sessions,t:tok(tot)}):['claude','codex'].includes(f.agent)?t('fx_later'):t('fx_unlisted',{a});
+ const how=f.measured?t('fx_measured',{n:f.listed||f.measured,s:f.sessions,t:tok(tot)}):['claude','codex','pi'].includes(f.agent)?t('fx_later'):t('fx_unlisted',{a});
  const nm=k=>k.startsWith('mcp:')?t('fx_mcp',{n:esc(k.slice(4))}):(N[k]||esc(k));
  el.innerHTML=t('fx_head',{n:tok(f.base),c:usd(f.cost),p:f.share.toFixed(0),s:f.sessions})+' '+how+(several?' '+t('fx_agent',{a}):'')
   +(f.measured?'<div class="fx">'+f.parts.map(p=>'<span>'+nm(p.k)+'</span><span class="bar" style="width:'+100*p.tokens/max+'%"></span><b>~'+tok(p.tokens)+'</b>').join('')+'</div>':'')

@@ -545,6 +545,191 @@ fn the_fixed_cost_without_a_price_is_part_of_what_the_agent_says() {
     );
 }
 
+/// The skills Pi offers to the model: name, characters and file of each one.
+fn skills(list: &[(&str, usize, &str)]) -> String {
+    let row = |name: &str, about: &str, file: &str| {
+        format!("  <skill>\n    <name>{name}</name>\n    <description>{about}</description>\n    <location>{file}</location>\n  </skill>\n")
+    };
+    let rows: String = list
+        .iter()
+        .map(|(name, size, file)| row(name, &"d".repeat(size - row(name, "", file).len()), file))
+        .collect();
+    format!("<skills>\nUse the read tool to load a skill's file.\n\n<available_skills>\n{rows}</available_skills>\n</skills>")
+}
+
+fn loads(id: &str, s: i64, sections: Value, tools: Value) -> Value {
+    message(
+        id,
+        s,
+        json!({"role": "system", "content": "", "sections": sections, "toolsAdded": tools}),
+    )
+}
+
+#[test]
+fn pi_tells_apart_what_a_session_loads() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let tool = |name: &str, size: usize| {
+        let empty = json!({"name": name, "description": ""}).to_string().len();
+        json!({"name": name, "description": "x".repeat(size - empty)})
+    };
+    let text = |size: usize| "x".repeat(size);
+    let list = skills(&[
+        ("pdf", 2000, "/h/.pi/agent/skills/pdf/SKILL.md"),
+        ("notes", 1000, r"C:\h\.pi\agent\skills\team-notes\SKILL.md"),
+    ]);
+    let around = list.len() - 3000;
+    let reply =
+        |s: i64, inp: i64, read: i64| reply("a", s, usage(inp, 10, read, 0, 0.1), json!([]));
+    let start = |s: i64| {
+        loads(
+            "a",
+            s,
+            // "rules" is a section of its own prompt, not a folder of rules
+            json!({"preamble": text(1000), "rules": text(600), "mcp_servers": text(400),
+                "project_context": text(1200), "skills": list, "docs": null}),
+            json!([
+                tool("bash", 2400),
+                tool("read", 1600),
+                tool("mcp__docs__search", 800)
+            ]),
+        )
+    };
+    let change = loads(
+        "a",
+        3,
+        json!({"skills": text(9000), "addendum": text(9000)}),
+        json!([tool("mcp__other__x", 9000)]),
+    );
+    let lines = [
+        header(MAIN),
+        start(1),
+        reply(2, 5000, 0),
+        change,
+        reply(4, 100, 6000),
+    ];
+    save(&pi_file(&env, MAIN), &lines);
+    // from before Pi wrote it down, opened again with a version that does
+    let old = [
+        header(FORK),
+        reply(11, 5000, 0),
+        start(12),
+        reply(13, 100, 6000),
+    ];
+    save(&pi_file(&env, FORK), &old);
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT session, kind, chars, names, src FROM startup ORDER BY kind"
+        ),
+        json!([
+            [MAIN, "project_md", 1200, null, "pi"],
+            [
+                MAIN,
+                "skills",
+                3000 + around,
+                r#"{"pdf":2000,"notes":1000}"#,
+                "pi"
+            ],
+            [MAIN, "system", 2000, null, "pi"],
+        ])
+    );
+    let r = by_src(&app, "pi");
+    let fixed = &r["fixed"];
+    assert_eq!(
+        json!([
+            fixed["base"],
+            fixed["sessions"],
+            fixed["listed"],
+            fixed["measured"]
+        ]),
+        json!([5000, 2, 1, 1])
+    );
+    let parts = fixed["parts"].as_array().unwrap();
+    let of = |k: &str| {
+        let part = parts.iter().find(|p| p["k"] == k);
+        part.unwrap_or_else(|| panic!("{k}: {parts:?}"))["tokens"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(
+        ["system", "builtin", "project_md", "mcp:docs"].map(of),
+        [500, 1000, 300, 200]
+    );
+    assert_eq!(of("skills"), (3000 + around as i64 + 2) / 4);
+    let sum: i64 = parts.iter().map(|p| p["tokens"].as_i64().unwrap()).sum();
+    assert!((sum - 5000).abs() <= 3, "{parts:?}");
+    assert!(of("first") > 0);
+}
+
+#[test]
+fn pi_skills_never_used_get_their_own_card() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let folder = "/h/.pi/agent/skills";
+    let file = |end: &str| format!("{folder}/{end}");
+    let files = [
+        "pdf/SKILL.md",
+        "team-notes/SKILL.md",
+        "review.md",
+        "ship/SKILL.md",
+        "ads/SKILL.md",
+        "seo/SKILL.md",
+    ]
+    .map(file);
+    let names = ["pdf", "notes", "review", "ship", "ads", "seo"];
+    let offer: Vec<(&str, usize, &str)> = names
+        .iter()
+        .zip(&files)
+        .map(|(name, file)| (*name, 5000, file.as_str()))
+        .collect();
+    let read = |id: &str, args: Value| json!({"type": "toolCall", "id": id, "name": "read", "arguments": args});
+    for (i, days) in [20, 3, 2, 1].into_iter().enumerate() {
+        let id = format!("{}{i}", &MAIN[..MAIN.len() - 1]);
+        let s = -days * 86_400;
+        let typed = format!(
+            "<skill name=\"ship\" location=\"{}\">\nSECRET\n</skill>\n\nnow",
+            files[3]
+        );
+        let calls = json!([
+            read("c1", json!({"path": files[0]})),
+            // its folder has another name
+            read("c2", json!({"command": format!("cat {} | head", files[1])})),
+            read("c3", json!({"path": files[2].replace('/', "\\")})),
+            read("c4", json!({"path": "/work/shop/README.md"})),
+        ]);
+        save(
+            &pi_file(&env, &id),
+            &[
+                header(&id),
+                loads("a0", s, json!({"skills": skills(&offer)}), json!([])),
+                message("a1", s + 1, json!({"role": "user", "content": typed})),
+                // a change only brings the sections that change
+                loads("a2", s + 2, json!({"model": "acme-9"}), json!([])),
+                reply("a3", s + 3, usage(20_000, 10, 0, 0, 0.1), calls),
+            ],
+        );
+    }
+    ingest(&app).unwrap();
+    for src in ["pi", ALL] {
+        let r = data_by(&app, &Ctx::new(), 30, ALL, &app.cut_default(), src).unwrap();
+        let card = cards(&r)
+            .into_iter()
+            .find(|x| x["id"] == "pi-unused-skills")
+            .unwrap_or_else(|| panic!("{src}"));
+        let text = |k: &str| card[k].as_str().unwrap();
+        assert!(text("title").starts_with("Pi: "), "{}", text("title"));
+        assert!(text("title").contains("2 skill(s)"), "{}", text("title"));
+        assert!(text("prompt").contains(": ads, seo."), "{}", text("prompt"));
+        let all = card.to_string();
+        assert!(all.contains("pi config"), "{all}");
+        assert!(!all.contains("odex") && !all.contains(".claude"), "{all}");
+    }
+}
+
 #[test]
 fn each_one_has_its_filter_report_and_cards() {
     let _g = lock();

@@ -2887,6 +2887,12 @@ pub fn unused_rec(
             ("The ones from claude.ai ({}) are turned off there, in Customize > Skills. Some of Anthropic's always come: only syncClaudeAiSkills: false in ~/.claude/settings.json stops them, and it stops all of them.",
              "Las de claude.ai ({}) se desactivan allí, en Customize > Skills. Algunas de Anthropic vienen siempre: solo las quita syncClaudeAiSkills: false en ~/.claude/settings.json, y las quita todas."),
             ("", ""));
+    } else if agent == "pi" {
+        step("skills",
+            ("Turn them off with pi config. To keep one for when you type /skill:name, put disable-model-invocation: true in the frontmatter of its SKILL.md instead.",
+             "Desactívalas con pi config. Si quieres conservar alguna para cuando escribas /skill:nombre, pon en su lugar disable-model-invocation: true en el frontmatter de su SKILL.md."),
+            ("Skills to turn off in ~/.pi/agent/settings.json, each one as -path in \"skills\", or in the \"skills\" of its package if it comes from one (without touching the files of the skills)",
+             "Skills que desactivar en ~/.pi/agent/settings.json, cada una como -ruta en \"skills\", o en el \"skills\" de su paquete si viene de uno (sin tocar los ficheros de las skills)"));
     } else {
         step("skills",
             ("Turn them off in ~/.codex/config.toml: a [[skills.config]] entry with enabled = false for each one, or its whole plugin.",
@@ -2907,8 +2913,8 @@ pub fn unused_rec(
     let money = ctx.money(app, cost, 2);
     let size = fmt_tok(ctx, app, tokens);
     let rec = match obj! {
-        "id" => val_s(if claude { "unused-skills" } else { "codex-unused-skills" }),
-        "title" => val_s(&if claude { title } else { format!("Codex: {title}") }),
+        "id" => val_s(&if claude { "unused-skills".to_string() } else { format!("{agent}-unused-skills") }),
+        "title" => val_s(&if claude { title } else { format!("{}: {title}", agent_name(agent)) }),
         "status" => val_s("todo"),
         "impact" => val_f(cost),
         "impact_note" => val_s(ctx.tr(app, "their share of the fixed cost of every session", "su parte del coste fijo de cada sesión")),
@@ -2921,6 +2927,9 @@ pub fn unused_rec(
         "tradeoff" => val_s(if claude {
             ctx.tr(app, "Claude stops picking them by itself: you have to type /name, or turn the plugin or the agent back on. An agent can count on one of these skills. If the descriptions were being cut to fit, the ones that stay grow back a little.",
                 "Claude deja de elegirlos por su cuenta: hay que escribir /nombre, o volver a activar el plugin o el agente. Un agente puede contar con una de estas skills. Si las descripciones se estaban recortando para caber, las que se quedan crecen un poco.")
+        } else if agent == "pi" {
+            ctx.tr(app, "Pi stops picking them by itself. The ones turned off with pi config do not answer to /skill:name either, until you turn them back on.",
+                "Pi deja de elegirlas por su cuenta. Las que desactives con pi config tampoco responden a /skill:nombre hasta que las vuelvas a activar.")
         } else {
             ctx.tr(app, "Codex stops picking them by itself. If the descriptions were being cut to fit, the ones that stay grow back a little.",
                 "Codex deja de elegirlas por su cuenta. Si las descripciones se estaban recortando para caber, las que se quedan crecen un poco.")

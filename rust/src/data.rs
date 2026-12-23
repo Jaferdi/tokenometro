@@ -3397,12 +3397,14 @@ pub fn data_by(
     if src != "claude" {
         let wx = format!("{} AND src = 'codex'", w);
         recs.extend(recs::codex_recs(&con, ctx, app, &wx, &a, &t)?);
-        if agents.iter().any(|x| x == "codex") {
-            let (fixed, lists) = match loader {
-                "codex" => (fixed, lists),
-                _ => fixed_cost(&con, app, "codex", &w, &a, &t, 0.0)?,
+        // the other agents do not log what they load
+        for x in agents.iter().filter(|x| *x == "codex" || *x == "pi") {
+            let own = match x == loader {
+                true => None,
+                false => Some(fixed_cost(&con, app, x, &w, &a, &t, 0.0)?),
             };
-            recs.extend(recs::unused_rec(&con, ctx, app, "codex", &fixed, &lists)?);
+            let (fixed, lists) = own.as_ref().map_or((&fixed, &lists), |(f, l)| (f, l));
+            recs.extend(recs::unused_rec(&con, ctx, app, x, fixed, lists)?);
         }
         for x in ["opencode", "pi", "kilo", "commandcode"] {
             let wx = format!("{} AND src = '{}'", w, x);
