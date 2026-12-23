@@ -138,6 +138,8 @@ impl Env {
                     || k == "XDG_DATA_HOME"
                     || k == "XDG_CONFIG_HOME"
                     || k == "OPENCODE_DB"
+                    || k == "KILO_DB"
+                    || k.starts_with("PI_CODING_AGENT_")
                     || k == "WSL_DISTRO_NAME"
                     || k == "WSL_INTEROP"
                     || k == "LOCALAPPDATA"
@@ -283,6 +285,8 @@ impl Drop for Env {
                     || k == "XDG_DATA_HOME"
                     || k == "XDG_CONFIG_HOME"
                     || k == "OPENCODE_DB"
+                    || k == "KILO_DB"
+                    || k.starts_with("PI_CODING_AGENT_")
                     || k == "WSL_DISTRO_NAME"
                     || k == "WSL_INTEROP"
                     || k == "LOCALAPPDATA"

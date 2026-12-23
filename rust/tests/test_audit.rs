@@ -15,7 +15,7 @@ fn obj(v: Value) -> tokenometro::pyfmt::Obj {
 fn sql_cost(prices: &tokenometro::pyfmt::Obj, model: &str) -> f64 {
     let con = rusqlite::Connection::open_in_memory().unwrap();
     let sql = format!(
-        "SELECT {} FROM (SELECT ?1 model, 1000000 inp, 0 out, 1000000 cr, 0 cw5, 0 cw1h)",
+        "SELECT {} FROM (SELECT ?1 model, 1000000 inp, 0 out, 1000000 cr, 0 cw5, 0 cw1h, NULL usd)",
         cost_expr(prices)
     );
     con.query_row(&sql, [model], |r| r.get(0)).unwrap()

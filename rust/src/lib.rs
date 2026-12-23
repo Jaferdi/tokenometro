@@ -9,6 +9,7 @@ pub mod ingest;
 pub mod install;
 pub mod opencode;
 pub mod paths;
+pub mod pi;
 pub mod prices;
 pub mod pyfmt;
 pub mod recs;

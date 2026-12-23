@@ -173,6 +173,12 @@ pub struct Paths {
     pub codex_indexes: Vec<String>,
     pub opencode_dirs: Vec<String>,
     pub opencode_agents: String,
+    pub kilo_dirs: Vec<String>,
+    pub kilo_agents: String,
+    pub pi_dirs: Vec<String>,
+    pub pi_agents: String,
+    pub commandcode_dirs: Vec<String>,
+    pub commandcode_agents: String,
     pub db: String,
     pub prices: String,
     pub prices_local: String,
@@ -232,28 +238,60 @@ pub fn codex_homes(home: &str) -> Vec<String> {
     dirs
 }
 
-/// OpenCode's data folder, the same on every system: XDG_DATA_HOME or ~/.local/share, plus the Windows one inside WSL.
-pub fn opencode_dirs(home: &str) -> Vec<String> {
+/// Data folder of OpenCode or its fork Kilo Code, the same on every system: XDG_DATA_HOME or ~/.local/share, plus the
+/// Windows one inside WSL.
+fn opencode_dirs(home: &str, name: &str) -> Vec<String> {
     let env = std::env::var("XDG_DATA_HOME").unwrap_or_default();
     let data = if env.is_empty() {
         let mut d = vec![join3(home, ".local", "share")];
-        d.extend(windows_homes_from_wsl("/mnt", ".local/share", "opencode"));
+        d.extend(windows_homes_from_wsl("/mnt", ".local/share", name));
         d
     } else {
         vec![expanduser(&env, home)]
     };
-    data.iter().map(|d| join(d, "opencode")).collect()
+    data.iter().map(|d| join(d, name)).collect()
 }
 
-/// OpenCode's global rules, in its config folder: XDG_CONFIG_HOME or ~/.config.
-pub fn opencode_agents(home: &str) -> String {
+/// Global rules of OpenCode or Kilo Code, in their config folder: XDG_CONFIG_HOME or ~/.config.
+fn opencode_agents(home: &str, name: &str) -> String {
     let env = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
     let config = if env.is_empty() {
         join(home, ".config")
     } else {
         expanduser(&env, home)
     };
-    join3(&config, "opencode", "AGENTS.md")
+    join3(&config, name, "AGENTS.md")
+}
+
+/// Pi's own folder: PI_CODING_AGENT_DIR or ~/.pi/agent.
+fn pi_home(home: &str) -> String {
+    expanduser(&env_or("PI_CODING_AGENT_DIR", "~/.pi/agent"), home)
+}
+
+/// Pi's sessions: in its own folder, and where PI_CODING_AGENT_SESSION_DIR or its settings send the new ones; plus the
+/// Windows ones inside WSL.
+fn pi_dirs(home: &str) -> Vec<String> {
+    let own = pi_home(home);
+    let set = crate::pyfmt::small_json(&Path::new(&own).join("settings.json"));
+    let set = set.get("sessionDir").and_then(|v| v.as_str()).unwrap_or("");
+    let moved = expanduser(&env_or("PI_CODING_AGENT_SESSION_DIR", set), home);
+    let mut dirs = vec![join(&own, "sessions")];
+    // a relative one starts at the folder each session was opened in
+    if Path::new(&moved).is_absolute() {
+        dirs.push(moved);
+    }
+    if env_or("PI_CODING_AGENT_DIR", "").is_empty() {
+        let windows = windows_homes_from_wsl("/mnt", ".pi/agent", "sessions");
+        dirs.extend(windows.iter().map(|d| join(d, "sessions")));
+    }
+    dirs
+}
+
+/// Command Code's sessions, plus the Windows ones inside WSL.
+fn commandcode_dirs(home: &str) -> Vec<String> {
+    let mut dirs = vec![join(home, ".commandcode")];
+    dirs.extend(windows_homes_from_wsl("/mnt", ".commandcode", "projects"));
+    dirs.iter().map(|d| join(d, "projects")).collect()
 }
 
 fn candidate_claude_dirs(home: &str) -> Vec<String> {
@@ -348,8 +386,14 @@ impl Paths {
                 .map(|h| join(h, "session_index.jsonl"))
                 .collect(),
             codex_home: codex[0].clone(),
-            opencode_dirs: opencode_dirs(&home),
-            opencode_agents: opencode_agents(&home),
+            opencode_dirs: opencode_dirs(&home, "opencode"),
+            opencode_agents: opencode_agents(&home, "opencode"),
+            kilo_dirs: opencode_dirs(&home, "kilo"),
+            kilo_agents: opencode_agents(&home, "kilo"),
+            pi_dirs: pi_dirs(&home),
+            pi_agents: join(&pi_home(&home), "AGENTS.md"),
+            commandcode_dirs: commandcode_dirs(&home),
+            commandcode_agents: join3(&home, ".commandcode", "AGENTS.md"),
             claude_home,
             claude_dirs: cd,
             base,

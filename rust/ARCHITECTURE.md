@@ -6,8 +6,8 @@ refresh.
 
 ## Flow
 
-1. `ingest.rs`, `codex.rs` and `opencode.rs` read the logs of Claude Code, Codex and OpenCode into SQLite
-   (`db.rs`), telling them apart by the `src` column. Only what is new since the last pass is read.
+1. `ingest.rs`, `codex.rs`, `opencode.rs` (also Kilo Code) and `pi.rs` (also Command Code) read the logs of each
+   agent into SQLite (`db.rs`), telling them apart by the `src` column. Only what is new since the last pass is read.
 2. `data.rs` and `recs.rs` compute what the dashboard shows. Costs are computed inside SQLite with the
    expressions of `prices.rs`.
 3. `server.rs` serves `assets/page.html` (embedded at build time) and its JSON API on 127.0.0.1.

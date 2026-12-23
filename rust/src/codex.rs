@@ -3,7 +3,7 @@
 use crate::config::{client_of, App};
 use crate::db::{self, SqlArg};
 use crate::ingest::{
-    add_to, input_head, keep_startup, mark_used, save_file_row, HErr, BATCH_LINES,
+    add_to, input_head, keep_startup, mark_used, parse_record, save_file_row, HErr, BATCH_LINES,
 };
 use crate::pyfmt::{clen, dumps_ascii, py_str_value, py_truthy, Obj};
 use crate::timeutil::local;
@@ -27,7 +27,7 @@ fn wanted_re() -> &'static BytesRegex {
 }
 
 /// A skill is used by reading its SKILL.md, before any of its scripts: its folder has its name.
-fn skill_file_re() -> &'static Regex {
+pub(crate) fn skill_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"([^\\/"'\s]+)[\\/]+SKILL\.md\b"#).unwrap())
 }
@@ -426,8 +426,26 @@ pub(crate) fn ingest_file(
     size: i64,
     head: &[u8],
 ) -> (i64, Option<String>) {
+    read_file(con, path, off, size, head, |line, st| {
+        if !wanted_re().is_match(&line[..line.len().min(400)]) {
+            return Err(HErr::Skip);
+        }
+        handle(con, app, &parse_record(line).ok_or(HErr::Skip)?, st)
+    })
+}
+
+/// The new lines of a session file that only grows. `handle` gets each one, with a state that lasts from one read to
+/// the next.
+pub(crate) fn read_file(
+    con: &Connection,
+    path: &str,
+    off: i64,
+    size: i64,
+    head: &[u8],
+    handle: impl FnMut(&[u8], &mut Obj) -> Result<(), HErr>,
+) -> (i64, Option<String>) {
     let mut n = 0i64;
-    let res = read_rollout(con, app, path, off, size, head, &mut n);
+    let res = read_lines(con, path, off, size, head, &mut n, handle);
     if res.is_err() || !con.is_autocommit() {
         let _ = con.execute_batch("ROLLBACK");
     }
@@ -437,14 +455,14 @@ pub(crate) fn ingest_file(
     }
 }
 
-fn read_rollout(
+fn read_lines(
     con: &Connection,
-    app: &App,
     path: &str,
     mut off: i64,
     size: i64,
     head: &[u8],
     n: &mut i64,
+    mut handle: impl FnMut(&[u8], &mut Obj) -> Result<(), HErr>,
 ) -> Result<(), String> {
     let mut st = Obj::new();
     if off != 0 {
@@ -477,13 +495,7 @@ fn read_rollout(
             break; // the end, or a line still being written
         }
         off += buf.len() as i64;
-        if !wanted_re().is_match(&buf[..buf.len().min(400)]) {
-            continue;
-        }
-        let Some(d) = crate::ingest::parse_record(&buf) else {
-            continue;
-        };
-        match handle(con, app, &d, &mut st) {
+        match handle(&buf, &mut st) {
             Ok(()) => {
                 *n += 1;
                 pending += 1;

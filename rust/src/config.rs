@@ -11,12 +11,15 @@ use std::sync::Mutex;
 
 pub const ALL: &str = "all";
 /// The agents a report can be narrowed to.
-pub const SOURCES: [&str; 3] = ["claude", "codex", "opencode"];
+pub const SOURCES: [&str; 6] = ["claude", "codex", "opencode", "pi", "kilo", "commandcode"];
 
 pub fn agent_name(src: &str) -> &'static str {
     match src {
         "codex" => "Codex",
         "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "kilo" => "Kilo Code",
+        "commandcode" => "Command Code",
         _ => "Claude Code",
     }
 }
