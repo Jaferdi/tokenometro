@@ -551,6 +551,22 @@ fn a_cost_of_zero_only_counts_for_a_model_named_free() {
 }
 
 #[test]
+fn the_fixed_cost_of_all_is_the_one_of_an_agent_that_logs_what_it_loads() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    save(
+        &cmd_file(&env, &format!("{FORK}.jsonl")),
+        &cmd_session(FORK),
+    );
+    ingest(&app).unwrap();
+    assert_eq!(by_src(&app, ALL)["fixed"]["agent"], "commandcode");
+    save(&pi_file(&env, MAIN), &pi_session());
+    ingest(&app).unwrap();
+    assert_eq!(by_src(&app, ALL)["fixed"]["agent"], "pi");
+}
+
+#[test]
 fn the_fixed_cost_without_a_price_is_part_of_what_the_agent_says() {
     let _g = lock();
     let env = Env::new();

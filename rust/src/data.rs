@@ -3356,8 +3356,9 @@ pub fn data_by(
     .iter()
     .map(|r| str_of(r, "src"))
     .collect();
-    // with several agents in the period, Claude Code comes first
-    let loader = match agents.first() {
+    // with several agents in the period, the first one that logs what it loads: Claude Code, Codex or Pi
+    let logs = |x: &&String| ["claude", "codex", "pi"].contains(&x.as_str());
+    let loader = match agents.iter().find(logs).or(agents.first()) {
         Some(x) if !one_agent => x.as_str(),
         _ if one_agent => src,
         _ => "claude",
