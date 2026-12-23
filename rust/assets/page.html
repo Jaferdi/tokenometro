@@ -242,7 +242,7 @@ dialog canvas{display:block;width:100%;height:auto;border-radius:10px;margin-top
  .two .vb{grid-template-columns:64px;justify-content:end;gap:3px}.two .vb .bar{height:5px}
  .cmp :is(td,th){padding:10px 6px;white-space:normal}.fx{grid-template-columns:minmax(0,1fr) auto}.fx .bar{display:none}}
 @media (max-width:389px){.nav a{font-size:12px;padding:3px 3px 0;gap:4px}
- .det :is(td,th):first-child{min-width:64px}}
+ td:first-child,th:first-child{min-width:64px}.two :is(td,th):not(:first-child,:last-child){padding-inline:5px}}
 @media (pointer:coarse){button,select,input[type=date],input[type=month],.btn,.prefs>summary,.more>summary,details.rec>summary{min-height:44px}.ico,.prefs>summary,.pager button{width:44px}.leg .lg,.cards th .cell{min-height:38px}td button.cell{min-height:0}}
 /* the lists that drop down are drawn by the page where the browser lets it; elsewhere they stay the system's */
 @supports (appearance:base-select){select,::picker(select){appearance:base-select}
