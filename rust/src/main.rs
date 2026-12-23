@@ -11,7 +11,7 @@ const USAGE: &str = "usage: tokenometro <command> [options]
   ingest                              read new logs and print a short summary
   report [YYYY-MM] [--by client] [--client NAME] [--agent NAME] [--cur EUR] [--json]
                                       monthly CSV (or JSON) to stdout
-                                      --agent: claude, codex, opencode or kilo
+                                      --agent: claude, codex, opencode, pi, kilo or commandcode
   digest [YYYY-MM-DD] [--json]        weekly Markdown (or JSON) summary to stdout
   statusline [--tee]                  Claude Code statusLine
   start [--port N] [--restart] [--plugin]   SessionStart hook: start the dashboard in the background

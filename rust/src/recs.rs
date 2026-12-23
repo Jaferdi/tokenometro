@@ -2161,8 +2161,9 @@ pub fn codex_recs(
 /// The window depends on the model; past this every reply resends a lot with any of them.
 const LONG_CTX: i64 = 128_000;
 
-/// Improvement cards for OpenCode or Kilo Code, from the rows of one of them (`w` already keeps only those) and the size
-/// of its global AGENTS.md. Both have /new and /compact, and compact by themselves only when the window is almost full.
+/// Improvement cards for OpenCode, Pi, Kilo Code and Command Code, from the rows of one of them (`w` already keeps only
+/// those) and the size of its global AGENTS.md. The four share /new, /compact and compacting by themselves only when
+/// the window is almost full.
 pub fn agent_recs(
     con: &rusqlite::Connection,
     ctx: &Ctx,
@@ -2174,7 +2175,9 @@ pub fn agent_recs(
 ) -> Result<Vec<Rec>, String> {
     let name = agent_name(src);
     let (rules, rules_file) = match src {
+        "pi" => ("~/.pi/agent/AGENTS.md", &app.paths.pi_agents),
         "kilo" => ("~/.config/kilo/AGENTS.md", &app.paths.kilo_agents),
+        "commandcode" => ("~/.commandcode/AGENTS.md", &app.paths.commandcode_agents),
         _ => ("~/.config/opencode/AGENTS.md", &app.paths.opencode_agents),
     };
     let (p_inp, p_cr, p_out, p_cw) = (
@@ -2187,7 +2190,7 @@ pub fn agent_recs(
     let rows = db::q(
         con,
         &format!(
-            "SELECT COUNT(*) turns, COALESCE(SUM(inp+cw5),0) fresh, COALESCE(SUM(cr),0) cr, COALESCE(SUM({all}),0) cost, \
+            "SELECT COUNT(*) turns, COALESCE(SUM(inp+cw5+cw1h),0) fresh, COALESCE(SUM(cr),0) cr, COALESCE(SUM({all}),0) cost, \
              COALESCE(SUM({p_inp}+{p_cw}),0) c_fresh, COALESCE(SUM(CASE WHEN sidechain=1 THEN {all} END),0) c_sub, \
              COUNT(DISTINCT CASE WHEN sidechain=1 THEN agent END) subs FROM msgs WHERE {w}"
         ),
@@ -2220,7 +2223,7 @@ pub fn agent_recs(
     };
 
     // 1) Long sessions: every reply resends the whole conversation
-    let size = "(inp+cr+cw5)";
+    let size = "(inp+cr+cw5+cw1h)";
     let big = db::q(
         con,
         &format!(
@@ -2311,17 +2314,29 @@ pub fn agent_recs(
         } else {
             "opencode.json"
         };
-        let (evidence, action, prompt) = (
-            ctx.trf(app,
-                format!("{subs} subagent(s) {cost_en}. A subagent without a model of its own uses the one of the session that calls it."),
-                format!("{subs} subagente(s) {cost_es}. Un subagente sin modelo propio usa el de la sesión que lo llama.")),
-            ctx.trf(app,
-                format!("Give the subagents that search or read a cheaper model in {config}."),
-                format!("Da a los subagentes que buscan o leen un modelo más barato en {config}.")),
-            ctx.trf(app,
-                format!("Look at the subagents I use in {name} and propose a cheaper model, from the providers I already have, for the ones that only search or read. Set it in {config} with the keys my {name} version uses, without touching anything else. Show me the diff before saving."),
-                format!("Mira los subagentes que uso en {name} y propón un modelo más barato, de los proveedores que ya tengo, para los que solo buscan o leen. Ponlo en {config} con las claves que use mi versión de {name}, sin tocar nada más. Enséñame el diff antes de guardar.")),
-        );
+        let (evidence, action, prompt) = if src == "pi" {
+            (
+                ctx.trf(app,
+                    format!("{subs} tool call(s) used a model on their own and {cost_en}. Pi has no subagents: an extension runs them."),
+                    format!("{subs} llamada(s) a herramientas usaron un modelo por su cuenta y {cost_es}. Pi no trae subagentes: los lanza una extensión.")),
+                ctx.tr(app, "Give the extension that runs them a cheaper model for searching and reading.",
+                    "Da a la extensión que los lanza un modelo más barato para buscar y leer.").to_string(),
+                ctx.tr(app, "Find which of my Pi extensions runs subagents or calls a model on its own, and propose a cheaper model, from the providers I already have, for what only searches or reads. Show me the diff before saving.",
+                    "Busca cuál de mis extensiones de Pi lanza subagentes o llama a un modelo por su cuenta y propón un modelo más barato, de los proveedores que ya tengo, para lo que solo busca o lee. Enséñame el diff antes de guardar.").to_string(),
+            )
+        } else {
+            (
+                ctx.trf(app,
+                    format!("{subs} subagent(s) {cost_en}. A subagent without a model of its own uses the one of the session that calls it."),
+                    format!("{subs} subagente(s) {cost_es}. Un subagente sin modelo propio usa el de la sesión que lo llama.")),
+                ctx.trf(app,
+                    format!("Give the subagents that search or read a cheaper model in {config}."),
+                    format!("Da a los subagentes que buscan o leen un modelo más barato en {config}.")),
+                ctx.trf(app,
+                    format!("Look at the subagents I use in {name} and propose a cheaper model, from the providers I already have, for the ones that only search or read. Set it in {config} with the keys my {name} version uses, without touching anything else. Show me the diff before saving."),
+                    format!("Mira los subagentes que uso en {name} y propón un modelo más barato, de los proveedores que ya tengo, para los que solo buscan o leen. Ponlo en {config} con las claves que use mi versión de {name}, sin tocar nada más. Enséñame el diff antes de guardar.")),
+            )
+        };
         add(obj! {
             "id" => val_s("subagents"),
             "title" => val_s(ctx.tr(app, "Subagents", "Subagentes")),

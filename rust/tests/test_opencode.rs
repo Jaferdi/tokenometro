@@ -902,7 +902,7 @@ fn test_the_dashboard_opens_a_session() {
     assert_eq!(st, 200);
     let d: Value = serde_json::from_slice(&body).unwrap();
     assert!(!d["by_model"].as_array().unwrap().is_empty());
-    for bad in ["ses_", "ses_a%27", "nope"] {
+    for bad in ["ses_", "ses_a%27", "..", "a%2Fb", ""] {
         assert_eq!(get(bad).0, 400, "{}", bad);
     }
 }

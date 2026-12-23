@@ -5,6 +5,7 @@ use crate::config::{reclassify, App};
 use crate::db::{self, SqlArg};
 use crate::opencode;
 use crate::paths::{join, sep, Paths};
+use crate::pi;
 use crate::pyfmt::{
     clen, dumps_ascii, dumps_utf8_obj, join_split_ws, py_str_value, py_truthy, read_json,
     small_json, take_chars, val_i, val_s, Obj,
@@ -14,7 +15,7 @@ use fancy_regex::Regex as FancyRegex;
 use regex::bytes::Regex as BytesRegex;
 use rusqlite::Connection;
 use serde_json::{Number, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::OnceLock;
@@ -728,6 +729,23 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
     for d in &app.paths.every_projects_dir() {
         walk_jsonl(d, &mut paths);
     }
+    let mut logs: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (src, dirs) in [
+        ("pi", &app.paths.pi_dirs),
+        ("commandcode", &app.paths.commandcode_dirs),
+    ] {
+        let mut found = Vec::new();
+        for d in dirs {
+            walk_jsonl(d, &mut found);
+        }
+        logs.extend(
+            found
+                .into_iter()
+                .filter(|p| pi::is_session(p))
+                .map(|p| (p, src)),
+        );
+    }
+    paths.extend(logs.keys().cloned());
     // oldest first, so that a fork is read after the session it copies
     paths.sort_by_cached_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let mut found: Vec<String> = Vec::new();
@@ -796,6 +814,8 @@ fn ingest_locked_with<W: std::io::Write + ?Sized>(app: &App, log: &mut W) -> Res
         keep_agent_meta(&con, path)?;
         let (n, err) = if rollouts.contains(path) {
             codex::ingest_file(&con, app, path, off, size, &head)
+        } else if let Some(src) = logs.get(path) {
+            pi::ingest_file(&con, app, src, path, off, size, &head)
         } else {
             ingest_file(&con, app, path, off, size, &head)
         };

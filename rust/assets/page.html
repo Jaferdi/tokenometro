@@ -254,7 +254,7 @@ dialog canvas{display:block;width:100%;height:auto;border-radius:10px;margin-top
  option{display:flex;align-items:center;gap:14px;min-height:36px;padding:7px 10px;border-radius:8px;line-height:1.35;color:var(--mut);white-space:normal;overflow-wrap:anywhere;cursor:pointer}
  option:is(:checked,:hover,:focus-visible){color:var(--fg)}option:checked{font-weight:650}option:hover{background:var(--sunk);outline:2px solid transparent;outline-offset:-2px}option:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
  option::checkmark{content:"";order:1;flex:none;width:6px;height:11px;margin:0 4px 3px auto;border:solid var(--focus);border-width:0 2px 2px 0;transform:rotate(45deg)}
- @media (min-width:721px){#days{min-width:92px}#client,#src{min-width:138px}}
+ @media (min-width:721px){#days{min-width:92px}#client{min-width:138px}#src{min-width:143px}}
  @media (max-width:720px){.ctl select{gap:6px;padding:0 10px}}
  @media (pointer:coarse){option{min-height:44px}}
  @media (prefers-reduced-motion:no-preference){select::picker-icon{transition:transform .2s}
@@ -269,7 +269,7 @@ dialog canvas{display:block;width:100%;height:auto;border-radius:10px;margin-top
 <nav class="nav" id="nav" data-i18n-aria="nav_label" aria-label="Sections"><a href="#s-now" data-i18n="nav_summary">Summary</a><a href="#s-recs"><span data-i18n="nav_recs">Improvements</span><span class="n" id="nav_recs_n" hidden></span></a><a href="#s-sessions" data-i18n="nav_sessions">Sessions</a><a href="#s-evo" data-i18n="nav_evo">Trends</a><a href="#s-breakdown" data-i18n="nav_breakdown">Breakdown</a></nav>
 <div class="ctl"><select id="days" data-i18n-aria="period" aria-label="Period"><option value="1" data-i18n="today">Today</option><option value="7" selected data-i18n="d7">7 days</option><option value="30" data-i18n="d30">30 days</option><option value="90" data-i18n="d90">90 days</option></select>
 <select id="client" data-i18n-aria="client" aria-label="Client"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allclients">All clients</option></select>
-<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="kilo">Kilo Code</option></select></div>
+<select id="src" hidden data-i18n-aria="agent" aria-label="Agent"><button><selectedcontent></selectedcontent></button><option value="all" data-i18n="allagents">All agents</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option><option value="pi">Pi</option><option value="kilo">Kilo Code</option><option value="commandcode">Command Code</option></select></div>
 <div class="tools"><details class="prefs" id="prefs"><summary data-i18n-aria="prefs" data-i18n-title="prefs" aria-label="Preferences"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></summary><div class="pop">
 <label><span data-i18n="currency">Currency</span><select id="cur"><option value="EUR">€</option><option value="USD">$</option></select></label>
 <label><span data-i18n="language">Language</span><select id="lang"><option value="en">English</option><option value="es">Español</option></select></label>
@@ -511,7 +511,7 @@ let CARD=null;
 async function openCard(){const b=$('card_open');b.classList.add('busy');
  try{const res=await fetch('/api/year-card?cur='+CUR.code);if(!res.ok)throw new Error(res.status);CARD=await res.json()}catch(e){$('gen').textContent=t('load_err');return}finally{b.classList.remove('busy')}
  $('card_copy').hidden=!(navigator.clipboard&&window.ClipboardItem);$('card_msg').textContent='';drawCard();$('card_dlg').showModal()}
-const AGENTS={claude:'Claude Code',codex:'Codex',opencode:'OpenCode',kilo:'Kilo Code'};
+const AGENTS={claude:'Claude Code',codex:'Codex',opencode:'OpenCode',pi:'Pi',kilo:'Kilo Code',commandcode:'Command Code'};
 function drawCard(){const y=CARD,hide=$('card_hide').checked,cv=$('card_cv'),g=cv.getContext('2d'),W=1200,M=64,IN=W-2*M;
  const css=getComputedStyle(document.documentElement),FD=css.getPropertyValue('--fd'),FB=css.getPropertyValue('--fb');
  const DAY=864e5,at=Date.parse,date=(d,o)=>new Date(d).toLocaleDateString(LOC(),{timeZone:'UTC',day:'numeric',month:'short',year:'numeric',...o});

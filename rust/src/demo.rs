@@ -1000,6 +1000,7 @@ fn isolate(cmd: &mut Command, folder: &Folder, a: &Args) {
             || name == "XDG_CONFIG_HOME"
             || name == "OPENCODE_DB"
             || name == "KILO_DB"
+            || name.starts_with("PI_CODING_AGENT_")
             || name.starts_with("WSL_")
             || name.starts_with("TOKENOMETRO_")
         {
@@ -1308,6 +1309,8 @@ mod tests {
             "XDG_CONFIG_HOME",
             "OPENCODE_DB",
             "KILO_DB",
+            "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
             "WSL_DISTRO_NAME",
             "WSL_INTEROP",
             "TOKENOMETRO_AUTO_APPLY",
