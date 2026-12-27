@@ -2139,8 +2139,8 @@ fn codex_plan(
     c_expr: &str,
     tot: &str,
     live: &mut [Value],
+    now: DateTime<Utc>,
 ) -> Result<Value, String> {
-    let now = Utc::now();
     let last = db::q(
         con,
         "SELECT at, kind, pct, start FROM plan_hist WHERE kind GLOB 'codex:*' AND at = (SELECT MAX(at) FROM plan_hist WHERE kind GLOB 'codex:*') ORDER BY CAST(substr(kind, 7) AS INTEGER)",
@@ -2174,6 +2174,7 @@ fn codex_plan(
 }
 
 /// The plan of Claude: its latest reading, and the windows that Claude Code says are used up whatever that one says.
+/// In `codex`, the one of Codex.
 pub fn plan_info(
     con: &Connection,
     ctx: &Ctx,
@@ -2181,8 +2182,8 @@ pub fn plan_info(
     c_expr: &str,
     tot: &str,
     live: &mut [Value],
+    now: DateTime<Utc>,
 ) -> Result<Obj, String> {
-    let now = Utc::now();
     let mut out = claude_reading(con, ctx, app, c_expr, tot, live, now)?;
     for kind in ["five_hour", "seven_day"] {
         let Some((at, reset)) = limits::used_up(con, kind, now)? else {
@@ -2198,6 +2199,8 @@ pub fn plan_info(
             windows.push(Value::Object(w));
         }
     }
+    let codex = codex_plan(con, ctx, app, c_expr, tot, live, now)?;
+    out.insert("codex".to_string(), codex);
     Ok(out)
 }
 
@@ -3729,11 +3732,8 @@ pub fn data_by(
         f_of(&kpi_range, "cost") / span as f64 * 7.0,
     )?;
 
-    let mut plan = plan_info(&con, ctx, app, &c_expr, tot_expr, &mut live)?;
-    plan.insert(
-        "codex".to_string(),
-        codex_plan(&con, ctx, app, &c_expr, tot_expr, &mut live)?,
-    );
+    let now = Utc::now();
+    let plan = plan_info(&con, ctx, app, &c_expr, tot_expr, &mut live, now)?;
     res.insert("live".to_string(), Value::Array(live));
     res.insert("plan".to_string(), Value::Object(plan));
     let model_objs: Vec<Obj> = models.clone();

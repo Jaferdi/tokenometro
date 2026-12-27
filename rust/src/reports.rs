@@ -11,6 +11,7 @@ use crate::pyfmt::*;
 use crate::recs::{self, benchmark_text, Rec};
 use crate::timeutil::{self, iso_week, weekday_mon0};
 use chrono::{Duration, NaiveDate};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::path::Path;
 
@@ -310,6 +311,50 @@ pub fn digest_path(app: &App, monday: NaiveDate) -> String {
     )
 }
 
+/// The last closed week that has work, by its Monday.
+fn last_week(con: &Connection) -> Result<Option<NaiveDate>, String> {
+    let today = timeutil::today_local();
+    let this_week = today - Duration::days(weekday_mon0(today));
+    let last = db::q(
+        con,
+        "SELECT MAX(day) d FROM msgs WHERE day < ?",
+        &[s(&this_week.format("%Y-%m-%d").to_string())],
+    )?;
+    let day = last
+        .first()
+        .and_then(|r| r.get("d"))
+        .and_then(Value::as_str)
+        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+    Ok(day.map(|d| d - Duration::days(weekday_mon0(d))))
+}
+
+/// The same week, once its summary is written.
+pub fn last_digest(con: &Connection, app: &App) -> Result<Option<NaiveDate>, String> {
+    let written = |monday: &NaiveDate| Path::new(&digest_path(app, *monday)).exists();
+    Ok(last_week(con)?.filter(written))
+}
+
+/// Why a week cost more or less than the one before; the first on record has no other to be compared with.
+pub fn week_change(
+    con: &Connection,
+    app: &App,
+    ctx: &Ctx,
+    monday: NaiveDate,
+) -> Result<Option<Change>, String> {
+    let prev = monday - Duration::days(7);
+    if first_day(con)?.is_none_or(|first| first > prev) {
+        return Ok(None);
+    }
+    let terms: Obj = cost_terms_for(&load_prices(&app.paths), &db::models(con)?)
+        .into_iter()
+        .map(|(k, v)| (k, val_s(&v)))
+        .collect();
+    let days = [prev, monday, monday + Duration::days(6)].map(|d| d.format("%Y-%m-%d").to_string());
+    let split = [&days[0], &days[1], &days[2]].map(String::as_str);
+    let c = change(con, app, ctx, &terms, split, [1.0, 1.0], "", &[])?;
+    Ok(Some(c).filter(Change::explained))
+}
+
 /// Weekly summary (Monday to Sunday) as Markdown, or JSON: spend against the week before, where it went, what changed.
 pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<String, String> {
     let sun = monday + Duration::days(6);
@@ -348,16 +393,7 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
             s(&(monday - Duration::days(1)).format("%Y-%m-%d").to_string()),
         ],
     )?;
-    // the first week on record has no other to be compared with
-    let why = match first_day(&con)? {
-        Some(first) if first <= prev => {
-            let [prev, monday, sun] = [prev, monday, sun].map(|d| d.format("%Y-%m-%d").to_string());
-            let split = [prev.as_str(), monday.as_str(), sun.as_str()];
-            let c = change(&con, app, ctx, &t, split, [1.0, 1.0], "", &[])?;
-            Some(c).filter(Change::explained)
-        }
-        _ => None,
-    };
+    let why = week_change(&con, app, ctx, monday)?;
     let top = db::q(
         &con,
         &format!(
@@ -786,25 +822,10 @@ pub fn write_digest(app: &App, monday: Option<NaiveDate>) -> Result<String, Stri
     // with no week asked for: the last closed one that has work, so an absence does not lose it
     let monday = match monday {
         Some(m) => m,
-        None => {
-            let today = timeutil::today_local();
-            let this_week = today - Duration::days(weekday_mon0(today));
-            let con = db::connect(app)?;
-            let last = db::q(
-                &con,
-                "SELECT MAX(day) d FROM msgs WHERE day < ?",
-                &[s(&this_week.format("%Y-%m-%d").to_string())],
-            )?;
-            let day = last
-                .first()
-                .and_then(|r| r.get("d"))
-                .and_then(Value::as_str)
-                .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
-            let Some(day) = day else {
-                return Ok(String::new());
-            };
-            day - Duration::days(weekday_mon0(day))
-        }
+        None => match last_week(&db::connect(app)?)? {
+            Some(m) => m,
+            None => return Ok(String::new()),
+        },
     };
     let path = digest_path(app, monday);
     if Path::new(&path).exists() {
