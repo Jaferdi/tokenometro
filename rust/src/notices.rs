@@ -212,7 +212,10 @@ fn of_plan(
 ) -> Result<Vec<Notice>, String> {
     let (src, now) = (name.to_lowercase(), texts.now);
     let mut new: Vec<&Window> = Vec::new();
-    for w in windows.iter().filter(|w| w.out || w.pct >= LOW) {
+    // with nothing left in one, that little is left in another is told when there is plan again
+    let used_up = windows.iter().any(|w| w.out);
+    let worth = |w: &&Window| w.out || !used_up && w.pct >= LOW;
+    for w in windows.iter().filter(worth) {
         // after saying that it ran out, that little is left is no news
         if !told.iter().any(|t| t.is(w) && (t.out || !w.out)) {
             told.push(Told {
@@ -250,7 +253,7 @@ fn of_plan(
             s(&after.to_utc().format("%Y-%m-%dT%H:%M:%S").to_string()),
         ],
     )?;
-    if !old && went_on.is_empty() && !windows.iter().any(|w| w.out) {
+    if !old && went_on.is_empty() && !used_up {
         out.push(texts.back(name, back));
     }
     Ok(out)

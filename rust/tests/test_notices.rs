@@ -334,6 +334,37 @@ fn a_window_that_is_back_is_no_news_while_the_other_is_used_up() {
 }
 
 #[test]
+fn little_plan_left_waits_while_another_window_is_used_up() {
+    let _g = lock();
+    let (reset, week) = (at(90), at(2 * DAY));
+    let env = Env::new();
+    let app = App::new();
+    set(&app, "1", "en");
+    read_plan(&env, 1, &[("seven_day", 92.0, week)]);
+    sessions(&env, &app, &[refusal(5, "five_hour", reset)]);
+    let wanted = "Claude has run out of plan | The 5-hour window ";
+    one(&look(&app, 0), wanted, reset);
+    let told = look(&app, 91);
+    assert_eq!(told.len(), 2, "{told:?}");
+    let [low, back] = [
+        "Claude: 8% of the weekly window left | ",
+        "You can use Claude again | The 5-hour window ",
+    ];
+    assert!(told[0].starts_with(low), "{told:?}");
+    assert!(told[1].starts_with(back), "{told:?}");
+    drop(env);
+
+    let env = Env::new();
+    let app = App::new();
+    set(&app, "1", "en");
+    read_plan(&env, 1, &[("five_hour", 92.0, reset)]);
+    sessions(&env, &app, &[refusal(5, "seven_day", week)]);
+    let wanted = "Claude has run out of plan | The weekly window ";
+    one(&look(&app, 0), wanted, week);
+    assert!(look(&app, 91).is_empty());
+}
+
+#[test]
 fn one_that_fails_is_tried_again_and_does_not_take_the_others_with_it() {
     let _g = lock();
     let env = Env::new();
