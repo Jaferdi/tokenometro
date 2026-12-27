@@ -202,6 +202,8 @@ pub(crate) struct Msg {
     hour: i64,
     session: String,
     pub sub: Option<String>,
+    /// How hard the model was asked to think, as the agent calls it.
+    pub effort: Option<String>,
     cwd: String,
     client: String,
 }
@@ -225,6 +227,7 @@ impl Msg {
             hour: chrono::Timelike::hour(&lt) as i64,
             session: session.to_string(),
             sub: sub.map(str::to_string),
+            effort: None,
             cwd: cwd.to_string(),
             client: client_of(app, cwd),
         })
@@ -255,12 +258,13 @@ impl Msg {
                 .replace_all(&model, "${1}-${2}")
                 .into_owned();
         }
-        // a row from before `usd` existed gets it when its database is read again
+        // a row from before `usd` or `effort` existed gets them when its database is read again
         db::exec(
             con,
             "INSERT INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent, inp, cw5, cw1h, cr, \
-             out, think, web, branch, miss, src, usd) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?) \
-             ON CONFLICT(id) DO UPDATE SET usd=excluded.usd",
+             out, think, web, branch, miss, src, usd, effort) \
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?,?) \
+             ON CONFLICT(id) DO UPDATE SET usd=excluded.usd, effort=excluded.effort",
             &[
                 db::s(&self.id),
                 db::s(&self.ts),
@@ -280,6 +284,7 @@ impl Msg {
                 db::i(u.think),
                 db::s(self.src),
                 usd.map_or(SqlArg::Null, db::f),
+                self.effort.as_deref().map_or(SqlArg::Null, db::s),
             ],
         )?;
         Ok(true)
@@ -592,7 +597,7 @@ fn read(
         };
         let ts = utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let own = (s.root.as_str(), s.sub.as_deref());
-        let Some(m) = Msg::new(app, agent.src, mid.clone(), &ts, own, &s.cwd) else {
+        let Some(mut m) = Msg::new(app, agent.src, mid.clone(), &ts, own, &s.cwd) else {
             return Ok(mid);
         };
         let data = object(r, 6);
@@ -605,6 +610,10 @@ fn read(
         }
         let typ = text(r, 3);
         let kind = typ.as_deref().or(str_in(&data, "role")).unwrap_or("");
+        // since version 2 it goes with the model
+        let model = dict(&data, "model");
+        let effort = str_in(&model, "variant").or(str_in(&data, "variant"));
+        m.effort = effort.map(str::to_string);
         if !message(con, &m, kind, &data, &parts)? {
             still.push((mid.clone(), created));
         }

@@ -204,6 +204,46 @@ fn pi_reads_requests_tools_prompts_and_the_name() {
 }
 
 #[test]
+fn a_reply_has_the_thinking_level_it_was_sent_with() {
+    let _g = lock();
+    let env = Env::new();
+    let level = |id: &str, s: i64, to: &str| {
+        entry(
+            id,
+            s,
+            "thinking_level_change",
+            json!({ "thinkingLevel": to }),
+        )
+    };
+    let said = |id: &str, s: i64| reply(id, s, usage(100, 10, 0, 0, 0.1), json!([]));
+    // a router can send it with another one than the one chosen
+    let mut routed = said("c6", 6);
+    routed["message"]["thinkingLevel"] = json!("low");
+    let lines = [
+        header(MAIN),
+        said("c1", 1),
+        level("c2", 2, "high"),
+        said("c3", 3),
+        level("c4", 4, "off"),
+        said("c5", 5),
+        routed,
+    ];
+    save(&pi_file(&env, MAIN), &lines);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let sql = "SELECT effort, origin FROM msgs ORDER BY ts";
+    let kept = json!([[null, null], ["high", null], ["off", null], ["low", null]]);
+    assert_eq!(rows(&app, sql), kept);
+    let con = db::connect(&app).unwrap();
+    con.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(con);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, sql), kept);
+}
+
+#[test]
 fn pi_counts_what_is_spent_outside_the_replies() {
     let _g = lock();
     let env = Env::new();

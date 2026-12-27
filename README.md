@@ -63,10 +63,13 @@
 |---|---|
 | **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
 | **Your plan** | Beside today's spend, one gauge for the 5-hour window and one for the week: the % used, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. If you also use Codex, the limits of its plan go below; filter by Codex and they take the gauges. |
+| **Times the plan ran out** | Every window of your Claude or Codex plan that ran out in the period: what you had spent until then, how long was left until the reset, and which sessions and models spent it. |
 | **Recommended improvements** | A list built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
 | **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
-| **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. |
+| **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. The search box finds them in the whole history by title, folder, branch or id. |
 | **By branch / task** | Cost per git branch. If the branch name carries a ticket (`feature/7067`, `fix/ABC-123`), all the repos you touched for it add up into one task; if not, you still get cost per branch. Sessions opened in a folder that holds several repos take the branch from the git commands they ran (`switch`, `checkout -b`, `push`). |
+| **By effort level** | Cost, turns and cost per 100 turns of each model at each effort level (`medium`, `high`, `max`…), to see what asking it to think harder costs. For Claude Code, Codex, OpenCode, Kilo Code and Pi. |
+| **By where it was opened** | How much goes to sessions opened from the terminal, the desktop app, VS Code, scripts (`claude -p`, `codex exec`) or another program. For Claude Code and Codex. |
 | **Month pace** | Under today's spend: this month so far, where it ends at the pace of the last 7 days, and last month. A chip warns about an unusual day (over twice your median day and your 90th percentile) and names the session behind it. |
 | **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, skills, agents, your CLAUDE.md, the project's, rules, memory and what your hooks add. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used, or when there are skills and agents you don't use. For Claude Code, Codex and Pi; OpenCode, Kilo Code and Command Code do not log what they load, so they only get the total. |
 | **Weekly summary** | Every Monday a Markdown file in `~/.claude/reports/` with last week's spend against the week before, top sessions and tasks, fixed cost and recommendations that changed. |
@@ -188,6 +191,8 @@ Plan usage only exists on subscriptions (Pro, Max, Team…): the API has no 5-ho
 On its own, `tokenometro statusline` prints `5h 46%  week 20%`, and adds `· runs out 16:40` when, at the pace since the window opened, you would hit 100% before it resets (`TOKENOMETRO_LANG=es` prints it in Spanish).
 
 It uses whichever reading is newer. With neither, the dashboard only shows what was spent in the last 5 hours and 7 days.
+
+**When the plan runs out** there is nothing to set up: Claude Code writes down in the session every message it refuses because of the limit, with the window and when it resets. The gauge stays at 100% until then, and *Trends* lists every time it happened. Without a reading of the %, what you had spent the last times it ran out is shown next to what you have spent now, as a reference.
 
 With two subscriptions on one computer the readings are not told apart: the % shown is the last one refreshed.
 

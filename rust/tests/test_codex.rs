@@ -325,6 +325,8 @@ fn a_fork_that_replays_its_parent_adds_nothing() {
                 "session_meta",
                 json!({"id": SUB, "session_id": MAIN, "parent_thread_id": MAIN}),
             ),
+            // a call of the first reply, which is not repeated
+            main_session()[4].clone(),
             response(11, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
         ],
     );
@@ -332,6 +334,51 @@ fn a_fork_that_replays_its_parent_adds_nothing() {
     assert_eq!(
         rows(&app, "SELECT id, sidechain FROM msgs ORDER BY id"),
         json!([["resp_1", 0], ["resp_2", 0]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT id, msg_id FROM tools"),
+        json!([["call_1", "resp_1"]])
+    );
+}
+
+#[test]
+fn a_fork_read_first_does_not_say_where_its_parent_was_opened() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    // the archived ones are read first; a fork copies the replies of its parent with the time of the copy
+    let fork = [
+        line(
+            10,
+            "session_meta",
+            json!({"id": SUB, "forked_from_id": MAIN, "cwd": "/work/demo", "originator": "codex_cli_rs"}),
+        ),
+        line(
+            10,
+            "session_meta",
+            json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo", "originator": "codex_work_desktop"}),
+        ),
+        response(10, MAIN, "resp_1", usage(1000, 600, 50, 20)),
+        response(10, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
+    ];
+    let archived = Path::new(&env.home).join(".codex/archived_sessions/rollout-fork.jsonl");
+    write_lines(&archived, &fork);
+    ingest(&app).unwrap();
+    // read by a version that did not keep it
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(raw);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, origin FROM msgs ORDER BY id"),
+        json!([
+            ["resp_1", "codex_work_desktop"],
+            ["resp_2", "codex_work_desktop"]
+        ])
     );
 }
 
@@ -576,6 +623,45 @@ fn a_database_from_before_codex_is_migrated() {
     rollout(&env, "main", &main_session());
     ingest(&app).unwrap();
     assert_eq!(rows(&app, sql), json!([["claude", 2], ["codex", 2]]));
+}
+
+#[test]
+fn each_reply_keeps_the_effort_of_its_turn_and_the_program_of_its_session() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let turn = |s: i64, effort: Value| {
+        let of = json!({"turn_id": "t", "cwd": "/work/demo", "model": "gpt-9", "effort": effort});
+        line(s, "turn_context", of)
+    };
+    let mut lines = main_session();
+    lines.extend([
+        turn(10, json!("high")),
+        response(11, MAIN, "resp_3", usage(1000, 0, 50, 20)),
+        turn(12, Value::Null),
+        response(13, MAIN, "resp_4", usage(1000, 0, 50, 20)),
+    ]);
+    rollout(&env, "main", &lines);
+    ingest(&app).unwrap();
+    let sql = "SELECT id, effort, origin FROM msgs ORDER BY id";
+    let kept = json!([
+        ["resp_1", null, "codex_work_desktop"],
+        ["resp_2", null, "codex_work_desktop"],
+        ["resp_3", "high", "codex_work_desktop"],
+        ["resp_4", null, "codex_work_desktop"]
+    ]);
+    assert_eq!(rows(&app, sql), kept);
+    let calls = "SELECT id, msg_id FROM tools";
+    let linked = rows(&app, calls);
+    // read by a version that did not keep them
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(raw);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, sql), kept);
+    assert_eq!(rows(&app, calls), linked);
 }
 
 #[test]

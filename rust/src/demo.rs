@@ -24,6 +24,8 @@ const BUSY_DAYS: i64 = 30;
 /// Days ago when the agents used the least have a session for sure: the page opens on the last 7 days and only offers
 /// the agents with something in them.
 const SURE_DAY: i64 = 2;
+/// Days ago when the 5 hours of the plan ran out.
+const REFUSED_DAYS: [i64; 3] = [3, 8, 17];
 const COMPACT_AT: i64 = 300_000;
 /// The compaction limit is the recommendation the demo already applied, so there are savings to show.
 const APPLIED: &str = "ctx";
@@ -45,6 +47,10 @@ enum Kind {
     Docs,
     Chat,
 }
+
+/// Where the sessions of Claude Code are opened from, and how hard their model thinks: the more, the longer it writes.
+const ORIGINS: [&str; 5] = ["cli", "cli", "claude-vscode", "claude-desktop", "sdk-cli"];
+const EFFORTS: [(&str, i64); 4] = [("medium", 2), ("medium", 2), ("high", 3), ("xhigh", 4)];
 
 const PROJECTS: [(&str, u64, &str, Kind); 5] = [
     ("/home/demo/code/acme/checkout-api", 5, OPUS, Kind::Code),
@@ -241,6 +247,11 @@ impl Rng {
     }
 }
 
+/// One of a list for each session, without using up the generator: the rest of the demo does not change with it.
+fn of_session<T: Copy>(sid: &str, of: &[T]) -> T {
+    of[sid.bytes().map(usize::from).sum::<usize>() % of.len()]
+}
+
 fn iso(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
@@ -251,6 +262,8 @@ struct Options {
     pause_at: Option<i64>,
     subagent: Option<&'static str>,
     huge_read: bool,
+    /// Ends with a message refused because the plan ran out.
+    refused: bool,
 }
 
 /// Lines with their time, so what would fall in the future can be left out.
@@ -351,7 +364,8 @@ impl<'a> Session<'a> {
     }
 
     fn record(&mut self, typ: &str, extra: Value) -> (DateTime<Utc>, Value) {
-        let mut d = json!({"type": typ, "sessionId": self.sid, "cwd": self.cwd, "timestamp": iso(self.t), "uuid": self.id("u")});
+        let mut d = json!({"type": typ, "sessionId": self.sid, "cwd": self.cwd, "timestamp": iso(self.t), "uuid": self.id("u"),
+            "entrypoint": of_session(&self.sid[..8], &ORIGINS)});
         if let Some(b) = self.branch {
             d["gitBranch"] = json!(b);
         }
@@ -373,7 +387,8 @@ impl<'a> Session<'a> {
         } else {
             Value::Array(tools)
         };
-        let mut extra = json!({"message": {
+        let (effort, length) = of_session(&self.sid[24..], &EFFORTS);
+        let mut extra = json!({"effort": effort, "message": {
             "id": self.id("msg"),
             "model": side.map_or(self.model, |(model, _)| model),
             "usage": {
@@ -381,7 +396,7 @@ impl<'a> Session<'a> {
                 "cache_read_input_tokens": self.ctx,
                 "cache_creation_input_tokens": written,
                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": written},
-                "output_tokens": self.rnd.int(250, 2_400),
+                "output_tokens": self.rnd.int(250, 2_400) * length / 2,
             },
             "content": content,
         }});
@@ -480,6 +495,23 @@ impl<'a> Session<'a> {
             }
             self.tick(30, 240);
         }
+        if o.refused {
+            let prompt = self.rnd.pick(&PROMPTS);
+            out.push(self.record(
+                "user",
+                json!({"message": {"role": "user", "content": prompt}}),
+            ));
+            self.tick(1, 3);
+            let reset = self.t + Duration::minutes(self.rnd.int(20, 110));
+            let id = self.id("msg");
+            out.push(self.record(
+                "assistant",
+                json!({"isApiErrorMessage": true, "error": "rate_limit",
+                    "quotaLimits": {"status": "rejected", "resetsAt": reset.timestamp(), "rateLimitType": "five_hour"},
+                    "message": {"id": id, "model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "content": [{"type": "text", "text": "You've hit your 5-hour limit"}]}}),
+            ));
+        }
         (out, agent)
     }
 }
@@ -571,12 +603,33 @@ pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<u
                 pause_at: (turns > 4 && rnd.chance(20)).then(|| rnd.int(2, turns - 1)),
                 subagent: rnd.chance(35).then(|| rnd.pick(&[OPUS, SONNET, HAIKU])),
                 huge_read: !light && rnd.chance(10),
+                refused: false,
             };
             let mut s = Session::new(&mut rnd, cwd, model, kind, start, turns);
             if light {
                 s.text_cap = 200;
             }
             save(&mut s, o)?;
+        }
+    }
+    // afternoons with several sessions at once, until the last one is refused; the rest does not depend on them
+    let mut own = Rng(rnd.0 ^ SEED);
+    for ago in REFUSED_DAYS {
+        let day = now - Duration::days(ago);
+        for (cwd, turns, refused) in [
+            (PROJECTS[1].0, 30, false),
+            (PROJECTS[0].0, 40, false),
+            (PROJECTS[0].0, 50, true),
+        ] {
+            let start = day.with_hour(13).unwrap_or(day);
+            let mut s = Session::new(&mut own, cwd, OPUS, Kind::Code, start, turns);
+            save(
+                &mut s,
+                Options {
+                    refused,
+                    ..Options::default()
+                },
+            )?;
         }
     }
     // two sessions still open, so "Right now" has something to show
@@ -636,7 +689,9 @@ fn rollout(
 ) -> Lines {
     let mut at = start;
     let session = parent.unwrap_or(sid);
-    let mut meta = json!({"id": sid, "session_id": session, "cwd": cwd, "originator": "codex_cli_rs", "git": {"branch": "main"}});
+    let origin = of_session(session, &["codex_cli_rs", "codex_cli_rs", "codex_vscode"]);
+    let (effort, length) = of_session(sid, &EFFORTS);
+    let mut meta = json!({"id": sid, "session_id": session, "cwd": cwd, "originator": origin, "git": {"branch": "main"}});
     if let Some(p) = parent {
         meta["parent_thread_id"] = json!(p);
         meta["thread_source"] = json!("guardian_review");
@@ -672,7 +727,7 @@ fn rollout(
         lines.push(rollout_line(
             at,
             "turn_context",
-            json!({"turn_id": turn, "cwd": cwd, "model": model}),
+            json!({"turn_id": turn, "cwd": cwd, "model": model, "effort": effort}),
         ));
         if parent.is_none() {
             lines.push(rollout_line(
@@ -683,7 +738,7 @@ fn rollout(
         }
         for step in 0..rnd.int(1, 4) {
             at += Duration::seconds(rnd.int(4, 25));
-            let out = rnd.int(150, 1_400);
+            let out = rnd.int(150, 1_400) * length / 2;
             lines.push(rollout_line(
                 at,
                 "token_usage_record",
@@ -823,7 +878,8 @@ fn opencode_messages(
             add(
                 at,
                 "assistant",
-                json!({"model": {"id": model, "providerID": provider}, "time": {"created": ms, "completed": ms + 2_000},
+                json!({"model": {"id": model, "providerID": provider, "variant": of_session(sid, &["default", "high"])},
+                    "time": {"created": ms, "completed": ms + 2_000},
                     "tokens": {"input": fresh, "output": out - reasoning, "reasoning": reasoning, "cache": {"read": cached, "write": 0}},
                     "content": [{"type": "tool", "id": format!("call_{sid}_{ms}_{step}"), "name": "bash", "state": {"status": "completed",
                         "input": {"command": rnd.pick(&COMMANDS)}, "content": [{"type": "text", "text": "x".repeat(chars as usize)}]}}]}),
@@ -919,6 +975,11 @@ fn pi_session(
             at,
             "session_info",
             json!({"name": rnd.pick(&OPENCODE_TITLES)}),
+        ));
+        lines.push(entry(
+            at,
+            "thinking_level_change",
+            json!({"thinkingLevel": of_session(sid, &["medium", "high"])}),
         ));
         let text = |size: usize| "x".repeat(size);
         let tool = |(name, size): (&str, usize)| json!({"name": name, "description": text(size)});
