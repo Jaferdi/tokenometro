@@ -28,6 +28,56 @@ pub struct Cause {
     pub cost: f64,
 }
 
+impl Cause {
+    /// In English and in Spanish.
+    fn reason(&self) -> (&'static str, &'static str) {
+        match (self.id, self.cost > 0.0) {
+            ("msgs", true) => ("you send more messages", "mandas más mensajes"),
+            ("msgs", false) => ("you send fewer messages", "mandas menos mensajes"),
+            ("turns", true) => (
+                "each message takes more turns",
+                "cada mensaje necesita más turnos",
+            ),
+            ("turns", false) => (
+                "each message takes fewer turns",
+                "cada mensaje necesita menos turnos",
+            ),
+            ("turns_day", true) => ("the agent takes more turns", "el agente hace más turnos"),
+            ("turns_day", false) => ("the agent takes fewer turns", "el agente hace menos turnos"),
+            ("ctx", true) => (
+                "each turn carries more context",
+                "cada turno lleva más contexto",
+            ),
+            ("ctx", false) => (
+                "each turn carries less context",
+                "cada turno lleva menos contexto",
+            ),
+            ("cache", true) => (
+                "less of the context is read from the cache",
+                "se lee menos contexto de la caché",
+            ),
+            ("cache", false) => (
+                "more of the context is read from the cache",
+                "se lee más contexto de la caché",
+            ),
+            ("write", true) => (
+                "writing to the cache costs more",
+                "escribir en la caché sale más caro",
+            ),
+            ("write", false) => (
+                "writing to the cache costs less",
+                "escribir en la caché sale más barato",
+            ),
+            ("reply", true) => ("the replies are longer", "las respuestas son más largas"),
+            ("reply", false) => ("the replies are shorter", "las respuestas son más cortas"),
+            ("price", true) => ("you use more expensive models", "usas modelos más caros"),
+            ("price", false) => ("you use cheaper models", "usas modelos más baratos"),
+            (_, true) => ("subagents spend more", "los subagentes gastan más"),
+            (_, false) => ("subagents spend less", "los subagentes gastan menos"),
+        }
+    }
+}
+
 pub struct Change {
     pub was: f64,
     pub now: f64,
@@ -262,58 +312,26 @@ impl Change {
         self.over && self.was > 0.0 && self.now > 0.0
     }
 
-    /// The main reason, to go after "mostly because"; None when the spend is about the same.
-    pub fn reason<'a>(&self, app: &'a App, ctx: &'a Ctx) -> Option<&'a str> {
-        let up = self.now > self.was;
-        if !self.explained() || (self.now - self.was).abs() < SAME * self.was {
+    /// The main reason, to go after "mostly because", and the next one if it does not explain even half of
+    /// the difference; None when the spend is about the same.
+    pub fn reason(&self, app: &App, ctx: &Ctx) -> Option<String> {
+        let diff = self.now - self.was;
+        if !self.explained() || diff.abs() < SAME * self.was {
             return None;
         }
-        let main = self.causes.iter().find(|c| (c.cost > 0.0) == up)?;
-        let (en, es) = match (main.id, up) {
-            ("msgs", true) => ("you send more messages", "mandas más mensajes"),
-            ("msgs", false) => ("you send fewer messages", "mandas menos mensajes"),
-            ("turns", true) => (
-                "each message takes more turns",
-                "cada mensaje necesita más turnos",
-            ),
-            ("turns", false) => (
-                "each message takes fewer turns",
-                "cada mensaje necesita menos turnos",
-            ),
-            ("turns_day", true) => ("the agent takes more turns", "el agente hace más turnos"),
-            ("turns_day", false) => ("the agent takes fewer turns", "el agente hace menos turnos"),
-            ("ctx", true) => (
-                "each turn carries more context",
-                "cada turno lleva más contexto",
-            ),
-            ("ctx", false) => (
-                "each turn carries less context",
-                "cada turno lleva menos contexto",
-            ),
-            ("cache", true) => (
-                "less of the context is read from the cache",
-                "se lee menos contexto de la caché",
-            ),
-            ("cache", false) => (
-                "more of the context is read from the cache",
-                "se lee más contexto de la caché",
-            ),
-            ("write", true) => (
-                "writing to the cache costs more",
-                "escribir en la caché sale más caro",
-            ),
-            ("write", false) => (
-                "writing to the cache costs less",
-                "escribir en la caché sale más barato",
-            ),
-            ("reply", true) => ("the replies are longer", "las respuestas son más largas"),
-            ("reply", false) => ("the replies are shorter", "las respuestas son más cortas"),
-            ("price", true) => ("you use more expensive models", "usas modelos más caros"),
-            ("price", false) => ("you use cheaper models", "usas modelos más baratos"),
-            (_, true) => ("subagents spend more", "los subagentes gastan más"),
-            (_, false) => ("subagents spend less", "los subagentes gastan menos"),
+        let tell = |c: &Cause| {
+            let (en, es) = c.reason();
+            ctx.tr(app, en, es).to_string()
         };
-        Some(ctx.tr(app, en, es))
+        let mut same_way = self.causes.iter().filter(|c| c.cost * diff > 0.0);
+        let main = same_way.next()?;
+        let next = same_way
+            .next()
+            .filter(|_| main.cost.abs() < diff.abs() / 2.0);
+        Some(match next {
+            Some(next) => format!("{} {} {}", tell(main), ctx.tr(app, "and", "y"), tell(next)),
+            None => tell(main),
+        })
     }
 
     pub fn json(&self, app: &App, ctx: &Ctx) -> Value {
@@ -344,7 +362,7 @@ impl Change {
         obj! {
             "was" => val_f(self.was),
             "now" => val_f(self.now),
-            "cause" => self.reason(app, ctx).map_or(Value::Null, val_s),
+            "cause" => self.reason(app, ctx).map_or(Value::Null, |why| val_s(&why)),
             "why" => Value::Array(why.collect()),
             "where" => Value::Array(top.iter().map(|(name, was, now)| {
                 obj! {"folder" => val_s(name), "was" => val_f(*was), "now" => val_f(*now)}

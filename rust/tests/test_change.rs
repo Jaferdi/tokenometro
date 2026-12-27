@@ -382,6 +382,52 @@ fn the_reason_goes_the_same_way_as_the_spend() {
 }
 
 #[test]
+fn a_small_difference_has_no_reason() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let longer = Turn {
+        inp: 1_030_000,
+        ..PLAIN
+    };
+    weeks(&app, (2, &[PLAIN; 4]), (2, &[longer; 4]));
+    let c = change(&app);
+    assert_eq!(c["cause"], Value::Null);
+    assert!(close(num(&c["why"][0]["cost"]), 0.48), "{c}");
+}
+
+#[test]
+fn a_reason_that_explains_less_than_half_is_told_with_the_next_one() {
+    let _g = lock();
+    let longer = Turn {
+        inp: 1_400_000,
+        ..PLAIN
+    };
+    let cases = [
+        // the messages are 54 % of it, and with a longer context, 38 %
+        (PLAIN, ["you send more messages", "mandas más mensajes"]),
+        (
+            longer,
+            [
+                "you send more messages and each message takes more turns",
+                "mandas más mensajes y cada mensaje necesita más turnos",
+            ],
+        ),
+    ];
+    for (turn, causes) in cases {
+        let _env = Env::new();
+        let app = App::new();
+        weeks(&app, (5, &[PLAIN; 10]), (8, &[turn; 24]));
+        for (lang, cause) in ["en", "es"].iter().zip(causes) {
+            let mut ctx = Ctx::new();
+            ctx.set_lang(lang, &app);
+            let r = data_by(&app, &ctx, 7, ALL, &app.cut_default(), ALL).unwrap();
+            assert_eq!(r["compare"]["change"]["cause"], cause);
+        }
+    }
+}
+
+#[test]
 fn the_folders_of_a_repository_count_as_one_place() {
     let _g = lock();
     let env = Env::new();
