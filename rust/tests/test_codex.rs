@@ -342,6 +342,47 @@ fn a_fork_that_replays_its_parent_adds_nothing() {
 }
 
 #[test]
+fn a_fork_read_first_does_not_say_where_its_parent_was_opened() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    // the archived ones are read first; a fork copies the replies of its parent with the time of the copy
+    let fork = [
+        line(
+            10,
+            "session_meta",
+            json!({"id": SUB, "forked_from_id": MAIN, "cwd": "/work/demo", "originator": "codex_cli_rs"}),
+        ),
+        line(
+            10,
+            "session_meta",
+            json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo", "originator": "codex_work_desktop"}),
+        ),
+        response(10, MAIN, "resp_1", usage(1000, 600, 50, 20)),
+        response(10, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
+    ];
+    let archived = Path::new(&env.home).join(".codex/archived_sessions/rollout-fork.jsonl");
+    write_lines(&archived, &fork);
+    ingest(&app).unwrap();
+    // read by a version that did not keep it
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(raw);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, origin FROM msgs ORDER BY id"),
+        json!([
+            ["resp_1", "codex_work_desktop"],
+            ["resp_2", "codex_work_desktop"]
+        ])
+    );
+}
+
+#[test]
 fn a_shell_command_list_reads_as_a_command() {
     let _g = lock();
     let env = Env::new();

@@ -142,11 +142,16 @@ fn usage(
     let sub = truthy(st.get("sub"));
     let model = either(st.get("model"), Some(&json!("?")));
     let [effort, origin] = ["effort", "origin"].map(|k| name_or_null(st.get(k)));
-    // one that was read before these two were kept
+    // one that was read before these two were kept; the copy of a fork has another time, and says nothing of it
     db::exec(
         con,
-        "UPDATE msgs SET effort=COALESCE(effort, ?), origin=COALESCE(origin, ?) WHERE id=?",
-        &[effort.clone(), origin.clone(), db::s(mid)],
+        "UPDATE msgs SET effort=COALESCE(effort, ?), origin=COALESCE(origin, ?) WHERE id=? AND ts=?",
+        &[
+            effort.clone(),
+            origin.clone(),
+            db::s(mid),
+            db::from_json(ts),
+        ],
     )?;
     let added = db::exec(
         con,
