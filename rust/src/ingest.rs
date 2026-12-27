@@ -453,6 +453,16 @@ fn or_zero(v: Option<&Value>) -> Value {
     }
 }
 
+/// A short name an agent wrote down, such as an effort level. Anything else counts as not written.
+pub(crate) fn name_or_null(v: Option<&Value>) -> SqlArg {
+    let name = v.and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        db::n()
+    } else {
+        db::s(&take_chars(name, 40))
+    }
+}
+
 fn num_sub(a: &Value, b: &Value) -> Result<Value, HErr> {
     let ia = match a {
         Value::Number(n) => n.as_i64().map(|x| (true, x, 0.0f64)),
@@ -1180,13 +1190,15 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
             con,
             // a forked session repeats the messages: they stay with whoever had them first
             "INSERT INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent,\
-             inp, cw5, cw1h, cr, out, think, web, branch, miss) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\
+             inp, cw5, cw1h, cr, out, think, web, branch, miss, effort, origin) \
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\
              ON CONFLICT(id) DO UPDATE SET \
              session=CASE WHEN excluded.sidechain<msgs.sidechain THEN excluded.session ELSE msgs.session END, \
              agent=CASE WHEN excluded.sidechain<msgs.sidechain THEN excluded.agent ELSE msgs.agent END, \
              sidechain=MIN(msgs.sidechain, excluded.sidechain), model=excluded.model, inp=excluded.inp, cw5=excluded.cw5, \
              cw1h=excluded.cw1h, cr=excluded.cr, out=excluded.out, think=excluded.think, \
-             web=excluded.web, miss=excluded.miss",
+             web=excluded.web, miss=excluded.miss, effort=COALESCE(msgs.effort, excluded.effort), \
+             origin=COALESCE(msgs.origin, excluded.origin)",
             &[
                 db::from_json(&mid),
                 db::from_json(&ts_val),
@@ -1207,6 +1219,8 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
                 db::from_json(&web),
                 branch,
                 if miss.is_null() { db::n() } else { db::from_json(&miss) },
+                name_or_null(dobj.get("effort")),
+                name_or_null(dobj.get("entrypoint")),
             ],
         )?;
         match oget(msg, "content") {

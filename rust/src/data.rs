@@ -3178,6 +3178,22 @@ pub fn data_by(
         "models".to_string(),
         Value::Array(models.iter().cloned().map(Value::Object).collect()),
     );
+    // two efforts can only be compared with the same model
+    for (key, by) in [
+        ("efforts", "src, model, effort"),
+        ("origins", "src, origin"),
+    ] {
+        let list = db::q(
+            &con,
+            &format!(
+                "SELECT {by}, COUNT(*) turns, COUNT(DISTINCT session) sessions, SUM({c_expr}) cost FROM msgs WHERE {w} \
+                 GROUP BY {by} ORDER BY cost DESC"
+            ),
+            &a,
+        )?;
+        let list = list.into_iter().map(Value::Object).collect();
+        res.insert(key.to_string(), Value::Array(list));
+    }
     let sources = db::q(
         &con,
         &format!(

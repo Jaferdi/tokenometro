@@ -48,6 +48,10 @@ enum Kind {
     Chat,
 }
 
+/// Where the sessions of Claude Code are opened from, and how hard their model thinks: the more, the longer it writes.
+const ORIGINS: [&str; 5] = ["cli", "cli", "claude-vscode", "claude-desktop", "sdk-cli"];
+const EFFORTS: [(&str, i64); 4] = [("medium", 2), ("medium", 2), ("high", 3), ("xhigh", 4)];
+
 const PROJECTS: [(&str, u64, &str, Kind); 5] = [
     ("/home/demo/code/acme/checkout-api", 5, OPUS, Kind::Code),
     ("/home/demo/code/acme/web-store", 4, OPUS, Kind::Code),
@@ -243,6 +247,11 @@ impl Rng {
     }
 }
 
+/// One of a list for each session, without using up the generator: the rest of the demo does not change with it.
+fn of_session<T: Copy>(sid: &str, of: &[T]) -> T {
+    of[sid.bytes().map(usize::from).sum::<usize>() % of.len()]
+}
+
 fn iso(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
@@ -355,7 +364,8 @@ impl<'a> Session<'a> {
     }
 
     fn record(&mut self, typ: &str, extra: Value) -> (DateTime<Utc>, Value) {
-        let mut d = json!({"type": typ, "sessionId": self.sid, "cwd": self.cwd, "timestamp": iso(self.t), "uuid": self.id("u")});
+        let mut d = json!({"type": typ, "sessionId": self.sid, "cwd": self.cwd, "timestamp": iso(self.t), "uuid": self.id("u"),
+            "entrypoint": of_session(&self.sid[..8], &ORIGINS)});
         if let Some(b) = self.branch {
             d["gitBranch"] = json!(b);
         }
@@ -377,7 +387,8 @@ impl<'a> Session<'a> {
         } else {
             Value::Array(tools)
         };
-        let mut extra = json!({"message": {
+        let (effort, length) = of_session(&self.sid[24..], &EFFORTS);
+        let mut extra = json!({"effort": effort, "message": {
             "id": self.id("msg"),
             "model": side.map_or(self.model, |(model, _)| model),
             "usage": {
@@ -385,7 +396,7 @@ impl<'a> Session<'a> {
                 "cache_read_input_tokens": self.ctx,
                 "cache_creation_input_tokens": written,
                 "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": written},
-                "output_tokens": self.rnd.int(250, 2_400),
+                "output_tokens": self.rnd.int(250, 2_400) * length / 2,
             },
             "content": content,
         }});
@@ -678,7 +689,9 @@ fn rollout(
 ) -> Lines {
     let mut at = start;
     let session = parent.unwrap_or(sid);
-    let mut meta = json!({"id": sid, "session_id": session, "cwd": cwd, "originator": "codex_cli_rs", "git": {"branch": "main"}});
+    let origin = of_session(session, &["codex_cli_rs", "codex_cli_rs", "codex_vscode"]);
+    let (effort, length) = of_session(sid, &EFFORTS);
+    let mut meta = json!({"id": sid, "session_id": session, "cwd": cwd, "originator": origin, "git": {"branch": "main"}});
     if let Some(p) = parent {
         meta["parent_thread_id"] = json!(p);
         meta["thread_source"] = json!("guardian_review");
@@ -714,7 +727,7 @@ fn rollout(
         lines.push(rollout_line(
             at,
             "turn_context",
-            json!({"turn_id": turn, "cwd": cwd, "model": model}),
+            json!({"turn_id": turn, "cwd": cwd, "model": model, "effort": effort}),
         ));
         if parent.is_none() {
             lines.push(rollout_line(
@@ -725,7 +738,7 @@ fn rollout(
         }
         for step in 0..rnd.int(1, 4) {
             at += Duration::seconds(rnd.int(4, 25));
-            let out = rnd.int(150, 1_400);
+            let out = rnd.int(150, 1_400) * length / 2;
             lines.push(rollout_line(
                 at,
                 "token_usage_record",
@@ -865,7 +878,8 @@ fn opencode_messages(
             add(
                 at,
                 "assistant",
-                json!({"model": {"id": model, "providerID": provider}, "time": {"created": ms, "completed": ms + 2_000},
+                json!({"model": {"id": model, "providerID": provider, "variant": of_session(sid, &["default", "high"])},
+                    "time": {"created": ms, "completed": ms + 2_000},
                     "tokens": {"input": fresh, "output": out - reasoning, "reasoning": reasoning, "cache": {"read": cached, "write": 0}},
                     "content": [{"type": "tool", "id": format!("call_{sid}_{ms}_{step}"), "name": "bash", "state": {"status": "completed",
                         "input": {"command": rnd.pick(&COMMANDS)}, "content": [{"type": "text", "text": "x".repeat(chars as usize)}]}}]}),
@@ -961,6 +975,11 @@ fn pi_session(
             at,
             "session_info",
             json!({"name": rnd.pick(&OPENCODE_TITLES)}),
+        ));
+        lines.push(entry(
+            at,
+            "thinking_level_change",
+            json!({"thinkingLevel": of_session(sid, &["medium", "high"])}),
         ));
         let text = |size: usize| "x".repeat(size);
         let tool = |(name, size): (&str, usize)| json!({"name": name, "description": text(size)});

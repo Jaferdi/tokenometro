@@ -3,7 +3,8 @@
 use crate::config::{client_of, App};
 use crate::db::{self, SqlArg};
 use crate::ingest::{
-    add_to, input_head, keep_startup, mark_used, parse_record, save_file_row, HErr, BATCH_LINES,
+    add_to, input_head, keep_startup, mark_used, name_or_null, parse_record, save_file_row, HErr,
+    BATCH_LINES,
 };
 use crate::pyfmt::{clen, dumps_ascii, py_str_value, py_truthy, Obj};
 use crate::timeutil::{local, parse_iso_keep_offset};
@@ -140,10 +141,18 @@ fn usage(
     let inp = (num("input_tokens") - cr - cw).max(0);
     let sub = truthy(st.get("sub"));
     let model = either(st.get("model"), Some(&json!("?")));
+    let [effort, origin] = ["effort", "origin"].map(|k| name_or_null(st.get(k)));
+    // one that was read before these two were kept
+    db::exec(
+        con,
+        "UPDATE msgs SET effort=COALESCE(effort, ?), origin=COALESCE(origin, ?) WHERE id=?",
+        &[effort.clone(), origin.clone(), db::s(mid)],
+    )?;
     let added = db::exec(
         con,
         "INSERT OR IGNORE INTO msgs(id, ts, day, hour, session, project, client, model, sidechain, agent, \
-         inp, cw5, cw1h, cr, out, think, web, branch, miss, src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,0,?,NULL,'codex')",
+         inp, cw5, cw1h, cr, out, think, web, branch, miss, src, effort, origin) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,0,?,NULL,'codex',?,?)",
         &[
             db::s(mid),
             db::from_json(ts),
@@ -154,13 +163,19 @@ fn usage(
             db::s(&client_of(app, cwd_of(st))),
             db::from_json(&model),
             db::i(sub as i64),
-            if sub { arg_of(st, "thread") } else { SqlArg::Null },
+            if sub {
+                arg_of(st, "thread")
+            } else {
+                SqlArg::Null
+            },
             db::i(inp),
             db::i(cw),
             db::i(cr),
             db::i(num("output_tokens")),
             db::i(num("reasoning_output_tokens")),
             arg_of(st, "branch"),
+            effort,
+            origin,
         ],
     )?;
     if let Some(Value::Array(calls)) = st.get("calls") {
@@ -283,12 +298,16 @@ fn handle(con: &Connection, app: &App, d: &Value, st: &mut Obj) -> Result<(), HE
             st.insert("forked".into(), json!(forked));
             st.insert("cwd".into(), cwd);
             st.insert("branch".into(), branch);
+            // of its own line, not of its parent's
+            st.entry("origin")
+                .or_insert_with(|| either(p.get("originator"), None));
         }
         "turn_context" => {
             let model = either(p.get("model"), st.get("model"));
             let cwd = either(p.get("cwd"), st.get("cwd"));
             st.insert("model".into(), model);
             st.insert("cwd".into(), cwd);
+            st.insert("effort".into(), either(p.get("effort"), None));
             st.remove("count");
         }
         "token_usage_record" => {

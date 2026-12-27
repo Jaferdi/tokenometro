@@ -183,6 +183,10 @@ fn handle(
             }
             return Ok(());
         }
+        "thinking_level_change" => {
+            st.insert("effort".into(), json!(str_in(d, "thinkingLevel")));
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -245,6 +249,9 @@ fn handle(
             }
         }
         "assistant" => {
+            // its own is the one it was sent with, after going through a router
+            let effort = str_in(&message, "thinkingLevel").or(str_in(st, "effort"));
+            m.effort = effort.map(str::to_string);
             m.request(con, &model, &used)?;
             for p in parts(&["toolCall", "tool_use"]) {
                 let Some(call) = str_in(p, "id") else {

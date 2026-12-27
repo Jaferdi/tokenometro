@@ -355,6 +355,14 @@ fn migrate(con: &Connection) -> Result<(), String> {
         )
         .map_err(err_str)?;
     }
+    if !table_columns(con, "msgs")?.iter().any(|c| c == "effort") {
+        // how hard the model was asked to think and the program the session was opened from: both are in the logs
+        con.execute_batch(
+            "ALTER TABLE msgs ADD COLUMN effort TEXT; ALTER TABLE msgs ADD COLUMN origin TEXT;
+             UPDATE files SET offset=0; DELETE FROM codex_files WHERE state LIKE '%\"sig\"%'",
+        )
+        .map_err(err_str)?;
+    }
     // the limits of the plan of Codex are in sessions that were already read, and so are the messages Claude Code refused
     for (index, sql) in [
         (

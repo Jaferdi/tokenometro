@@ -2,7 +2,7 @@
 
 mod support;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -124,6 +124,11 @@ fn full_panel_without_touching_the_user_and_nothing_left_behind() {
         "{codex:?}"
     );
     assert_eq!(r["plan_hits"].as_array().unwrap().len(), 3);
+    // every agent but Command Code, which does not say
+    let efforts = r["efforts"].as_array().unwrap();
+    let logged: Vec<&Value> = efforts.iter().filter(|x| !x["effort"].is_null()).collect();
+    assert_eq!(distinct(&json!(logged), "src"), agents - 1, "{efforts:?}");
+    assert!(distinct(&r["origins"], "origin") > 3, "{}", r["origins"]);
     assert!(r["kpi_range"]["cost"].as_f64().unwrap() > 0.0);
     assert!(distinct(&r["clients"], "client") > 1, "{}", r["clients"]);
     assert!(distinct(&r["models"], "model") > 1, "{}", r["models"]);

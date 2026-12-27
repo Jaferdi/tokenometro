@@ -369,6 +369,41 @@ fn sessions_read_before_the_cost_was_kept_get_it() {
 }
 
 #[test]
+fn the_variant_of_the_model_is_its_effort() {
+    let _g = lock();
+    let env = Env::new();
+    let oc = Oc::new(&env);
+    oc.tables(V2);
+    oc.session(MAIN, 0, None, "");
+    let mut with = assistant(1, tokens(10, 5, 0, 0, 0), json!([]), "gpt-9");
+    with["model"]["variant"] = json!("high");
+    oc.msg("msg_a", MAIN, 1, "assistant", with);
+    oc.assistant("msg_b", MAIN, 2, tokens(10, 5, 0, 0, 0), json!([]));
+    let old = Oc::kilo(&env, "kilo.db").with_version_1();
+    let mut data =
+        json!({"role": "assistant", "modelID": "gpt-9", "tokens": tokens(10, 5, 0, 0, 0)});
+    data["variant"] = json!("low");
+    old.add_v1("msg_9", 9, data, &[]);
+    let app = App::new();
+    ingest(&app).unwrap();
+    let sql = "SELECT src, model, effort, origin FROM msgs ORDER BY src DESC, id";
+    let kept = json!([
+        ["opencode", "gpt-9", "high", null],
+        ["opencode", "gpt-9", null, null],
+        ["kilo", "claude-opus-4-5", null, null],
+        ["kilo", "gpt-9", "low", null]
+    ]);
+    assert_eq!(rows(&app, sql), kept);
+    let con = db::connect(&app).unwrap();
+    con.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(con);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, sql), kept);
+}
+
+#[test]
 fn a_message_read_half_way_is_completed_later() {
     let _g = lock();
     let env = Env::new();
