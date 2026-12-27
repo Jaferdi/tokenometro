@@ -30,7 +30,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top"><b>What should I change?</b><br>A list built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
-    <td width="50%" valign="top"><b>Did it work?</b><br>What you have saved with each recommendation applied from the dashboard, and a before/after comparison around any date.</td>
+    <td width="50%" valign="top"><b>Did it work?</b><br>What you have saved with each recommendation applied from the dashboard, and a before/after comparison around any date that says where the difference comes from.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>What did this task cost?</b><br>Cost per git branch. If the name carries a ticket, every repo you touched for it adds up into one task.</td>
@@ -74,7 +74,7 @@
 | **Fixed cost per session** | What every session carries before you type anything: system prompt, built-in tools, each MCP server, skills, agents, your CLAUDE.md, the project's, rules, memory and what your hooks add. How much it cost in the period, and a card when an MCP server is loaded everywhere but hardly used, or when there are skills and agents you don't use. For Claude Code, Codex and Pi; OpenCode, Kilo Code and Command Code do not log what they load, so they only get the total. |
 | **Weekly summary** | Every Monday a Markdown file in `~/.claude/reports/` with last week's spend against the week before, top sessions and tasks, fixed cost and recommendations that changed. |
 | **Reports** | A monthly CSV per session or per client, to share or to bill a client, from the dashboard or the command line. |
-| **Before / after** | Pick the date of a change (a new setting, a new habit) and compare cost per message, context and compactions on each side. |
+| **Before / after** | Pick the date of a change (a new setting, a new habit) to see how much more or less you spend per day since then, and why: what part of the difference comes from the messages, the turns each one takes, the context, the cache, the length of the replies, the models or the subagents, and in which folders. If it has recently gone up by half or more, the page itself tells you at the top. |
 
 </details>
 
@@ -122,6 +122,7 @@ To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data
 ## Privacy
 
 - It only reads `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` if it exists, or the folders in `CLAUDE_CONFIG_DIR` (comma-separated). For its recommendations it also reads `settings.json`, `CLAUDE.md` and what it imports, the hooks and agents of your plugins, and what else each plugin brings (only which files it has and the keys of its manifest). Inside WSL it also reads the Windows one (`C:\Users\<you>\.claude`) when a single Windows user has it. Plus, if present, the last reading of the sub-meter plugin.
+- To know which repository each folder belongs to, it looks for `.git` in it and in the ones above; in a worktree it reads the line of that file that says where the repository is.
 - If you also use Codex, it reads its sessions from `~/.codex/sessions` and `~/.codex/archived_sessions` (or `CODEX_HOME`; inside WSL also the Windows `.codex` under the same rule), the thread titles from `session_index.jsonl` and three top-level keys of `config.toml` (`model`, `model_reasoning_effort`, `model_auto_compact_token_limit`), never its tables.
 - If you also use OpenCode, it reads its sessions from `opencode.db` and `opencode-*.db` in `~/.local/share/opencode` (or `XDG_DATA_HOME`, or the file in `OPENCODE_DB`; inside WSL also the Windows one under the same rule). It opens them read-only and only queries the session, message and part tables, never the ones with credentials nor `auth.json`. OpenCode versions that kept each session in JSON files are not read.
 - If you also use Kilo Code, it reads its sessions from `kilo.db`, `kilo-*.db` and `opencode-*.db` in `~/.local/share/kilo` in the same way, with `KILO_DB` instead of `OPENCODE_DB`. What you did with its old extension is not counted, because Kilo Code moved those tasks without their tokens; what you add to them now is.

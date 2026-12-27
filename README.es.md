@@ -30,7 +30,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Una lista hecha con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
-    <td width="50%" valign="top"><b>¿Ha funcionado?</b><br>Lo que has ahorrado con cada recomendación aplicada desde el panel, y una comparación antes/después de la fecha que elijas.</td>
+    <td width="50%" valign="top"><b>¿Ha funcionado?</b><br>Lo que has ahorrado con cada recomendación aplicada desde el panel, y una comparación antes/después de la fecha que elijas, que dice de dónde sale la diferencia.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto ha costado esta tarea?</b><br>Coste por rama de git. Si el nombre lleva un ticket, todos los repos que tocaste para él suman una sola tarea.</td>
@@ -74,7 +74,7 @@
 | **Coste fijo por sesión** | Lo que lleva cada sesión antes de que escribas nada: prompt de sistema, herramientas integradas, cada servidor MCP, skills, agentes, tu CLAUDE.md, el del proyecto, reglas, memoria y lo que añaden tus hooks. Cuánto costó en el periodo, y una tarjeta cuando un servidor MCP se carga en todas partes pero casi no se usa, o cuando hay skills y agentes que no usas. Para Claude Code, Codex y Pi; OpenCode, Kilo Code y Command Code no registran lo que cargan, así que solo sale su total. |
 | **Resumen semanal** | Cada lunes un Markdown en `~/.claude/reports/` con el gasto de la semana pasada frente a la anterior, las sesiones y tareas más caras, el coste fijo y las recomendaciones que cambiaron. |
 | **Informes** | Un CSV mensual por sesión o por cliente, para compartirlo o repercutirlo a un cliente, desde el panel o por consola. |
-| **Antes / después** | Elige la fecha de un cambio (un ajuste nuevo, una costumbre nueva) y compara el coste por mensaje, el contexto y las compactaciones a cada lado. |
+| **Antes / después** | Elige la fecha de un cambio (un ajuste nuevo, una costumbre nueva) y verás cuánto más o menos gastas al día desde entonces y por qué: qué parte de la diferencia sale de los mensajes, de los turnos que necesita cada uno, del contexto, de la caché, de lo largas que son las respuestas, de los modelos o de los subagentes, y en qué carpetas. Si hace poco ha subido la mitad o más, la propia página te lo dice arriba. |
 
 </details>
 
@@ -122,6 +122,7 @@ Para quitarlo: `tokenometro uninstall` (quita el hook y nuestra statusLine; los 
 ## Privacidad
 
 - Solo lee `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects` si existe, o las carpetas de `CLAUDE_CONFIG_DIR` (separadas por comas). Para sus recomendaciones lee además `settings.json`, `CLAUDE.md` y lo que este importa, los hooks y agentes de tus plugins, y qué más trae cada plugin (solo qué ficheros tiene y las claves de su manifiesto). Dentro de WSL lee también la de Windows (`C:\Users\<tú>\.claude`) si solo un usuario de Windows la tiene. Y, si existe, la última lectura del plugin sub-meter.
+- Para saber de qué repositorio es cada carpeta, mira si hay un `.git` en ella o en las de encima; en un worktree lee la línea de ese fichero que dice dónde está el repositorio.
 - Si también usas Codex, lee sus sesiones de `~/.codex/sessions` y `~/.codex/archived_sessions` (o de `CODEX_HOME`; dentro de WSL también el `.codex` de Windows con la misma regla), los títulos de los hilos de `session_index.jsonl` y tres claves de primer nivel de `config.toml` (`model`, `model_reasoning_effort`, `model_auto_compact_token_limit`), nunca sus tablas.
 - Si también usas OpenCode, lee sus sesiones de `opencode.db` y `opencode-*.db` en `~/.local/share/opencode` (o de `XDG_DATA_HOME`, o del fichero de `OPENCODE_DB`; dentro de WSL también la de Windows con la misma regla). Los abre en solo lectura y solo consulta las tablas de sesiones, mensajes y sus partes, nunca las de credenciales ni `auth.json`. No lee las versiones de OpenCode que guardaban cada sesión en ficheros JSON.
 - Si también usas Kilo Code, lee del mismo modo sus sesiones de `kilo.db`, `kilo-*.db` y `opencode-*.db` en `~/.local/share/kilo`, con `KILO_DB` en lugar de `OPENCODE_DB`. Lo que hiciste con su extensión antigua no se cuenta, porque Kilo Code trasladó esas tareas sin sus tokens; lo que les añadas ahora, sí.

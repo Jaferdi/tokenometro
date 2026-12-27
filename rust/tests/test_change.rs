@@ -1,0 +1,446 @@
+//! Why the spend changed between the two sides of a date: the causes, the folders and the texts that tell it.
+mod support;
+
+use chrono::Duration;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use support::*;
+use tokenometro::config::{App, Ctx, ALL};
+use tokenometro::data::data_by;
+use tokenometro::db::{self, i, s, SqlArg};
+use tokenometro::timeutil::today_local;
+
+const OPUS: &str = "claude-opus-5-5";
+const FABLE: &str = "claude-fable-5-1";
+
+#[derive(Clone, Copy)]
+struct Turn<'a> {
+    project: &'a str,
+    model: &'a str,
+    src: &'a str,
+    sub: bool,
+    inp: i64,
+    cw5: i64,
+    cw1h: i64,
+    cr: i64,
+    out: i64,
+}
+
+/// A turn that reads nine tenths of its context from the cache.
+const TURN: Turn = Turn {
+    project: "/work/demo",
+    model: OPUS,
+    src: "claude",
+    sub: false,
+    inp: 0,
+    cw5: 10_000,
+    cw1h: 0,
+    cr: 90_000,
+    out: 1_000,
+};
+
+/// A turn that costs 4 $.
+const PLAIN: Turn = Turn {
+    inp: 1_000_000,
+    cw5: 0,
+    cr: 0,
+    out: 0,
+    ..TURN
+};
+
+/// What was asked and answered so many days ago.
+fn day(app: &App, ago: i64, messages: usize, turns: &[Turn]) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let id = || s(&format!("x{}", N.fetch_add(1, Ordering::Relaxed)));
+    let con = db::connect(app).unwrap();
+    let day = (today_local() - Duration::days(ago)).to_string();
+    for _ in 0..messages {
+        db::exec(
+            &con,
+            "INSERT INTO prompts(uuid, day, session, client, chars, src) VALUES(?,?,'one','otros',10,'claude')",
+            &[id(), s(&day)],
+        )
+        .unwrap();
+    }
+    for t in turns {
+        let of: Vec<SqlArg> = vec![
+            id(),
+            s(&format!("{day}T10:00:00.000Z")),
+            s(&day),
+            s(t.project),
+            s(t.model),
+            s(t.src),
+            i(t.sub as i64),
+            i(t.inp),
+            i(t.cw5),
+            i(t.cw1h),
+            i(t.cr),
+            i(t.out),
+        ];
+        db::exec(
+            &con,
+            "INSERT INTO msgs(id, ts, day, project, model, src, sidechain, inp, cw5, cw1h, cr, out, hour, session, client, think, web) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,10,'one','otros',0,0)",
+            &of,
+        )
+        .unwrap();
+    }
+}
+
+/// The same day all through the week before the default date, and another one in the week since.
+fn weeks(app: &App, before: (usize, &[Turn]), after: (usize, &[Turn])) {
+    for ago in 1..=7 {
+        day(app, ago + 7, before.0, before.1);
+        day(app, ago, after.0, after.1);
+    }
+}
+
+fn compare(app: &App, cut: &str, src: &str) -> Value {
+    data_by(app, &Ctx::new(), 7, ALL, cut, src).unwrap()["compare"].clone()
+}
+
+fn change(app: &App) -> Value {
+    compare(app, &app.cut_default(), ALL)["change"].clone()
+}
+
+fn num(v: &Value) -> f64 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+#[test]
+fn a_single_cause_takes_the_whole_difference() {
+    let _g = lock();
+    let of = |t: Turn<'static>| (2, vec![t; 4]);
+    let usual = of(TURN);
+    let cases = [
+        (
+            "msgs",
+            (4, vec![TURN; 8]),
+            "you send more messages",
+            "you send fewer messages",
+        ),
+        (
+            "turns",
+            (2, vec![TURN; 8]),
+            "each message takes more turns",
+            "each message takes fewer turns",
+        ),
+        (
+            "ctx",
+            of(Turn {
+                cw5: 20_000,
+                cr: 180_000,
+                ..TURN
+            }),
+            "each turn carries more context",
+            "each turn carries less context",
+        ),
+        (
+            "cache",
+            of(Turn {
+                cw5: 50_000,
+                cr: 50_000,
+                ..TURN
+            }),
+            "less of the context is read from the cache",
+            "more of the context is read from the cache",
+        ),
+        (
+            "write",
+            of(Turn {
+                cw5: 0,
+                cw1h: 10_000,
+                ..TURN
+            }),
+            "writing to the cache costs more",
+            "writing to the cache costs less",
+        ),
+        (
+            "reply",
+            of(Turn { out: 3_000, ..TURN }),
+            "the replies are longer",
+            "the replies are shorter",
+        ),
+        (
+            "price",
+            of(Turn {
+                model: FABLE,
+                ..TURN
+            }),
+            "you use more expensive models",
+            "you use cheaper models",
+        ),
+        (
+            "subs",
+            (
+                2,
+                [vec![TURN; 4], vec![Turn { sub: true, ..TURN }]].concat(),
+            ),
+            "subagents spend more",
+            "subagents spend less",
+        ),
+    ];
+    for (id, other, up, down) in &cases {
+        for (before, after, cause) in [(&usual, other, up), (other, &usual, down)] {
+            let _env = Env::new();
+            let app = App::new();
+            weeks(&app, (before.0, &before.1), (after.0, &after.1));
+            let c = change(&app);
+            let diff = num(&c["now"]) - num(&c["was"]);
+            assert_eq!(diff > 0.0, cause == up, "{id}: {c}");
+            for part in c["why"].as_array().unwrap() {
+                let expected = if part["id"] == *id { diff } else { 0.0 };
+                assert!(close(num(&part["cost"]), expected), "{id}: {c}");
+            }
+            assert_eq!(c["why"][0]["id"], *id);
+            assert_eq!(c["cause"], **cause);
+        }
+    }
+}
+
+#[test]
+fn the_causes_add_up_to_the_difference_when_everything_changes() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let codex = Turn {
+        model: "gpt-5.2-codex",
+        src: "codex",
+        inp: 30_000,
+        cw5: 0,
+        cr: 70_000,
+        ..TURN
+    };
+    let helper = Turn {
+        sub: true,
+        model: "claude-haiku-4-5",
+        ..TURN
+    };
+    weeks(
+        &app,
+        (5, &[TURN, TURN, TURN, codex, helper]),
+        (
+            3,
+            &[
+                Turn {
+                    model: FABLE,
+                    cw5: 0,
+                    cw1h: 40_000,
+                    cr: 160_000,
+                    out: 2_500,
+                    ..TURN
+                },
+                TURN,
+                codex,
+                codex,
+                TURN,
+                TURN,
+                helper,
+                helper,
+                helper,
+            ],
+        ),
+    );
+    let all = compare(&app, &app.cut_default(), ALL);
+    let c = &all["change"];
+    let why = c["why"].as_array().unwrap();
+    let costs: Vec<f64> = why.iter().map(|x| num(&x["cost"])).collect();
+    let (was, now) = (num(&c["was"]), num(&c["now"]));
+    assert!(close(costs.iter().sum::<f64>(), now - was), "{c}");
+    assert!(close(was, num(&all["before"]["cost_day"])), "{all}");
+    assert!(close(now, num(&all["after"]["cost_day"])), "{all}");
+    assert_eq!(why.len(), 8);
+    assert!(
+        costs.windows(2).all(|x| x[0].abs() >= x[1].abs()),
+        "the largest goes first: {costs:?}"
+    );
+    let of = |id: &str| why.iter().find(|x| x["id"] == id).unwrap();
+    assert_eq!(num(&of("msgs")["was"]), 5.0);
+    assert_eq!(num(&of("turns")["was"]), 0.8);
+    assert_eq!(num(&of("turns")["now"]), 2.0);
+    assert_eq!(num(&of("ctx")["was"]), 100_000.0);
+    assert_eq!(of("price")["was"]["model"], OPUS);
+    assert_eq!(of("price")["now"]["model"], FABLE);
+    let share = num(&of("price")["now"]["share"]);
+    assert!(share > 0.4 && share < 0.9, "{share}");
+    // one agent alone is explained with its own figures
+    let one = compare(&app, &app.cut_default(), "codex");
+    let ids: Vec<&Value> = one["change"]["why"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| &x["id"])
+        .collect();
+    assert!(close(
+        num(&one["change"]["now"]),
+        num(&one["after"]["cost_day"])
+    ));
+    // its messages are not in the records: the turns are counted by day
+    assert!(ids.contains(&&json!("turns_day")) && ids.contains(&&json!("subs_day")));
+    assert!(!ids.contains(&&json!("msgs")) && !ids.contains(&&json!("turns")));
+}
+
+#[test]
+fn both_sides_have_the_same_whole_days() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    weeks(&app, (1, &[PLAIN]), (1, &[PLAIN]));
+    day(&app, 0, 9, &[PLAIN; 9]);
+    let ago = |n: i64| (today_local() - Duration::days(n)).to_string();
+    let c = compare(&app, &app.cut_default(), ALL);
+    assert_eq!(
+        json!([c["before"]["frm"], c["before"]["to"], c["before"]["days"]]),
+        json!([ago(14), ago(8), 7])
+    );
+    assert_eq!(
+        json!([c["after"]["frm"], c["after"]["to"], c["after"]["days"]]),
+        json!([ago(7), ago(1), 7]),
+        "today is not over"
+    );
+    assert_eq!(num(&c["after"]["cost_day"]), 4.0);
+    assert_eq!(c["change"]["cause"], Value::Null, "nothing has changed");
+    // the date can be today, and then there is nothing else to compare with yesterday
+    let c = compare(&app, &ago(0), ALL);
+    assert_eq!(
+        json!([c["before"]["to"], c["before"]["days"], c["after"]["to"]]),
+        json!([ago(1), 1, ago(0)])
+    );
+    assert_eq!(num(&c["change"]["now"]), 36.0);
+}
+
+#[test]
+fn a_side_without_spend_leaves_nothing_to_explain() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    day(&app, 3, 2, &[PLAIN]);
+    let c = change(&app);
+    assert_eq!(c["cause"], Value::Null);
+    assert_eq!(c["where"], json!([]));
+    for part in c["why"].as_array().unwrap() {
+        assert_eq!(part["cost"], Value::Null, "{c}");
+    }
+    // the figures of the other side are still there to see
+    let turns = |c: &Value| {
+        let all = c["why"].as_array().unwrap();
+        all.iter().find(|x| x["id"] == "turns").cloned().unwrap()
+    };
+    assert_eq!(turns(&c)["was"], Value::Null);
+    assert_eq!(num(&turns(&c)["now"]), 0.5);
+}
+
+#[test]
+fn what_a_side_cannot_tell_is_taken_as_unchanged() {
+    let _g = lock();
+    let helper = Turn { sub: true, ..PLAIN };
+    let cases = [
+        // only subagents worked before: there is no context nor reply to compare with
+        ("turns", (1, vec![helper]), [0.0, 1.0]),
+        // no message is known before: the turns of both sides are counted by day
+        ("turns_day", (0, vec![helper, TURN]), [1.0, 1.0]),
+    ];
+    for (id, before, turns) in &cases {
+        let _env = Env::new();
+        let app = App::new();
+        weeks(&app, (before.0, &before.1), (1, &[helper, TURN]));
+        let c = change(&app);
+        let diff = num(&c["now"]) - num(&c["was"]);
+        let why = c["why"].as_array().unwrap();
+        let part = why.iter().find(|x| x["id"] == *id).unwrap();
+        assert_eq!([&part["was"], &part["now"]].map(num), *turns, "{c}");
+        for part in why {
+            let expected = if part["id"] == *id { diff } else { 0.0 };
+            assert!(close(num(&part["cost"]), expected), "{id}: {c}");
+        }
+    }
+}
+
+#[test]
+fn the_reason_goes_the_same_way_as_the_spend() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let long = Turn {
+        inp: 2_000_000,
+        ..PLAIN
+    };
+    weeks(&app, (4, &[PLAIN; 4]), (1, &[long; 3]));
+    let c = change(&app);
+    assert_eq!([&c["was"], &c["now"]].map(num), [16.0, 24.0]);
+    // that there are fewer messages weighs most, but it is not what raises it
+    assert_eq!(c["why"][0]["id"], "msgs");
+    assert_eq!(c["cause"], "each message takes more turns");
+}
+
+#[test]
+fn the_folders_of_a_repository_count_as_one_place() {
+    let _g = lock();
+    let env = Env::new();
+    std::fs::write(
+        env.app_path("clients.json"),
+        r#"{"projects": {"The shop": ["/work/shop/"]}}"#,
+    )
+    .unwrap();
+    let app = App::new();
+    let home = std::path::Path::new(&env.home);
+    let at = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+    std::fs::create_dir_all(home.join("dev/api/.git/worktrees/fix")).unwrap();
+    std::fs::create_dir_all(home.join("dev/api/web")).unwrap();
+    std::fs::create_dir_all(home.join("trees/fix")).unwrap();
+    std::fs::write(
+        home.join("trees/fix/.git"),
+        format!("gitdir: {}\n", at("dev/api/.git/worktrees/fix")),
+    )
+    .unwrap();
+    let (api, web, tree) = (at("dev/api"), at("dev/api/web"), at("trees/fix"));
+    let gone = at("dev/api/.claude/worktrees/merry-otter-1a2b3c");
+    let to = |project| Turn { project, ..PLAIN };
+    let few = ["/work/a", "/work/b", "/work/c", "/work/d", "/work/e"].map(to);
+    weeks(
+        &app,
+        (1, &[to(&api), to("/work/shop/x")]),
+        (
+            1,
+            &[
+                &[to(&api), to(&web), to(&tree), to(&gone)][..],
+                &[to("/work/shop/y"), to("/work/shop/z"), to("/work/shop/z")],
+                &few,
+            ]
+            .concat(),
+        ),
+    );
+    let c = change(&app);
+    assert_eq!(
+        c["where"],
+        json!([
+            {"folder": "~/dev/api", "was": 4.0, "now": 16.0},
+            {"folder": "The shop", "was": 4.0, "now": 12.0},
+            {"folder": "/work/a", "was": 0.0, "now": 4.0},
+            {"folder": "/work/b", "was": 0.0, "now": 4.0},
+            {"folder": "/work/c", "was": 0.0, "now": 4.0},
+        ])
+    );
+    assert_eq!(c["others"], json!({"n": 2, "was": 0.0, "now": 8.0}));
+}
+
+/// VS Code writes it in lower case and the terminal in upper case.
+#[test]
+fn the_letter_of_the_disk_does_not_split_a_folder() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let to = |project| Turn { project, ..PLAIN };
+    weeks(
+        &app,
+        (1, &[to("d:\\x\\api")]),
+        (1, &[to("D:\\x\\api"), to("d:\\x\\api")]),
+    );
+    assert_eq!(
+        change(&app)["where"],
+        json!([{"folder": "D:/x/api", "was": 4.0, "now": 8.0}])
+    );
+}
