@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 
 pub const CTX_LIMIT: i64 = 300_000;
 pub const LIVE_MIN: i64 = 20;
+pub(crate) const SESSIONS_SHOWN: usize = 60;
 
 pub fn fmt_tok(ctx: &Ctx, app: &App, n: f64) -> String {
     let n = if n == 0.0 { 0.0 } else { n };
@@ -486,6 +487,34 @@ fn split_sids(v: &Value) -> Vec<String> {
     }
 }
 
+/// The branch, and its folders, of the sessions that logged none but typed it in a git command.
+pub(crate) fn guessed_branches(
+    con: &Connection,
+    ids: &[Value],
+) -> Result<HashMap<String, (String, HashSet<String>)>, String> {
+    let mut cmds: HashMap<String, Vec<String>> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let ph = vec!["?"; chunk.len()].join(",");
+        let args: Vec<SqlArg> = chunk.iter().map(db::from_json).collect();
+        let sql = format!(
+            "SELECT session, input_head FROM tools WHERE name IN ('Bash','PowerShell') AND input_head LIKE '%git %' AND session IN ({}) ORDER BY rowid",
+            ph
+        );
+        for r in db::q(con, &sql, &args)? {
+            cmds.entry(str_of(&r, "session"))
+                .or_default()
+                .push(str_of(&r, "input_head"));
+        }
+    }
+    Ok(cmds
+        .into_iter()
+        .filter_map(|(sid, list)| {
+            let (branch, repos) = branches_from_commands(&list);
+            Some((sid, (branch?, repos)))
+        })
+        .collect())
+}
+
 /// Cost by git branch: whoever works with tickets in branch names sees tasks; everyone else, branches.
 pub fn branches(
     con: &Connection,
@@ -529,35 +558,9 @@ pub fn branches(
             .iter()
             .map(|r| r.get("session").cloned().unwrap_or(Value::Null))
             .collect();
-        let mut cmds: Vec<(String, Vec<String>)> = Vec::new();
-        for chunk in ids.chunks(500) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let mut args: Vec<SqlArg> = chunk.iter().map(db::from_json).collect();
-            let sql = format!(
-                "SELECT session, input_head FROM tools WHERE name IN ('Bash','PowerShell') AND input_head LIKE '%git %' AND session IN ({}) ORDER BY rowid",
-                ph
-            );
-            let rows = db::q(con, &sql, &args)?;
-            for r in rows {
-                let sid = str_of(&r, "session");
-                let head = str_of(&r, "input_head");
-                if let Some(e) = cmds.iter_mut().find(|(s, _)| *s == sid) {
-                    e.1.push(head);
-                } else {
-                    cmds.push((sid, vec![head]));
-                }
-            }
-            args.clear();
-        }
+        let mut guessed = guessed_branches(con, &ids)?;
         for r in &loose {
-            let session = str_of(r, "session");
-            let list = cmds
-                .iter()
-                .find(|(s, _)| *s == session)
-                .map(|(_, c)| c.clone())
-                .unwrap_or_default();
-            let (b, repos) = branches_from_commands(&list);
-            if let Some(b) = b {
+            if let Some((b, repos)) = guessed.remove(&str_of(r, "session")) {
                 raw.push(BranchRaw {
                     branch: b,
                     project: str_of(r, "project"),
@@ -3045,6 +3048,94 @@ pub fn cached(
     Ok(body)
 }
 
+/// What the part of the context above the limit cost in a reply.
+fn over_expr(t: &Obj) -> String {
+    format!(
+        "(CASE WHEN sidechain=0 AND {ctx}>{limit} THEN ({tcr}+{tcw}+{tinp})*(1-{limit}.0/{ctx}) ELSE 0 END)",
+        ctx = "(inp+cw5+cw1h+cr)",
+        limit = CTX_LIMIT,
+        tcr = str_of(t, "cr"),
+        tcw = str_of(t, "cw"),
+        tinp = str_of(t, "inp")
+    )
+}
+
+/// The costliest sessions among the replies of `w`, as the list shows them: all but `fit`.
+pub(crate) fn costliest_sessions(
+    con: &Connection,
+    c_expr: &str,
+    t: &Obj,
+    w: &str,
+    a: &[SqlArg],
+    since: &str,
+) -> Result<Vec<Obj>, String> {
+    let [t_inp, t_out, t_cr, t_cw] = ["inp", "out", "cr", "cw"].map(|k| str_of(t, k));
+    let t_think = t_out.replace("out*", "think*");
+    let mut sessions = db::q(
+        con,
+        &format!(
+            "SELECT m.session, (SELECT t.title FROM titles t WHERE t.session=m.session) title, (SELECT f.project FROM msgs f WHERE f.session=m.session GROUP BY f.project ORDER BY COUNT(*) DESC LIMIT 1) project, MIN(m.src) src, MIN(m.ts) first, MAX(m.ts) last, SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx, SUM(CASE WHEN m.sidechain=1 THEN {} ELSE 0 END) sub_cost, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cr, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cw, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_inp, SUM(CASE WHEN m.sidechain=0 THEN {} - {} ELSE 0 END) c_out, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_think, SUM({}) over, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND p.day >= '{since}') prompts, (SELECT COUNT(*) FROM compacts c WHERE c.session=m.session AND c.sidechain=0 AND c.day >= '{since}') compacts FROM msgs m WHERE {} GROUP BY m.session ORDER BY cost DESC LIMIT {SESSIONS_SHOWN}",
+            c_expr, c_expr, t_cr, t_cw, t_inp, t_out, t_think, t_think, over_expr(t), w
+        ),
+        a,
+    )?;
+    let ids: Vec<Value> = sessions
+        .iter()
+        .map(|x| x.get("session").cloned().unwrap_or(Value::Null))
+        .collect();
+    if !ids.is_empty() {
+        let tw = format!("{} AND session IN ({})", w, vec!["?"; ids.len()].join(","));
+        let mut targs: Vec<SqlArg> = a.to_vec();
+        targs.extend(ids.iter().map(db::from_json));
+        let top_rows = db::q(
+            con,
+            &format!("SELECT session, name, COUNT(*) calls, SUM(result_chars) chars FROM tools WHERE {} GROUP BY session, name", tw),
+            &targs,
+        )?;
+        let mut top: Vec<(String, Obj)> = Vec::new();
+        for r in &top_rows {
+            let sid = str_of(r, "session");
+            let chars = r.get("chars").and_then(num_f).unwrap_or(0.0);
+            match top.iter_mut().find(|(s, _)| *s == sid) {
+                Some((_, cur)) => {
+                    if chars > cur.get("chars").and_then(num_f).unwrap_or(0.0) {
+                        *cur = r.clone();
+                    }
+                }
+                None => {
+                    if chars > 0.0 {
+                        top.push((sid, r.clone()));
+                    }
+                }
+            }
+        }
+        for x in sessions.iter_mut() {
+            let sid = str_of(x, "session");
+            let tt = top.iter().find(|(s, _)| *s == sid).map(|(_, r)| r.clone());
+            let val = match tt {
+                Some(t) => obj! {
+                    "name" => t.get("name").cloned().unwrap_or(Value::Null),
+                    "calls" => t.get("calls").cloned().unwrap_or(Value::Null),
+                    "chars" => t.get("chars").cloned().unwrap_or(Value::Null),
+                },
+                None => Value::Null,
+            };
+            x.insert("top_tool".to_string(), val);
+        }
+    }
+    Ok(sessions)
+}
+
+/// Adds the model that would have been enough for each session, from what `model_fit` found.
+pub(crate) fn add_fit(sessions: &mut [Obj], fits: &Obj) {
+    for x in sessions {
+        let fit = fits
+            .get("by_session")
+            .and_then(|v| v.get(str_of(x, "session")));
+        x.insert("fit".to_string(), fit.cloned().unwrap_or(Value::Null));
+    }
+}
+
 pub fn data_by(
     app: &App,
     ctx: &Ctx,
@@ -3085,10 +3176,7 @@ pub fn data_by(
     let t_think = t_out.replace("out*", "think*");
     let ctx_expr = "(inp+cw5+cw1h+cr)";
     let tot_expr = "inp+cw5+cw1h+cr+out";
-    let ov = format!(
-        "(CASE WHEN sidechain=0 AND {ctx}>{limit} THEN ({tcr}+{tcw}+{tinp})*(1-{limit}.0/{ctx}) ELSE 0 END)",
-        ctx = ctx_expr, limit = CTX_LIMIT, tcr = t_cr, tcw = t_cw, tinp = t_inp
-    );
+    let ov = over_expr(&t);
     let today_date = timeutil::today_local();
     let today = today_date.format("%Y-%m-%d").to_string();
     let since = (today_date - Duration::days(days - 1))
@@ -3218,14 +3306,7 @@ pub fn data_by(
         "clients".to_string(),
         Value::Array(clients.into_iter().map(Value::Object).collect()),
     );
-    let mut sessions = db::q(
-        &con,
-        &format!(
-            "SELECT m.session, t.title, (SELECT f.project FROM msgs f WHERE f.session=m.session GROUP BY f.project ORDER BY COUNT(*) DESC LIMIT 1) project, MIN(m.src) src, MIN(m.ts) first, MAX(m.ts) last, SUM(CASE WHEN m.sidechain=0 THEN 1 ELSE 0 END) turns, SUM({}) cost, MAX(CASE WHEN m.sidechain=0 THEN m.inp+m.cw5+m.cw1h+m.cr END) peak_ctx, SUM(CASE WHEN m.sidechain=1 THEN {} ELSE 0 END) sub_cost, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cr, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_cw, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_inp, SUM(CASE WHEN m.sidechain=0 THEN {} - {} ELSE 0 END) c_out, SUM(CASE WHEN m.sidechain=0 THEN {} ELSE 0 END) c_think, SUM({}) over, (SELECT COUNT(*) FROM prompts p WHERE p.session=m.session AND p.day >= '{since}') prompts, (SELECT COUNT(*) FROM compacts c WHERE c.session=m.session AND c.sidechain=0 AND c.day >= '{since}') compacts FROM msgs m LEFT JOIN titles t ON t.session=m.session WHERE {} GROUP BY m.session ORDER BY cost DESC LIMIT 60",
-            c_expr, c_expr, t_cr, t_cw, t_inp, t_out, t_think, t_think, ov, w.replace("day", "m.day").replace("client", "m.client").replace("src", "m.src")
-        ),
-        &a,
-    )?;
+    let mut sessions = costliest_sessions(&con, &c_expr, &t, &w, &a, &since)?;
     let tools = db::q(
         &con,
         &format!(
@@ -3593,64 +3674,8 @@ pub fn data_by(
         }
     }
 
-    let ids: Vec<Value> = sessions
-        .iter()
-        .map(|x| x.get("session").cloned().unwrap_or(Value::Null))
-        .collect();
-    if !ids.is_empty() {
-        let tw = format!("{} AND session IN ({})", w, vec!["?"; ids.len()].join(","));
-        let mut targs: Vec<SqlArg> = a.clone();
-        targs.extend(ids.iter().map(db::from_json));
-        let top_rows = db::q(
-            &con,
-            &format!("SELECT session, name, COUNT(*) calls, SUM(result_chars) chars FROM tools WHERE {} GROUP BY session, name", tw),
-            &targs,
-        )?;
-        let mut top: Vec<(String, Obj)> = Vec::new();
-        for r in &top_rows {
-            let sid = str_of(r, "session");
-            let chars = r.get("chars").and_then(num_f).unwrap_or(0.0);
-            match top.iter_mut().find(|(s, _)| *s == sid) {
-                Some((_, cur)) => {
-                    if chars > cur.get("chars").and_then(num_f).unwrap_or(0.0) {
-                        *cur = r.clone();
-                    }
-                }
-                None => {
-                    if chars > 0.0 {
-                        top.push((sid, r.clone()));
-                    }
-                }
-            }
-        }
-        for x in sessions.iter_mut() {
-            let sid = str_of(x, "session");
-            let tt = top.iter().find(|(s, _)| *s == sid).map(|(_, r)| r.clone());
-            let val = match tt {
-                Some(t) => obj! {
-                    "name" => t.get("name").cloned().unwrap_or(Value::Null),
-                    "calls" => t.get("calls").cloned().unwrap_or(Value::Null),
-                    "chars" => t.get("chars").cloned().unwrap_or(Value::Null),
-                },
-                None => Value::Null,
-            };
-            x.insert("top_tool".to_string(), val);
-        }
-    }
-
     let mf = model_fit(&con, ctx, app, &wc, &a, &c_expr, &prices)?;
-    let by_session = mf
-        .get("by_session")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    for x in sessions.iter_mut() {
-        let sid = str_of(x, "session");
-        x.insert(
-            "fit".to_string(),
-            by_session.get(&sid).cloned().unwrap_or(Value::Null),
-        );
-    }
+    add_fit(&mut sessions, &mf);
     if let Some(r) = mf.get("rec").filter(|v| py_truthy(v)) {
         if let Some(m) = r.as_object() {
             recs.push(m.clone());
