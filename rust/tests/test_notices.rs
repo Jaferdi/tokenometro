@@ -334,6 +334,31 @@ fn a_window_that_is_back_is_no_news_while_the_other_is_used_up() {
 }
 
 #[test]
+fn one_that_fails_is_tried_again_and_does_not_take_the_others_with_it() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    set(&app, "1", "en");
+    let limits = [
+        ("five_hour", 92.0, at(90)),
+        ("seven_day", 95.0, at(2 * DAY)),
+    ];
+    read_plan(&env, 1, &limits);
+    let mut tries = Vec::new();
+    let end = notices::watch(&app, at(0), &mut |_, title, _| {
+        tries.push(title.to_string());
+        match tries.len() {
+            4 => Ok(()),
+            n => Err(format!("no answer {n}")),
+        }
+    });
+    let [hours, week] = ["8% of the 5-hour", "5% of the weekly"];
+    let wanted = [hours, hours, week, week].map(|w| format!("Claude: {w} window left"));
+    assert_eq!(tries, wanted);
+    assert_eq!(end, Err("no answer 2".to_string()));
+}
+
+#[test]
 fn the_plan_of_codex_too() {
     let _g = lock();
     let env = Env::new();

@@ -102,10 +102,13 @@ pub fn watch(app: &App, now: DateTime<Utc>, show: &mut Show) -> Result<(), Strin
     };
     let mut ctx = Ctx::new();
     ctx.set_lang(&lang, app);
+    let mut end = Ok(());
     for (title, body) in news(&con, app, &ctx, now)? {
-        show(app, &title, &body)?;
+        // it will not be told again, and PowerShell can take too long the first time
+        let shown = show(app, &title, &body).or_else(|_| show(app, &title, &body));
+        end = end.and(shown);
     }
-    Ok(())
+    end
 }
 
 /// A window of a plan as the page shows it now.
