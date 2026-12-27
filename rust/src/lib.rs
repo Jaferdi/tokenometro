@@ -15,6 +15,7 @@ pub mod prices;
 pub mod pyfmt;
 pub mod recs;
 pub mod reports;
+pub mod search;
 pub mod server;
 pub mod settings;
 pub mod start;
