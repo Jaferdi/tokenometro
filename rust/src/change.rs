@@ -4,6 +4,7 @@ use crate::data::{fmt_tok, repo_root};
 use crate::db::{self, s, SqlArg};
 use crate::obj;
 use crate::pyfmt::*;
+use crate::timeutil::today_local;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -27,9 +28,61 @@ pub struct Cause {
     pub cost: f64,
 }
 
+impl Cause {
+    /// In English and in Spanish.
+    fn reason(&self) -> (&'static str, &'static str) {
+        match (self.id, self.cost > 0.0) {
+            ("msgs", true) => ("you send more messages", "mandas más mensajes"),
+            ("msgs", false) => ("you send fewer messages", "mandas menos mensajes"),
+            ("turns", true) => (
+                "each message takes more turns",
+                "cada mensaje necesita más turnos",
+            ),
+            ("turns", false) => (
+                "each message takes fewer turns",
+                "cada mensaje necesita menos turnos",
+            ),
+            ("turns_day", true) => ("the agent takes more turns", "el agente hace más turnos"),
+            ("turns_day", false) => ("the agent takes fewer turns", "el agente hace menos turnos"),
+            ("ctx", true) => (
+                "each turn carries more context",
+                "cada turno lleva más contexto",
+            ),
+            ("ctx", false) => (
+                "each turn carries less context",
+                "cada turno lleva menos contexto",
+            ),
+            ("cache", true) => (
+                "less of the context is read from the cache",
+                "se lee menos contexto de la caché",
+            ),
+            ("cache", false) => (
+                "more of the context is read from the cache",
+                "se lee más contexto de la caché",
+            ),
+            ("write", true) => (
+                "writing to the cache costs more",
+                "escribir en la caché sale más caro",
+            ),
+            ("write", false) => (
+                "writing to the cache costs less",
+                "escribir en la caché sale más barato",
+            ),
+            ("reply", true) => ("the replies are longer", "las respuestas son más largas"),
+            ("reply", false) => ("the replies are shorter", "las respuestas son más cortas"),
+            ("price", true) => ("you use more expensive models", "usas modelos más caros"),
+            ("price", false) => ("you use cheaper models", "usas modelos más baratos"),
+            (_, true) => ("subagents spend more", "los subagentes gastan más"),
+            (_, false) => ("subagents spend less", "los subagentes gastan menos"),
+        }
+    }
+}
+
 pub struct Change {
     pub was: f64,
     pub now: f64,
+    /// Whether the last day is over: part of a day cannot be compared with whole ones.
+    pub over: bool,
     /// The one that weighs most first.
     pub causes: Vec<Cause>,
     /// The model with most of the spend of the main conversation on each side, and its part of it.
@@ -141,7 +194,21 @@ fn linked_repository(root: &str) -> Option<String> {
         .trim_start_matches("gitdir:")
         .trim()
         .split_once("/.git/worktrees/")?;
-    Path::new(repo).is_absolute().then(|| repo.to_string())
+    // since git 2.48 it can be told from the worktree: ../api
+    let whole = repo.starts_with('/') || repo.as_bytes().get(1) == Some(&b':');
+    let mut at: Vec<&str> = if whole {
+        Vec::new()
+    } else {
+        root.split('/').collect()
+    };
+    for part in repo.split('/') {
+        if part == ".." {
+            at.pop();
+        } else {
+            at.push(part);
+        }
+    }
+    Some(at.join("/"))
 }
 
 fn place(app: &App, ctx: &Ctx, project: &str) -> String {
@@ -246,6 +313,7 @@ pub fn change(
     Ok(Change {
         was: (a.main() + a.subs) / days[0],
         now: (b.main() + b.subs) / days[1],
+        over: to < today_local().to_string().as_str(),
         causes,
         models: [a.top_model(), b.top_model()],
         folders,
@@ -255,61 +323,37 @@ pub fn change(
 impl Change {
     /// With nothing spent on one side there is no change to explain, only a start or an end.
     pub fn explained(&self) -> bool {
-        self.was > 0.0 && self.now > 0.0
+        self.over && self.was > 0.0 && self.now > 0.0
     }
 
-    /// The main reason, to go after "mostly because"; None when the spend is about the same.
-    pub fn reason<'a>(&self, app: &'a App, ctx: &'a Ctx) -> Option<&'a str> {
-        let up = self.now > self.was;
-        if !self.explained() || (self.now - self.was).abs() < SAME * self.was {
+    /// The folders to show, and the rest together: how many, before and after.
+    fn places(&self) -> (&[(String, f64, f64)], Option<(usize, f64, f64)>) {
+        let (top, rest) = self.folders.split_at(self.folders.len().min(FOLDERS_SHOWN));
+        let was = rest.iter().map(|x| x.1).sum();
+        let now = rest.iter().map(|x| x.2).sum();
+        (top, (!rest.is_empty()).then_some((rest.len(), was, now)))
+    }
+
+    /// The main reason, to go after "mostly because", and the next one if it does not explain even half of
+    /// the difference; None when the spend is about the same.
+    pub fn reason(&self, app: &App, ctx: &Ctx) -> Option<String> {
+        let diff = self.now - self.was;
+        if !self.explained() || diff.abs() < SAME * self.was {
             return None;
         }
-        let main = self.causes.iter().find(|c| (c.cost > 0.0) == up)?;
-        let (en, es) = match (main.id, up) {
-            ("msgs", true) => ("you send more messages", "mandas más mensajes"),
-            ("msgs", false) => ("you send fewer messages", "mandas menos mensajes"),
-            ("turns", true) => (
-                "each message takes more turns",
-                "cada mensaje necesita más turnos",
-            ),
-            ("turns", false) => (
-                "each message takes fewer turns",
-                "cada mensaje necesita menos turnos",
-            ),
-            ("turns_day", true) => ("the agent takes more turns", "el agente hace más turnos"),
-            ("turns_day", false) => ("the agent takes fewer turns", "el agente hace menos turnos"),
-            ("ctx", true) => (
-                "each turn carries more context",
-                "cada turno lleva más contexto",
-            ),
-            ("ctx", false) => (
-                "each turn carries less context",
-                "cada turno lleva menos contexto",
-            ),
-            ("cache", true) => (
-                "less of the context is read from the cache",
-                "se lee menos contexto de la caché",
-            ),
-            ("cache", false) => (
-                "more of the context is read from the cache",
-                "se lee más contexto de la caché",
-            ),
-            ("write", true) => (
-                "writing to the cache costs more",
-                "escribir en la caché sale más caro",
-            ),
-            ("write", false) => (
-                "writing to the cache costs less",
-                "escribir en la caché sale más barato",
-            ),
-            ("reply", true) => ("the replies are longer", "las respuestas son más largas"),
-            ("reply", false) => ("the replies are shorter", "las respuestas son más cortas"),
-            ("price", true) => ("you use more expensive models", "usas modelos más caros"),
-            ("price", false) => ("you use cheaper models", "usas modelos más baratos"),
-            (_, true) => ("subagents spend more", "los subagentes gastan más"),
-            (_, false) => ("subagents spend less", "los subagentes gastan menos"),
+        let tell = |c: &Cause| {
+            let (en, es) = c.reason();
+            ctx.tr(app, en, es).to_string()
         };
-        Some(ctx.tr(app, en, es))
+        let mut same_way = self.causes.iter().filter(|c| c.cost * diff > 0.0);
+        let main = same_way.next()?;
+        let next = same_way
+            .next()
+            .filter(|_| main.cost.abs() < diff.abs() / 2.0);
+        Some(match next {
+            Some(next) => format!("{} {} {}", tell(main), ctx.tr(app, "and", "y"), tell(next)),
+            None => tell(main),
+        })
     }
 
     pub fn json(&self, app: &App, ctx: &Ctx) -> Value {
@@ -335,21 +379,22 @@ impl Change {
             };
             obj! {"id" => val_s(c.id), "was" => was, "now" => now, "cost" => cost}
         });
-        let shown = if explained { &self.folders[..] } else { &[] };
-        let (top, others) = shown.split_at(shown.len().min(FOLDERS_SHOWN));
+        let (top, others) = if explained {
+            self.places()
+        } else {
+            (&[][..], None)
+        };
         obj! {
             "was" => val_f(self.was),
             "now" => val_f(self.now),
-            "cause" => self.reason(app, ctx).map_or(Value::Null, val_s),
+            "cause" => self.reason(app, ctx).map_or(Value::Null, |why| val_s(&why)),
             "why" => Value::Array(why.collect()),
             "where" => Value::Array(top.iter().map(|(name, was, now)| {
                 obj! {"folder" => val_s(name), "was" => val_f(*was), "now" => val_f(*now)}
             }).collect()),
-            "others" => if others.is_empty() { Value::Null } else { obj! {
-                "n" => val_i(others.len() as i64),
-                "was" => val_f(others.iter().map(|x| x.1).sum()),
-                "now" => val_f(others.iter().map(|x| x.2).sum()),
-            } },
+            "others" => others.map_or(Value::Null, |(n, was, now)| {
+                obj! {"n" => val_i(n as i64), "was" => val_f(was), "now" => val_f(now)}
+            }),
         }
     }
 
@@ -418,8 +463,17 @@ impl Change {
         if self.folders.len() > 1 {
             lines.push(ctx.tr(app, "By folder:", "Por carpeta:").to_string());
             lines.push(String::new());
-            for (name, was, now) in self.folders.iter().take(FOLDERS_SHOWN) {
-                let (was, now, by) = (money(*was), money(*now), diff(now - was));
+            let (top, others) = self.places();
+            let others = others.map(|(n, was, now)| {
+                let name = ctx.trf(
+                    app,
+                    format!("Other folders ({n})"),
+                    format!("Otras carpetas ({n})"),
+                );
+                (name, was, now)
+            });
+            for (name, was, now) in top.iter().cloned().chain(others) {
+                let (was, now, by) = (money(was), money(now), diff(now - was));
                 lines.push(format!("- {name}: {was} → {now}{by}"));
             }
             lines.push(String::new());

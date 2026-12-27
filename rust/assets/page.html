@@ -779,10 +779,11 @@ async function load(auto){const d=$('days').value,c=$('client').value,my=++SEQ;l
  $('saved').innerHTML=V?(V.total>0?'<b>'+t('saved_h',{x:usd(V.total)})+'</b> <span class="mut">'+t('saved_since',{d:dm(V.since),r:usd(V.per_day)})+'</span>':V.items.length?(V.waiting?'':'<span class="mut">'+t('saved_none')+'</span>'):'<span class="mut">'+t('saved_first')+'</span>')+
   (V.waiting?' <span class="mut">'+t('saved_wait',{n:V.waiting})+'</span>':'')+
   mo('m-saved',t('saved_list'),t('saved_hint'),V.items,x=>'<li><b>'+esc(x.title)+'</b><br><span class="mut">'+(x.verdict=='better'?'≈'+usd(x.total)+' · '+t('saved_day',{r:usd(x.per_day),d:dm(x.day)}):dm(x.day)+' · '+t(`saved_v_${x.verdict}`))+'</span></li>'):'';
- const B=r.compare.before,A=r.compare.after,C=r.compare.change,told=C.was&&C.now;
- const rel=(b,a)=>b?(a>b?'+':'')+(100*(a-b)/b).toFixed(0)+'%':a?t('is_new'):'';
+ const B=r.compare.before,A=r.compare.after,C=r.compare.change,told=C.why.some(w=>w.cost!=null);
+ // rounded before its sign: a small drop would be "-0"
+ const signed=(v,d)=>{v=+v.toFixed(d);return (v>0?'+':'')+num(v,d)},rel=(b,a)=>b?signed(100*(a-b)/b,0)+'%':a?t('is_new'):'';
  // a share is compared in points: a percentage of a percentage reads as something else
- const points=(v,d)=>(v>0?'+':'')+num(v,d)+' pp';
+ const points=(v,d)=>signed(v,d)+' pp';
  const KIND={msgs:[t('msgs_day'),v=>num(v,v<10?1:0)],turns:[t('turns_msg'),v=>num(v,1)],turns_day:[t('turns_day'),v=>num(v,0)],ctx:[t('avg_ctx'),tok],cache:[t('from_cache'),v=>num(100*v,1)+'%',(b,a)=>points(100*(a-b),1)],
   write:[t('write_price'),v=>t('x_input',{n:num(v,2)})],reply:[t('reply_len'),tok],subs:[t('subs_msg'),v=>v&&v*CUR.rate<.1?cash(v*CUR.rate,3):usd(v)],subs_day:[t('subs_day'),usd],price:[t('models_prices'),m=>esc(m.model.replace('claude-',''))+' '+pct(100*m.share),()=>'']};
  const show=(v,f)=>v==null?'-':f(v),by=v=>{const s=usd(Math.abs(v));return s===usd(0)?'':(v<0?'-':'+')+s},ef=v=>'<td class="ef '+(Math.abs(v)<.01*C.now?'mut':v<0?'good':'bad')+'">'+by(v)+'</td>';

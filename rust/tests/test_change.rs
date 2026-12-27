@@ -310,7 +310,11 @@ fn both_sides_have_the_same_whole_days() {
         json!([c["before"]["to"], c["before"]["days"], c["after"]["to"]]),
         json!([ago(1), 1, ago(0)])
     );
-    assert_eq!(num(&c["change"]["now"]), 36.0);
+    let c = &c["change"];
+    assert_eq!(num(&c["now"]), 36.0);
+    // but part of a day does not explain anything
+    assert_eq!(json!([c["cause"], c["where"]]), json!([null, []]));
+    assert_eq!(c["why"][0]["cost"], Value::Null);
 }
 
 #[test]
@@ -378,6 +382,52 @@ fn the_reason_goes_the_same_way_as_the_spend() {
 }
 
 #[test]
+fn a_small_difference_has_no_reason() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let longer = Turn {
+        inp: 1_030_000,
+        ..PLAIN
+    };
+    weeks(&app, (2, &[PLAIN; 4]), (2, &[longer; 4]));
+    let c = change(&app);
+    assert_eq!(c["cause"], Value::Null);
+    assert!(close(num(&c["why"][0]["cost"]), 0.48), "{c}");
+}
+
+#[test]
+fn a_reason_that_explains_less_than_half_is_told_with_the_next_one() {
+    let _g = lock();
+    let longer = Turn {
+        inp: 1_400_000,
+        ..PLAIN
+    };
+    let cases = [
+        // the messages are 54 % of it, and with a longer context, 38 %
+        (PLAIN, ["you send more messages", "mandas más mensajes"]),
+        (
+            longer,
+            [
+                "you send more messages and each message takes more turns",
+                "mandas más mensajes y cada mensaje necesita más turnos",
+            ],
+        ),
+    ];
+    for (turn, causes) in cases {
+        let _env = Env::new();
+        let app = App::new();
+        weeks(&app, (5, &[PLAIN; 10]), (8, &[turn; 24]));
+        for (lang, cause) in ["en", "es"].iter().zip(causes) {
+            let mut ctx = Ctx::new();
+            ctx.set_lang(lang, &app);
+            let r = data_by(&app, &ctx, 7, ALL, &app.cut_default(), ALL).unwrap();
+            assert_eq!(r["compare"]["change"]["cause"], cause);
+        }
+    }
+}
+
+#[test]
 fn the_folders_of_a_repository_count_as_one_place() {
     let _g = lock();
     let env = Env::new();
@@ -392,12 +442,30 @@ fn the_folders_of_a_repository_count_as_one_place() {
     std::fs::create_dir_all(home.join("dev/api/.git/worktrees/fix")).unwrap();
     std::fs::create_dir_all(home.join("dev/api/web")).unwrap();
     std::fs::create_dir_all(home.join("trees/fix")).unwrap();
+    std::fs::create_dir_all(home.join("trees/new")).unwrap();
     std::fs::write(
         home.join("trees/fix/.git"),
         format!("gitdir: {}\n", at("dev/api/.git/worktrees/fix")),
     )
     .unwrap();
-    let (api, web, tree) = (at("dev/api"), at("dev/api/web"), at("trees/fix"));
+    // the way of `git worktree add --relative-paths`
+    std::fs::write(
+        home.join("trees/new/.git"),
+        "gitdir: ../../dev/api/.git/worktrees/new\n",
+    )
+    .unwrap();
+    // one made in WSL and seen from Windows, and the other way round
+    for (tree, repo) in [("far", "/srv/api"), ("win", "D:/api")] {
+        std::fs::create_dir_all(home.join("trees").join(tree)).unwrap();
+        std::fs::write(
+            home.join("trees").join(tree).join(".git"),
+            format!("gitdir: {repo}/.git/worktrees/{tree}\n"),
+        )
+        .unwrap();
+    }
+    let (api, web) = (at("dev/api"), at("dev/api/web"));
+    let (tree, new) = (at("trees/fix"), at("trees/new"));
+    let (far, win) = (at("trees/far"), at("trees/win"));
     let gone = at("dev/api/.claude/worktrees/merry-otter-1a2b3c");
     let to = |project| Turn { project, ..PLAIN };
     let few = ["/work/a", "/work/b", "/work/c", "/work/d", "/work/e"].map(to);
@@ -407,8 +475,9 @@ fn the_folders_of_a_repository_count_as_one_place() {
         (
             1,
             &[
-                &[to(&api), to(&web), to(&tree), to(&gone)][..],
+                &[to(&api), to(&web), to(&tree), to(&new), to(&gone)][..],
                 &[to("/work/shop/y"), to("/work/shop/z"), to("/work/shop/z")],
+                &[to(&far), to(&far), to(&win), to(&win)],
                 &few,
             ]
             .concat(),
@@ -418,14 +487,14 @@ fn the_folders_of_a_repository_count_as_one_place() {
     assert_eq!(
         c["where"],
         json!([
-            {"folder": "~/dev/api", "was": 4.0, "now": 16.0},
+            {"folder": "~/dev/api", "was": 4.0, "now": 20.0},
+            {"folder": "/srv/api", "was": 0.0, "now": 8.0},
+            {"folder": "D:/api", "was": 0.0, "now": 8.0},
             {"folder": "The shop", "was": 4.0, "now": 12.0},
             {"folder": "/work/a", "was": 0.0, "now": 4.0},
-            {"folder": "/work/b", "was": 0.0, "now": 4.0},
-            {"folder": "/work/c", "was": 0.0, "now": 4.0},
         ])
     );
-    assert_eq!(c["others"], json!({"n": 2, "was": 0.0, "now": 8.0}));
+    assert_eq!(c["others"], json!({"n": 4, "was": 0.0, "now": 16.0}));
 }
 
 /// VS Code writes it in lower case and the terminal in upper case.
@@ -516,4 +585,40 @@ fn the_weekly_summary_says_why_it_changed() {
     assert!(!text(first, "en", false).contains("## Why it changed"));
     let js: Value = serde_json::from_str(&text(first, "en", true)).unwrap();
     assert_eq!(json!([js["why"], js["folders"]]), json!([[], []]));
+}
+
+#[test]
+fn the_weekly_summary_counts_the_folders_it_does_not_name() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let since_monday = today_local().weekday().num_days_from_monday() as i64;
+    let monday = today_local() - Duration::days(since_monday + 7);
+    let to = |project| Turn { project, ..PLAIN };
+    let all = ["/a", "/b", "/c", "/d", "/e", "/f", "/g"].map(to);
+    day(&app, since_monday + 14, 1, &all);
+    day(&app, since_monday + 5, 1, &[all, all].concat());
+    let text = |lang: &str, as_json| {
+        let mut ctx = Ctx::new();
+        ctx.set_lang(lang, &app);
+        ctx.set_currency("USD", &app);
+        digest(&app, &ctx, monday, as_json).unwrap()
+    };
+    let md = text("en", false);
+    assert!(
+        md.contains(
+            "\n- /e: 4.00 $ → 8.00 $ (+4.00 $)\n- Other folders (2): 8.00 $ → 16.00 $ (+8.00 $)\n\n"
+        ),
+        "{md}"
+    );
+    let md = text("es", false);
+    assert!(
+        md.contains("\n- Otras carpetas (2): 8,00 $ → 16,00 $ (+8,00 $)\n\n"),
+        "{md}"
+    );
+    let js: Value = serde_json::from_str(&text("en", true)).unwrap();
+    assert_eq!(
+        js["other_folders"],
+        json!({"n": 2, "previous_cost_usd": 8.0, "cost_usd": 16.0})
+    );
 }
