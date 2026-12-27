@@ -1,13 +1,14 @@
 //! Why the spend changed between the two sides of a date: the causes, the folders and the texts that tell it.
 mod support;
 
-use chrono::Duration;
+use chrono::{Datelike, Duration};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::*;
 use tokenometro::config::{App, Ctx, ALL};
 use tokenometro::data::data_by;
 use tokenometro::db::{self, i, s, SqlArg};
+use tokenometro::reports::digest;
 use tokenometro::timeutil::today_local;
 
 const OPUS: &str = "claude-opus-5-5";
@@ -443,4 +444,76 @@ fn the_letter_of_the_disk_does_not_split_a_folder() {
         change(&app)["where"],
         json!([{"folder": "D:/x/api", "was": 4.0, "now": 8.0}])
     );
+}
+
+#[test]
+fn the_summary_in_the_terminal_says_it_in_one_sentence() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    weeks(&app, (1, &[PLAIN]), (1, &[PLAIN, PLAIN]));
+    let told = |lang: &str| {
+        let mut ctx = Ctx::new();
+        ctx.set_lang(lang, &app);
+        ctx.set_currency("USD", &app);
+        let r = data_by(&app, &ctx, 7, ALL, &app.cut_default(), ALL).unwrap();
+        serde_json::to_string(&r["insights"]).unwrap()
+    };
+    let since = app.cut_default();
+    let en = told("en");
+    assert!(
+        en.contains(&format!("Since {since} you spend 4.00 $ more per day (4.00 $ → 8.00 $), mostly because each message takes more turns.")),
+        "{en}"
+    );
+    let es = told("es");
+    assert!(
+        es.contains(&format!("Desde el {since} gastas 4,00 $ más al día (4,00 $ → 8,00 $), sobre todo porque cada mensaje necesita más turnos.")),
+        "{es}"
+    );
+}
+
+#[test]
+fn the_weekly_summary_says_why_it_changed() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let since_monday = today_local().weekday().num_days_from_monday() as i64;
+    let monday = today_local() - Duration::days(since_monday + 7);
+    let other = Turn {
+        project: "/work/other",
+        ..PLAIN
+    };
+    // the Monday before starts the records; that week and the next have two messages
+    day(&app, since_monday + 14, 2, &[PLAIN, other]);
+    day(&app, since_monday + 5, 2, &[PLAIN, other, other, other]);
+    let text = |week, lang: &str, as_json| {
+        let mut ctx = Ctx::new();
+        ctx.set_lang(lang, &app);
+        ctx.set_currency("USD", &app);
+        digest(&app, &ctx, week, as_json).unwrap()
+    };
+    let md = text(monday, "en", false);
+    assert!(
+        md.contains("## Why it changed\n\n- Turns per message: 1.0 → 2.0 (+8.00 $)\n\nBy folder:\n\n- /work/other: 4.00 $ → 12.00 $ (+8.00 $)\n- /work/demo: 4.00 $ → 4.00 $\n\n"),
+        "{md}"
+    );
+    let md = text(monday, "es", false);
+    assert!(
+        md.contains("## Por qué ha cambiado\n\n- Turnos por mensaje: 1,0 → 2,0 (+8,00 $)\n\nPor carpeta:\n\n- /work/other: 4,00 $ → 12,00 $ (+8,00 $)\n"),
+        "{md}"
+    );
+    let js: Value = serde_json::from_str(&text(monday, "en", true)).unwrap();
+    assert_eq!(
+        js["why"][0],
+        json!({"reason": "turns", "previous": 1.0, "now": 2.0, "change_usd": 8.0})
+    );
+    assert_eq!(
+        js["folders"][0],
+        json!({"folder": "/work/other", "previous_cost_usd": 4.0, "cost_usd": 12.0})
+    );
+    // the records do not reach the week before the first one
+    let first = monday - Duration::days(7);
+    assert!(!text(first, "en", false).contains("## Why it changed"));
+    let js: Value = serde_json::from_str(&text(first, "en", true)).unwrap();
+    assert_eq!(json!([js["why"], js["folders"]]), json!([[], []]));
 }

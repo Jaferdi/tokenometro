@@ -42,7 +42,7 @@ pub fn fmt_tok(ctx: &Ctx, app: &App, n: f64) -> String {
 // ---------------------------------------------------------------- pace
 
 /// This month so far, where it ends at the pace of the last 7 full days, and last month for comparison.
-fn first_day(con: &Connection) -> Result<Option<NaiveDate>, String> {
+pub(crate) fn first_day(con: &Connection) -> Result<Option<NaiveDate>, String> {
     let rows = db::q(con, "SELECT MIN(day) d FROM msgs WHERE day<>''", &[])?;
     Ok(rows
         .first()
@@ -2560,6 +2560,24 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
                 format!("Desde el {}: {} por mensaje frente a {} los {} días anteriores ({}%).{}",
                     cut, ctx.money(app, f_of(&af, "cost_per_prompt"), 2), ctx.money(app, f_of(&b, "cost_per_prompt"), 2), b_days, pf_signed(d, 0),
                     if short { format!(" Muestra corta ({} día(s) por lado): no concluyente, depende del tipo de tarea.", af_days) } else { String::new() }));
+            out.push((
+                None,
+                obj! {"pct" => Value::Null, "lvl" => val_s("info"), "text" => val_s(&text)},
+            ));
+        }
+        let ch = c.get("change").and_then(|v| v.as_object());
+        if let Some((ch, cause)) = ch.and_then(|x| Some((x, x.get("cause")?.as_str()?))) {
+            let cut = str_of(c, "cut");
+            let (was, now) = (f_of(ch, "was"), f_of(ch, "now"));
+            let [diff, was_m, now_m] = [(now - was).abs(), was, now].map(|v| ctx.money(app, v, 2));
+            let (more, mas) = if now > was {
+                ("more", "más")
+            } else {
+                ("less", "menos")
+            };
+            let text = ctx.trf(app,
+                format!("Since {cut} you spend {diff} {more} per day ({was_m} → {now_m}), mostly because {cause}."),
+                format!("Desde el {cut} gastas {diff} {mas} al día ({was_m} → {now_m}), sobre todo porque {cause}."));
             out.push((
                 None,
                 obj! {"pct" => Value::Null, "lvl" => val_s("info"), "text" => val_s(&text)},

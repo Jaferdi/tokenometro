@@ -1,6 +1,6 @@
 //! Why the spend changed at a date: amounts for each cause that add up to the whole difference, and in which folders.
 use crate::config::{match_group, short_path, App, Ctx};
-use crate::data::repo_root;
+use crate::data::{fmt_tok, repo_root};
 use crate::db::{self, s, SqlArg};
 use crate::obj;
 use crate::pyfmt::*;
@@ -351,5 +351,79 @@ impl Change {
                 "now" => val_f(others.iter().map(|x| x.2).sum()),
             } },
         }
+    }
+
+    /// The lines of the weekly summary, whose amounts are those of the whole week.
+    pub fn markdown(&self, app: &App, ctx: &Ctx) -> Vec<String> {
+        let money = |v: f64| ctx.money(app, v, 2);
+        let diff = |v: f64| match money(v) {
+            text if text == money(0.0) || text == money(-0.0) => String::new(),
+            text if v > 0.0 => format!(" (+{text})"),
+            text => format!(" ({text})"),
+        };
+        let mut lines = vec![
+            ctx.tr(app, "## Why it changed", "## Por qué ha cambiado")
+                .to_string(),
+            String::new(),
+        ];
+        for c in self.causes.iter().filter(|c| !diff(c.cost).is_empty()) {
+            let number = |v: f64, digits: usize| ctx.fnum(app, v, digits);
+            let model = |m: &Option<(String, f64)>| {
+                m.as_ref().map(|(name, share)| {
+                    format!("{} {}%", name.replace("claude-", ""), pf(100.0 * share, 0))
+                })
+            };
+            let both = |f: &dyn Fn(f64) -> String| [c.was.map(f), c.now.map(f)];
+            let (name, sides) = match c.id {
+                "msgs" => (ctx.tr(app, "Messages", "Mensajes"), both(&|v| number(v, 0))),
+                "turns" => (
+                    ctx.tr(app, "Turns per message", "Turnos por mensaje"),
+                    both(&|v| number(v, 1)),
+                ),
+                "turns_day" => (ctx.tr(app, "Turns", "Turnos"), both(&|v| number(v, 0))),
+                "ctx" => (
+                    ctx.tr(app, "Context per turn", "Contexto por turno"),
+                    both(&|v| fmt_tok(ctx, app, v)),
+                ),
+                "cache" => (
+                    ctx.tr(app, "Read from the cache", "Leído de la caché"),
+                    both(&|v| format!("{}%", number(100.0 * v, 1))),
+                ),
+                "write" => (
+                    ctx.tr(
+                        app,
+                        "Writing to the cache, against the price of input",
+                        "Escribir en la caché, frente al precio de entrada",
+                    ),
+                    both(&|v| format!("×{}", number(v, 2))),
+                ),
+                "reply" => (
+                    ctx.tr(app, "Tokens per reply", "Tokens por respuesta"),
+                    both(&|v| number(v, 0)),
+                ),
+                "price" => (
+                    ctx.tr(app, "Models and prices", "Modelos y precios"),
+                    [model(&self.models[0]), model(&self.models[1])],
+                ),
+                "subs" => (
+                    ctx.tr(app, "Subagents per message", "Subagentes por mensaje"),
+                    both(&|v| ctx.money(app, v, if v > 0.0 && v < 0.1 { 3 } else { 2 })),
+                ),
+                _ => (ctx.tr(app, "Subagents", "Subagentes"), both(&|v| money(v))),
+            };
+            let [was, now] = sides.map(|x| x.unwrap_or_else(|| "-".to_string()));
+            lines.push(format!("- {name}: {was} → {now}{}", diff(c.cost)));
+        }
+        lines.push(String::new());
+        if self.folders.len() > 1 {
+            lines.push(ctx.tr(app, "By folder:", "Por carpeta:").to_string());
+            lines.push(String::new());
+            for (name, was, now) in self.folders.iter().take(FOLDERS_SHOWN) {
+                let (was, now, by) = (money(*was), money(*now), diff(now - was));
+                lines.push(format!("- {name}: {was} → {now}{by}"));
+            }
+            lines.push(String::new());
+        }
+        lines
     }
 }
