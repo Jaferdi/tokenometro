@@ -525,10 +525,10 @@ $('autoap').onchange=async e=>{const on=e.target.checked;let res;try{res=await f
  if(!res.ok){e.target.checked=!on;alert(t('action_failed')+(res.error?': '+res.error:''));return}
  load()};
 // turning them on shows one: until it is out, whether they work is not known
-const notices=async on=>{const b=$('notices');let res;b.disabled=true;try{res=await fetch('/api/notices',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:on?'1':'0',lang:LANG})});if(res.status===403)return location.reload();res=await res.json()}catch(_){res={ok:false}}finally{b.disabled=false}
- if(!res.ok){b.checked=!on;alert(t('action_failed')+(res.error?': '+res.error:''));return}
+const notices=async(on,was)=>{const b=$('notices');let res;b.disabled=true;try{res=await fetch('/api/notices',{method:'POST',headers:{'Content-Type':'application/json','X-Tokenometro-Page':PTOK},body:JSON.stringify({id:on?'1':'0',lang:LANG})});if(res.status===403)return location.reload();res=await res.json()}catch(_){res={ok:false}}finally{b.disabled=false}
+ if(!res.ok){b.checked=was;alert(t('action_failed')+(res.error?': '+res.error:''))}
  load()};
-$('notices').onchange=e=>notices(e.target.checked);
+$('notices').onchange=e=>notices(e.target.checked,!e.target.checked);
 // daily chart legend: a click shows that cost alone, on its own scale; another click (or "All") shows them all again
 const cut=(el,n,total,k)=>{$(el).textContent=total>n?t(k,{n:n,total:total}):'';$(el).hidden=!(total>n)};
 let DSEL=null,DROWS=[],DKEYS=[],SSEL=null,SDRAW=()=>{};
@@ -809,7 +809,7 @@ $('cur').onchange=()=>{CURSEL=$('cur').value;try{localStorage.setItem('tk-cur',C
 $('theme').value=document.documentElement.dataset.theme||'system';
 $('theme').onchange=()=>{const v=$('theme').value;if(v==='system')delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=v;try{v==='system'?localStorage.removeItem('tk-theme'):localStorage.setItem('tk-theme',v)}catch(e){}};
 $('lang').onchange=()=>{LANGSEL=$('lang').value;LANG=LANGSEL;CURSEL=CUR_OF_LANG(LANG);
- try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();$('notices').checked?notices(true):load()};
+ try{localStorage.setItem('tk-lang',LANGSEL);localStorage.setItem('tk-cur',CURSEL)}catch(e){};applyI18n();$('notices').checked?notices(true,true):load()};
 ['days','client','src'].forEach(i=>$(i).onchange=load);let CUTT;$('cut').min='2020-01-01';$('cut').onchange=()=>{clearTimeout(CUTT);CUTT=setTimeout(()=>{CUTSET=!!$('cut').value;load()},700)};$('re').onclick=async()=>{const b=$('re');b.classList.add('busy');b.setAttribute('aria-label',t('refreshing'));try{await load()}finally{b.classList.remove('busy');b.setAttribute('aria-label',t('refresh'))}};
 {const p=$('prefs');addEventListener('click',e=>{if(!p.contains(e.target))p.open=false});p.addEventListener('keydown',e=>{if(e.key=='Escape'&&p.open&&!e.target.closest('option')){p.open=false;p.firstElementChild.focus()}})}
 applyI18n();odometer($('odo'),0);
