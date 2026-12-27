@@ -325,6 +325,8 @@ fn a_fork_that_replays_its_parent_adds_nothing() {
                 "session_meta",
                 json!({"id": SUB, "session_id": MAIN, "parent_thread_id": MAIN}),
             ),
+            // a call of the first reply, which is not repeated
+            main_session()[4].clone(),
             response(11, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
         ],
     );
@@ -332,6 +334,51 @@ fn a_fork_that_replays_its_parent_adds_nothing() {
     assert_eq!(
         rows(&app, "SELECT id, sidechain FROM msgs ORDER BY id"),
         json!([["resp_1", 0], ["resp_2", 0]])
+    );
+    assert_eq!(
+        rows(&app, "SELECT id, msg_id FROM tools"),
+        json!([["call_1", "resp_1"]])
+    );
+}
+
+#[test]
+fn a_fork_read_first_does_not_say_where_its_parent_was_opened() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    rollout(&env, "main", &main_session());
+    ingest(&app).unwrap();
+    // the archived ones are read first; a fork copies the replies of its parent with the time of the copy
+    let fork = [
+        line(
+            10,
+            "session_meta",
+            json!({"id": SUB, "forked_from_id": MAIN, "cwd": "/work/demo", "originator": "codex_cli_rs"}),
+        ),
+        line(
+            10,
+            "session_meta",
+            json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo", "originator": "codex_work_desktop"}),
+        ),
+        response(10, MAIN, "resp_1", usage(1000, 600, 50, 20)),
+        response(10, MAIN, "resp_2", usage(2000, 1500, 100, 0)),
+    ];
+    let archived = Path::new(&env.home).join(".codex/archived_sessions/rollout-fork.jsonl");
+    write_lines(&archived, &fork);
+    ingest(&app).unwrap();
+    // read by a version that did not keep it
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(raw);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(
+        rows(&app, "SELECT id, origin FROM msgs ORDER BY id"),
+        json!([
+            ["resp_1", "codex_work_desktop"],
+            ["resp_2", "codex_work_desktop"]
+        ])
     );
 }
 
@@ -576,6 +623,45 @@ fn a_database_from_before_codex_is_migrated() {
     rollout(&env, "main", &main_session());
     ingest(&app).unwrap();
     assert_eq!(rows(&app, sql), json!([["claude", 2], ["codex", 2]]));
+}
+
+#[test]
+fn each_reply_keeps_the_effort_of_its_turn_and_the_program_of_its_session() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let turn = |s: i64, effort: Value| {
+        let of = json!({"turn_id": "t", "cwd": "/work/demo", "model": "gpt-9", "effort": effort});
+        line(s, "turn_context", of)
+    };
+    let mut lines = main_session();
+    lines.extend([
+        turn(10, json!("high")),
+        response(11, MAIN, "resp_3", usage(1000, 0, 50, 20)),
+        turn(12, Value::Null),
+        response(13, MAIN, "resp_4", usage(1000, 0, 50, 20)),
+    ]);
+    rollout(&env, "main", &lines);
+    ingest(&app).unwrap();
+    let sql = "SELECT id, effort, origin FROM msgs ORDER BY id";
+    let kept = json!([
+        ["resp_1", null, "codex_work_desktop"],
+        ["resp_2", null, "codex_work_desktop"],
+        ["resp_3", "high", "codex_work_desktop"],
+        ["resp_4", null, "codex_work_desktop"]
+    ]);
+    assert_eq!(rows(&app, sql), kept);
+    let calls = "SELECT id, msg_id FROM tools";
+    let linked = rows(&app, calls);
+    // read by a version that did not keep them
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch("ALTER TABLE msgs DROP COLUMN effort; ALTER TABLE msgs DROP COLUMN origin")
+        .unwrap();
+    drop(raw);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(rows(&app, sql), kept);
+    assert_eq!(rows(&app, calls), linked);
 }
 
 #[test]
@@ -991,4 +1077,254 @@ fn the_weekly_summary_takes_the_fixed_cost_from_claude_only() {
     ingest(&app).unwrap();
     assert_eq!(rows(&app, "SELECT COUNT(*) FROM msgs"), json!([[3]]));
     assert_eq!(fixed(), claude);
+}
+
+// ---------------------------------------------------------------- the plan of Codex
+
+fn at(minutes_ago: i64, kind: &str, payload: Value) -> String {
+    json!({"timestamp": now_ts(minutes_ago), "type": kind, "payload": payload}).to_string()
+}
+
+fn window(pct: f64, minutes: i64, resets_in: i64) -> Value {
+    let reset = (Utc::now() + Duration::minutes(resets_in)).timestamp();
+    json!({"used_percent": pct, "window_minutes": minutes, "resets_at": reset})
+}
+
+/// What Codex writes after a reply; the first one of a turn may come without any count.
+fn reading(minutes_ago: i64, limits: Value) -> String {
+    at(
+        minutes_ago,
+        "event_msg",
+        json!({"type": "token_count", "info": null, "rate_limits": limits}),
+    )
+}
+
+/// A session that is open now: a response 20 minutes ago, before the reading, and the rest of its lines.
+fn open_session(rest: &[String]) -> Vec<String> {
+    let mut lines = vec![
+        at(
+            21,
+            "session_meta",
+            json!({"id": MAIN, "session_id": MAIN, "cwd": "/work/demo"}),
+        ),
+        at(
+            21,
+            "turn_context",
+            json!({"turn_id": "t1", "cwd": "/work/demo", "model": "gpt-5.3-codex"}),
+        ),
+        spent(20, "resp_1"),
+    ];
+    lines.extend_from_slice(rest);
+    lines
+}
+
+fn spent(minutes_ago: i64, id: &str) -> String {
+    at(
+        minutes_ago,
+        "token_usage_record",
+        json!({"thread_id": MAIN, "session_id": MAIN, "turn_id": "t1", "response_id": id,
+            "usage": usage(100_000, 0, 10_000, 0)}),
+    )
+}
+
+fn codex_plan(app: &App) -> Value {
+    by_src(app, 30, ALL)["plan"]["codex"].clone()
+}
+
+fn kinds(plan: &Value) -> Vec<&str> {
+    let windows = plan["windows"].as_array().unwrap();
+    windows
+        .iter()
+        .map(|w| w["kind"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn the_free_plan_of_codex_has_one_window_of_30_days() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let limits = json!({"limit_id": "codex", "primary": window(50.0, 43_200, 14_400), "secondary": null,
+        "plan_type": "free"});
+    rollout(
+        &env,
+        "main",
+        &open_session(&[reading(19, limits), spent(5, "resp_2")]),
+    );
+    ingest(&app).unwrap();
+    let plan = codex_plan(&app);
+    assert_eq!(kinds(&plan), ["codex:43200"], "{plan}");
+    assert_eq!(plan["source"], "Codex");
+    assert_eq!(plan["stale"], false);
+    assert!((19..=20).contains(&plan["age_min"].as_i64().unwrap()));
+    let w = &plan["windows"][0];
+    assert_eq!(w["pct"], 50.0);
+    assert!((14_398..=14_400).contains(&w["reset_min"].as_i64().unwrap()));
+    // half the plan went in the first response: the second one takes the other half
+    let (cost, cap) = (w["cost"].as_f64().unwrap(), w["cap"].as_f64().unwrap());
+    assert!(cost > 0.0 && (cap - cost).abs() < 1e-9, "{w}");
+    assert_eq!(w["pct_now"], 100.0);
+    assert_eq!(w["full"], true);
+}
+
+#[test]
+fn five_hours_and_a_week_of_codex() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    // Codex rounds the windows down, can go over 100 % and used to give the seconds left instead of the time
+    let limits = json!({"primary": window(104.0, 299, 100),
+        "secondary": {"used_percent": 30.5, "window_minutes": 10_079, "resets_in_seconds": 86_400}});
+    rollout(&env, "main", &open_session(&[reading(10, limits)]));
+    ingest(&app).unwrap();
+    let plan = codex_plan(&app);
+    assert_eq!(kinds(&plan), ["codex:300", "codex:10080"], "{plan}");
+    let (short, long) = (&plan["windows"][0], &plan["windows"][1]);
+    assert_eq!(
+        (&short["pct"], &short["full"]),
+        (&json!(104.0), &json!(true))
+    );
+    assert_eq!((&long["pct"], &long["full"]), (&json!(30.5), &json!(false)));
+    assert!((1_428..=1_430).contains(&long["reset_min"].as_i64().unwrap()));
+}
+
+#[test]
+fn the_newest_codex_reading_wins_and_other_quotas_do_not_count() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let plan_of = |pct: f64| json!({"limit_id": "codex", "primary": window(pct, 10_080, 900)});
+    rollout(
+        &env,
+        "a",
+        &open_session(&[
+            reading(12, plan_of(40.0)),
+            reading(
+                2,
+                json!({"limit_id": "codex_other", "primary": window(90.0, 300, 90)}),
+            ),
+            reading(1, Value::Null),
+        ]),
+    );
+    rollout(&env, "b", &[reading(15, plan_of(39.0))]);
+    ingest(&app).unwrap();
+    let plan = codex_plan(&app);
+    assert_eq!(kinds(&plan), ["codex:10080"], "{plan}");
+    assert_eq!(plan["windows"][0]["pct"], 40.0);
+}
+
+#[test]
+fn the_limits_a_fork_copies_from_its_parent_are_not_new() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let plan_of = |pct: f64| json!({"limit_id": "codex", "primary": window(pct, 10_080, 900)});
+    let meta = |payload: Value| {
+        json!({"timestamp": now_ts(3), "type": "session_meta", "payload": payload}).to_string()
+    };
+    rollout(&env, "a", &open_session(&[reading(19, plan_of(40.0))]));
+    rollout(&env, "b", &[reading(10, plan_of(70.0))]);
+    let fork = rollout(
+        &env,
+        "c",
+        &[
+            meta(json!({"id": "fork", "forked_from_id": MAIN})),
+            meta(json!({"id": MAIN})),
+            reading(3, plan_of(40.0)),
+        ],
+    );
+    ingest(&app).unwrap();
+    assert_eq!(codex_plan(&app)["windows"][0]["pct"], 70.0);
+    append(&fork, &[reading(1, plan_of(71.0))]);
+    ingest(&app).unwrap();
+    assert_eq!(codex_plan(&app)["windows"][0]["pct"], 71.0);
+}
+
+#[test]
+fn a_codex_window_that_has_reset_keeps_no_percentage() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let limits = json!({"primary": window(80.0, 300, -5), "secondary": window(20.0, 10_080, 600)});
+    rollout(&env, "main", &open_session(&[reading(19, limits)]));
+    ingest(&app).unwrap();
+    let plan = codex_plan(&app);
+    assert!(plan["windows"][0]["pct"].is_null(), "{plan}");
+    assert!(plan["windows"][0]["cost"].as_f64().unwrap() > 0.0);
+    assert_eq!(plan["windows"][1]["pct"], 20.0);
+}
+
+#[test]
+fn codex_without_a_reading_shows_what_was_spent() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    env.write("a.jsonl", &[rec(CLAUDE_A, &now_ts(3), "m1")]);
+    ingest(&app).unwrap();
+    assert!(codex_plan(&app).is_null());
+    rollout(&env, "main", &open_session(&[]));
+    ingest(&app).unwrap();
+    let plan = codex_plan(&app);
+    assert!(plan["source"].is_null(), "{plan}");
+    assert_eq!(kinds(&plan), ["codex:300", "codex:10080"]);
+    assert!(plan["windows"][0]["cost"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn limits_of_codex_sessions_read_by_an_older_version() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let limits = json!({"primary": window(61.0, 43_200, 14_400)});
+    rollout(&env, "main", &open_session(&[reading(10, limits)]));
+    ingest(&app).unwrap();
+    let msgs = rows(&app, "SELECT * FROM msgs ORDER BY id");
+    let raw = rusqlite::Connection::open(&app.paths.db).unwrap();
+    raw.execute_batch("DROP INDEX i_plan_hist_kind; DELETE FROM plan_hist;")
+        .unwrap();
+    drop(raw);
+    let app = App::new();
+    ingest(&app).unwrap();
+    assert_eq!(codex_plan(&app)["windows"][0]["pct"], 61.0);
+    assert_eq!(rows(&app, "SELECT * FROM msgs ORDER BY id"), msgs);
+}
+
+#[test]
+fn each_plan_only_counts_its_own_agent() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let reset = (Utc::now() + Duration::hours(2)).format("%Y-%m-%dT%H:%M:%S.000Z");
+    std::fs::write(
+        env.app_path("plan.json"),
+        json!({"at": (Utc::now() - Duration::minutes(1)).timestamp_millis(),
+            "limits": [{"kind": "five_hour", "percentUsed": 40, "resetsAt": reset.to_string()}]})
+        .to_string(),
+    )
+    .unwrap();
+    env.write("a.jsonl", &[rec(CLAUDE_A, &now_ts(3), "m1")]);
+    ingest(&app).unwrap();
+    let alone = by_src(&app, 30, ALL)["plan"].clone();
+    let limits = json!({"primary": window(50.0, 300, 100)});
+    rollout(
+        &env,
+        "main",
+        &open_session(&[spent(5, "resp_2"), reading(1, limits)]),
+    );
+    ingest(&app).unwrap();
+    let r = by_src(&app, 30, ALL);
+    for key in ["cost", "tokens", "cap", "cap_n", "left", "pct"] {
+        assert_eq!(
+            r["plan"]["windows"][0][key], alone["windows"][0][key],
+            "{key}"
+        );
+    }
+    let share = |sid: &str| -> Value {
+        let live = r["live"].as_array().unwrap();
+        live.iter().find(|x| x["session"] == sid).unwrap()["plan"].clone()
+    };
+    assert_eq!(share(MAIN)["codex:300"]["pct"], 50.0, "{}", r["live"]);
+    assert_eq!(share(MAIN).as_object().unwrap().len(), 1);
+    assert!(share(CLAUDE_A)["five_hour"]["pct"].as_f64().unwrap() > 0.0);
+    assert_eq!(share(CLAUDE_A).as_object().unwrap().len(), 1);
 }

@@ -581,6 +581,25 @@ fn handle_get(app: &Arc<App>, req: &Request) -> Outcome {
                 let body = dumps_ascii(&card);
                 return Ok(Outcome::ok("application/json", body.into_bytes()));
             }
+            if path == "/api/search" {
+                let qs = parse_qs(query);
+                let mut client = qs_get(&qs, "client", ALL);
+                if !app.client_names().contains(&client) && client != OTHERS {
+                    client = ALL.to_string();
+                }
+                let mut ctx = Ctx::new();
+                ctx.set_lang(&qs_get(&qs, "lang", "").to_lowercase(), app);
+                let found = crate::search::find_sessions(
+                    app,
+                    &ctx,
+                    &qs_get(&qs, "q", ""),
+                    &client,
+                    &qs_get(&qs, "src", ALL),
+                )
+                .map_err(fail)?;
+                let body = dumps_ascii(&found);
+                return Ok(Outcome::ok("application/json", body.into_bytes()));
+            }
             if path == "/api/session" {
                 let qs = parse_qs(query);
                 let sid = qs_get(&qs, "id", "");

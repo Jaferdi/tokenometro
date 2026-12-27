@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto estoy gastando?</b><br>El gasto de hoy en un cuentakilómetros, lo que llevas de mes y dónde acabará al ritmo actual. Si un día se dispara, te avisa y nombra la sesión que lo provocó.</td>
-    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes.</td>
+    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes. También los límites de tu plan de Codex.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Una lista hecha con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
@@ -62,11 +62,14 @@
 | | |
 |---|---|
 | **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
-| **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. |
+| **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. Si también usas Codex, los límites de su plan salen debajo; al filtrar por Codex pasan a los relojes. |
+| **Veces que se agotó el plan** | Cada ventana de tu plan de Claude o de Codex que se agotó en el periodo: cuánto llevabas gastado, cuánto faltaba para el reinicio y qué sesiones y modelos se lo llevaron. |
 | **Mejoras recomendadas** | Una lista hecha con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
 | **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
-| **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
+| **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. El buscador las encuentra en todo el historial por título, carpeta, rama o identificador. |
 | **Por rama / tarea** | Coste por rama de git. Si el nombre de la rama lleva un ticket (`feature/7067`, `fix/ABC-123`), todos los repos que tocaste para él suman una sola tarea; si no, igualmente ves el coste por rama. Las sesiones abiertas en una carpeta que contiene varios repos toman la rama de los comandos git que lanzaron (`switch`, `checkout -b`, `push`). |
+| **Por nivel de esfuerzo** | Coste, turnos y coste cada 100 turnos de cada modelo en cada nivel de esfuerzo (`medium`, `high`, `max`…), para ver lo que cuesta pedirle que piense más. Para Claude Code, Codex, OpenCode, Kilo Code y Pi. |
+| **Por dónde se abrió** | Cuánto se va en sesiones abiertas desde la terminal, la app de escritorio, VS Code, scripts (`claude -p`, `codex exec`) u otro programa. Para Claude Code y Codex. |
 | **Ritmo del mes** | Bajo el gasto de hoy: lo que llevas este mes, dónde acabará al ritmo de los últimos 7 días y el mes pasado. Un aviso señala un día fuera de lo normal (más del doble de tu día mediano y por encima de tu percentil 90) y nombra la sesión que lo provocó. |
 | **Coste fijo por sesión** | Lo que lleva cada sesión antes de que escribas nada: prompt de sistema, herramientas integradas, cada servidor MCP, skills, agentes, tu CLAUDE.md, el del proyecto, reglas, memoria y lo que añaden tus hooks. Cuánto costó en el periodo, y una tarjeta cuando un servidor MCP se carga en todas partes pero casi no se usa, o cuando hay skills y agentes que no usas. Para Claude Code, Codex y Pi; OpenCode, Kilo Code y Command Code no registran lo que cargan, así que solo sale su total. |
 | **Resumen semanal** | Cada lunes un Markdown en `~/.claude/reports/` con el gasto de la semana pasada frente a la anterior, las sesiones y tareas más caras, el coste fijo y las recomendaciones que cambiaron. |
@@ -189,9 +192,13 @@ Por sí sola, `tokenometro statusline` muestra `5h 46%  week 20%` y añade `· r
 
 Usa la lectura más reciente de las dos. Sin ninguna, el panel enseña solo lo gastado en las últimas 5 horas y 7 días.
 
+**Cuando el plan se agota** no hay que configurar nada: Claude Code deja anotado en la sesión cada mensaje que rechaza por el límite, con la ventana y cuándo se reinicia. El reloj se queda al 100 % hasta entonces, y *Evolución* enseña cada vez que ha pasado. Sin lectura del %, lo que habías gastado las últimas veces que se agotó sale junto a lo que llevas ahora, como referencia.
+
 Con dos suscripciones en el mismo equipo las lecturas no se distinguen: el % que se ve es el de la última refrescada.
 
 **Techo estimado**: cada lectura se guarda junto a lo gastado en esa ventana. El techo es la mediana de *gastado × 100 / %* (lecturas con al menos un 10 %). Es aproximado: el % incluye lo que uses en claude.ai o en otro equipo, y Anthropic no publica cómo pondera cada modelo.
+
+**Codex** no necesita nada: escribe los límites de su plan en sus propias sesiones con cada respuesta y el tokenómetro enseña los últimos, duren lo que duren (5 horas y una semana, o 30 días en el plan gratuito). Lo que uses en otro equipo sale después de tu próximo mensaje en Codex. Con una clave de API no hay límites, solo lo gastado.
 
 ## Configuración
 
