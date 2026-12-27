@@ -3790,6 +3790,8 @@ pub fn data_by(
         "auto_apply".to_string(),
         Value::Bool(recs::auto_apply_on(Some(&con), app)?),
     );
+    let notices = Value::Bool(crate::notices::on(&con)?);
+    res.insert("notices".to_string(), notices);
     recs::attach_history(&con, &mut recs)?;
     // the history holds 7 days of every client: against another filter the trend would be noise
     if days != 7 || client != ALL || src != ALL {

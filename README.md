@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>How much am I spending?</b><br>Today's spend on a rolling odometer, the month so far and where it ends at your current pace. An unusual day gets a warning that names the session behind it.</td>
-    <td width="50%" valign="top"><b>Will my plan last?</b><br>Two gauges: how much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first. The limits of your Codex plan too.</td>
+    <td width="50%" valign="top"><b>Will my plan last?</b><br>Two gauges: how much of your Claude plan's 5-hour window and week is gone, when each one resets, and whether you'll run out first. The limits of your Codex plan too. And, if you want, a notification when it runs out and another when you can go on.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>What should I change?</b><br>A list built from <i>your</i> data and <i>your</i> settings: what to change, how much it weighs and a prompt ready to paste.</td>
@@ -64,6 +64,7 @@
 | **Today and right now** | Today's spend on a rolling odometer, and every open session with its context size, running cost, compactions and the share of your plan it took. |
 | **Your plan** | Beside today's spend, one gauge for the 5-hour window and one for the week: the % used, when it resets, the estimated ceiling in $ or €, and whether you'll run out before it resets at your current pace. If you also use Codex, the limits of its plan go below; filter by Codex and they take the gauges. |
 | **Times the plan ran out** | Every window of your Claude or Codex plan that ran out in the period: what you had spent until then, how long was left until the reset, and which sessions and models spent it. |
+| **Notifications** | Off until you turn them on in *Preferences*. With the dashboard closed, your system tells you when 10% of a window of your Claude or Codex plan is left (for Claude it has to [read the plan](#plan-usage-5-hours-and-week)), when it runs out, when you can go on, and what changed in the week when its summary is ready. Each thing, once. They come while Tokenometro is running, and it starts with Claude Code. |
 | **Recommended improvements** | A list built from *your* data and *your* `settings.json`: what to change, how much it weighs, how to check it worked, and a ready-to-paste prompt for Claude. |
 | **Estimated savings** | How much you have saved since you applied each recommendation from the dashboard, and which change it comes from. |
 | **Sessions** | Cost per session split into input, output, cache reads and writes; the cheapest model that would have done the job; segments between compactions, subagents and the biggest tool calls. The search box finds them in the whole history by title, folder, branch or id. |
@@ -78,7 +79,7 @@
 
 </details>
 
-The top bar picks the period, the client and, if you use more than one, the agent. The *Preferences* button next to them holds the currency (€ or $), the language (English or Spanish) and the theme. Changing the language also changes the currency (Spanish shows €, English shows $); you can still pick the other one by hand. Click a session for its details.
+The top bar picks the period, the client and, if you use more than one, the agent. The *Preferences* button next to them holds the currency (€ or $), the language (English or Spanish), the theme and the notifications. Changing the language also changes the currency (Spanish shows €, English shows $); you can still pick the other one by hand. Click a session for its details.
 
 > Not affiliated with Anthropic. Claude and Claude Code are trademarks of Anthropic.
 
@@ -117,7 +118,7 @@ The dashboard only answers browsers that hold its key, because other accounts of
 
 **Updates**: the dashboard shows *vX.Y available* under the top bar when there is a new release. Download the new executable and run `tokenometro install` again. To hear about releases by email, *Watch → Custom → Releases* on GitHub.
 
-To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data stays until you delete the folder).
+To remove it: `tokenometro uninstall` (removes the hook, our statusLine and the name of the notifications in the Windows registry; data stays until you delete the folder).
 
 ## Privacy
 
@@ -131,6 +132,7 @@ To remove it: `tokenometro uninstall` (removes the hook and our statusLine; data
 - The agent filter shows the agents with sessions in the period, together or one at a time, each with its own improvement cards; `report --agent NAME` does the same in the CSV (`claude`, `codex`, `opencode`, `kilo`, `pi` or `commandcode`).
 - It listens on `127.0.0.1`: the dashboard is not reachable from outside your machine.
 - Your data never leaves your machine: everything stays in `~/.local/share/tokenometro/usage.db` (SQLite).
+- The notifications go to your system, not to any service: with PowerShell on Windows and inside WSL, with `osascript` on macOS and with `notify-send` on Linux. Windows asks for a name to show them, and the first one writes it in the registry (`HKCU\Software\Classes\AppUserModelId\Tokenometro`).
 - Its requests to the internet, both to GitHub and sending nothing of yours (GitHub sees your IP, as with any visit):
   - once a day it asks which release is the latest (`api.github.com/repos/Jaferdi/tokenometro/releases/latest`). Turn it off with `TOKENOMETRO_UPDATE_CHECK=0`;
   - only if you use a model that `prices.json` does not know, once a day it downloads [LiteLLM's public price list](https://github.com/BerriAI/litellm) and keeps the price of just those models, instead of valuing them at `_default`. Your `prices.json` always wins and the dashboard tells you which prices came from there. Turn it off with `TOKENOMETRO_PRICE_REFRESH=0`.

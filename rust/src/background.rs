@@ -1,7 +1,8 @@
-//! Background loop: periodic ingest, hourly recommendation snapshot, weekly digest, update check, price refresh.
+//! Background loop: periodic ingest, hourly recommendation snapshot, weekly digest, update check, price refresh, notices.
 
 use crate::config::App;
 use crate::db;
+use crate::notices;
 use crate::paths::tenv;
 use crate::prices;
 use crate::pyfmt::*;
@@ -211,7 +212,7 @@ fn log_error(what: &str, e: impl std::fmt::Display) {
     }
 }
 
-/// The background thread: ingest every minute; every hour snapshot, digest, update check and prices.
+/// The background thread: ingest and notices every minute; every hour snapshot, digest, update check and prices.
 pub fn loop_(app: Arc<App>) {
     let mut last_snap = 0.0f64;
     loop {
@@ -250,6 +251,9 @@ pub fn loop_(app: Arc<App>) {
                     log_error("digest error", e);
                 }
             }
+        }
+        if let Err(e) = notices::watch(&app, chrono::Utc::now(), &mut notices::show) {
+            log_error("notices", e);
         }
         std::thread::sleep(Duration::from_secs(60));
     }

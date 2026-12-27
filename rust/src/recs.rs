@@ -813,7 +813,7 @@ fn env_default_auto_apply() -> String {
     .to_string()
 }
 
-fn pref(con: &rusqlite::Connection, key: &str, default: &str) -> Result<String, String> {
+pub(crate) fn pref(con: &rusqlite::Connection, key: &str, default: &str) -> Result<String, String> {
     let rows = db::q(con, "SELECT value FROM prefs WHERE key=?", &[s(key)])?;
     Ok(rows
         .first()
