@@ -1964,12 +1964,16 @@ fn window(
     .next()
     .unwrap_or_default();
     let cap_args = vec![s(kind), s(&iso_off(&utc_to_off(now - Duration::days(30))))];
-    // Codex leaves a reading with every reply: of each % only the first, as more spent at the same % would raise the cap
-    let hist = if src == "codex" {
-        "(SELECT MIN(at) at, kind, pct, cost, start FROM plan_hist WHERE kind=?1 AND at >= ?2 GROUP BY pct, substr(start, 1, 13))"
+    // Codex leaves a reading with every reply: of each % only the first, as more spent at the same % would raise the cap.
+    // And every new try with the plan used up is refused too: of those, the first of each window
+    let own = if src == "codex" {
+        "pct, substr(start, 1, 13)"
     } else {
-        "plan_hist"
+        "start, CASE WHEN cost IS NOT NULL THEN at END"
     };
+    let hist = format!(
+        "(SELECT MIN(at) at, kind, pct, cost, start FROM plan_hist WHERE kind=?1 AND at >= ?2 GROUP BY {own})"
+    );
     let cap_rows = db::q(
         con,
         &format!(

@@ -18,7 +18,8 @@ struct Hit {
     start: DateTime<FixedOffset>,
 }
 
-/// Keeps a message refused for lack of plan as a reading at 100 %. Any other record says nothing of the plan.
+/// Keeps a message refused for lack of plan as a reading at 100 % without a cost, which is what tells it from those of
+/// the status line. Any other record says nothing of the plan.
 pub(crate) fn keep(con: &Connection, record: &Obj, ts: &str) -> Result<(), String> {
     let quota = |k: &str| record.get("quotaLimits")?.get(k);
     let kind = quota("rateLimitType").and_then(Value::as_str).unwrap_or("");
@@ -43,66 +44,72 @@ pub(crate) fn keep(con: &Connection, record: &Obj, ts: &str) -> Result<(), Strin
     if at < start || at >= reset {
         return Ok(());
     }
-    let row = [
-        s(&at.format(TIME).to_string()),
-        s(kind),
-        s(&start.format(TIME).to_string()),
-    ];
-    // every new try is refused too: only the first one says how much the window allowed
     db::exec(
         con,
-        "DELETE FROM plan_hist WHERE at>?1 AND kind=?2 AND start=?3 AND pct=100",
-        &row,
-    )?;
-    db::exec(
-        con,
-        "INSERT OR REPLACE INTO plan_hist(at, kind, pct, start) SELECT ?1, ?2, 100, ?3 \
-         WHERE NOT EXISTS (SELECT 1 FROM plan_hist WHERE at<?1 AND kind=?2 AND start=?3 AND pct=100)",
-        &row,
+        "INSERT OR REPLACE INTO plan_hist(at, kind, pct, start) VALUES(?,?,100,?)",
+        &[
+            s(&at.format(TIME).to_string()),
+            s(kind),
+            s(&start.format(TIME).to_string()),
+        ],
     )?;
     Ok(())
 }
 
-/// Since when a window of Claude has nothing left, and when it resets.
+/// Since when Claude Code refuses messages because a window is used up, and when that window resets.
 pub fn used_up(
     con: &Connection,
     kind: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)>, String> {
-    let Some(last) = each(con, kind)?.pop() else {
+    let mut refused = full(con, kind, "AND cost IS NULL")?;
+    refused.retain(|h| h.start + span_for(kind) > now);
+    let Some(first) = refused.first() else {
         return Ok(None);
     };
-    let reset = last.start + span_for(kind);
-    // a reply after what was already on its way: a larger plan, or paying for the extra usage
-    let since = (last.at + Duration::minutes(10)).format(TIME).to_string();
-    let again = db::q(
+    let reply = db::q(
         con,
-        "SELECT 1 FROM msgs WHERE src='claude' AND ts > ? LIMIT 1",
-        &[s(&since)],
+        "SELECT MAX(ts) ts FROM msgs WHERE src='claude' AND ts > ?",
+        &[s(&first.at.format(TIME).to_string())],
     )?;
-    let holds = reset > now && again.is_empty();
-    Ok(holds.then_some((last.at, reset)))
+    let reply = reply
+        .first()
+        .and_then(|r| parse_iso_keep_offset(&str_of(r, "ts")));
+    // a reply after what was already on its way: a larger plan, or paying for the extra usage
+    let holds = |h: &&Hit| reply.is_none_or(|t| t <= h.at + Duration::minutes(10));
+    Ok(refused
+        .iter()
+        .find(holds)
+        .map(|h| (h.at, h.start + span_for(kind))))
+}
+
+/// The readings at 100 %, the oldest first.
+fn full(con: &Connection, kinds: &str, only: &str) -> Result<Vec<Hit>, String> {
+    let rows = db::q(
+        con,
+        &format!(
+            "SELECT kind, at, start FROM plan_hist WHERE pct >= 100 AND kind GLOB ? {only} ORDER BY at"
+        ),
+        &[s(kinds)],
+    )?;
+    let hit = |r: &Obj| {
+        let time = |k: &str| parse_iso_keep_offset(&str_of(r, k));
+        // the first versions did not keep when a window started
+        let (kind, at, start) = (str_of(r, "kind"), time("at")?, time("start")?);
+        // the status line writes down again what it knew of a window that has already reset
+        (at < start + span_for(&kind)).then_some(Hit { kind, at, start })
+    };
+    Ok(rows.iter().filter_map(hit).collect())
 }
 
 /// The first reading at 100 % of each window, the oldest first.
 fn each(con: &Connection, kinds: &str) -> Result<Vec<Hit>, String> {
-    let rows = db::q(
-        con,
-        "SELECT kind, at, start FROM plan_hist WHERE pct >= 100 AND kind GLOB ? ORDER BY at",
-        &[s(kinds)],
-    )?;
     let mut out: Vec<Hit> = Vec::new();
-    for r in &rows {
-        let time = |k: &str| parse_iso_keep_offset(&str_of(r, k));
-        // the first versions did not keep when a window started
-        let (Some(at), Some(start)) = (time("at"), time("start")) else {
-            continue;
-        };
-        let kind = str_of(r, "kind");
+    for h in full(con, kinds, "")? {
         // Codex can move the reset a few seconds from one reply to the next
-        let known = |h: &Hit| h.kind == kind && (h.start - start).num_minutes().abs() < 60;
+        let known = |x: &Hit| x.kind == h.kind && (x.start - h.start).num_minutes().abs() < 60;
         if !out.iter().any(known) {
-            out.push(Hit { kind, at, start });
+            out.push(h);
         }
     }
     Ok(out)

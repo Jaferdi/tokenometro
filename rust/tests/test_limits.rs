@@ -60,6 +60,20 @@ fn refusal(sid: &str, minutes_ago: i64, quota: Value) -> String {
     .to_string()
 }
 
+/// What the status line of Claude Code leaves: the % of each window and in how many minutes it resets.
+fn read_plan(env: &Env, minutes_ago: i64, limits: &[(&str, f64, i64)]) {
+    let at = |minutes: i64| Utc::now() + Duration::minutes(minutes);
+    let limits: Vec<Value> = limits
+        .iter()
+        .map(|(kind, pct, resets_in)| {
+            let reset = at(*resets_in).format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+            json!({"kind": kind, "percentUsed": pct, "resetsAt": reset})
+        })
+        .collect();
+    let d = json!({"at": at(-minutes_ago).timestamp_millis(), "limits": limits});
+    std::fs::write(env.app_path("plan.json"), d.to_string()).unwrap();
+}
+
 /// A request that costs `usd` with the prices of the repository: $4 per million.
 fn spend(sid: &str, minutes_ago: i64, usd: f64) -> String {
     let tokens = (usd / 4.0 * 1e6) as i64;
@@ -146,15 +160,11 @@ fn a_refusal_beats_the_last_reading_of_its_window() {
     let _g = lock();
     let env = Env::new();
     let app = App::new();
-    let reset = |hours: i64| (Utc::now() + Duration::hours(hours)).format("%Y-%m-%dT%H:%M:%S.000Z");
-    std::fs::write(
-        env.app_path("plan.json"),
-        json!({"at": (Utc::now() - Duration::minutes(45)).timestamp_millis(), "limits": [
-            {"kind": "five_hour", "percentUsed": 97, "resetsAt": reset(1).to_string()},
-            {"kind": "seven_day", "percentUsed": 30, "resetsAt": reset(50).to_string()}]})
-        .to_string(),
-    )
-    .unwrap();
+    read_plan(
+        &env,
+        45,
+        &[("five_hour", 97.0, 60), ("seven_day", 30.0, 3000)],
+    );
     env.write(
         "s.jsonl",
         &[
@@ -170,6 +180,91 @@ fn a_refusal_beats_the_last_reading_of_its_window() {
     let week = window(&r, "seven_day");
     assert_eq!(week["pct"], 30.0);
     assert!(week["limit_at"].is_null());
+}
+
+#[test]
+fn a_reading_at_100_is_not_a_refused_message() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    read_plan(&env, 40, &[("five_hour", 100.0, 60)]);
+    let mut lines = vec![spend("s", 60, 20.0)];
+    env.write("s.jsonl", &lines);
+    ingest(&app).unwrap();
+    all(&app);
+    let r = all(&app);
+    let w = window(&r, "five_hour");
+    assert_eq!((&w["pct"], &w["full"]), (&json!(100.0), &json!(true)));
+    assert!(w["limit_at"].is_null(), "{w}");
+    // but the window did run out
+    assert_eq!(hits(&r)[0]["at"], json!(local(40)));
+    lines.push(refusal("s", 20, quota("five_hour", 60)));
+    env.write("s.jsonl", &lines);
+    ingest(&app).unwrap();
+    let r = all(&app);
+    assert_eq!(window(&r, "five_hour")["limit_at"], json!(local(20)));
+    assert_eq!(hits(&r).len(), 1);
+}
+
+#[test]
+fn a_refusal_after_some_replies_counts_again() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let refused = |minutes_ago: i64| refusal("s", minutes_ago, quota("five_hour", 100));
+    let lines = [
+        spend("s", 190, 20.0),
+        refused(180),
+        spend("s", 120, 5.0),
+        refused(90),
+        refused(80),
+    ];
+    env.write("s.jsonl", &lines);
+    ingest(&app).unwrap();
+    let r = all(&app);
+    let w = window(&r, "five_hour");
+    assert_eq!(w["pct"], 100.0, "{w}");
+    assert_eq!(w["limit_at"], json!(local(90)));
+    let found = hits(&r);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["at"], json!(local(180)));
+}
+
+#[test]
+fn a_reading_from_after_its_reset_is_not_a_time_it_ran_out() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    // a new % of the week is written down with what was known of the other window
+    read_plan(
+        &env,
+        30,
+        &[("five_hour", 100.0, -90), ("seven_day", 40.0, 3000)],
+    );
+    env.write("s.jsonl", &[spend("s", 200, 20.0)]);
+    ingest(&app).unwrap();
+    all(&app);
+    let found = hits(&all(&app));
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn only_the_first_refusal_of_a_window_weighs_in_the_ceiling() {
+    let _g = lock();
+    let env = Env::new();
+    let app = App::new();
+    let mut lines = Vec::new();
+    for ago in [2 * 1440, 1440] {
+        lines.push(spend("s", ago + 30, 40.0));
+        lines.push(refusal("s", ago, quota("five_hour", 60 - ago)));
+    }
+    lines.push(spend("s", 60, 10.0));
+    lines.extend((37..=40).map(|ago| refusal("s", ago, quota("five_hour", 90))));
+    env.write("s.jsonl", &lines);
+    ingest(&app).unwrap();
+    let w = window(&all(&app), "five_hour");
+    assert!(close(&w["cap"], 40.0), "{w}");
+    assert_eq!(w["limit_at"], json!(local(40)));
 }
 
 #[test]
@@ -234,8 +329,6 @@ fn each_window_that_ran_out_counts_once_with_who_spent_it() {
     );
     assert!(close(&models[0]["cost"], 40.0) && close(&models[1]["cost"], 3.0));
     assert!(close(&found[1]["cost"], 5.0), "{}", found[1]);
-    // the tries that came later must not weigh in the estimated ceiling
-    assert_eq!(rows(&app, "SELECT COUNT(*) FROM plan_hist"), json!([[2]]));
 
     // the period is the one chosen, and the limit is of the account: with one client it would say nothing true
     assert_eq!(hits(&data(&app, 2, ALL, ALL)).len(), 1);

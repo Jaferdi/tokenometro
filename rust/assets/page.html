@@ -485,7 +485,7 @@ function dial(el,w,p,who){el.hidden=!w;if(!w)return;const has=w.pct!=null,name=(
 const planText=(p,who,note,none,back)=>p.windows.filter(w=>w.pct!=null).map(w=>'<b>'+who+wname(w)+'.</b> '+(w.limit_at?t('win_hit',{c:usd(w.cost),tok:tok(w.tokens),reset:dmh(w.reset)}):(p.stale?t('win_old',{c:usd(w.cost),tok:tok(w.tokens)}):w.cap?t('win_cap',{c:usd(w.cost),tok:tok(w.tokens),cap:usd(w.cap),left:usd(w.left),now:w.pct_now!=null&&Math.abs(w.pct_now-w.pct)>=3?t('win_now',{n:w.pct_now.toFixed(0)}):''}):t('win_nocap',{c:usd(w.cost),tok:tok(w.tokens)}))+(p.stale||w.full||w.eta||!w.cap?'':' '+t('noeta',{reset:dmh(w.reset)})))).concat(t(!p.source?none:p.stale?back:note)).map(s=>'<p>'+s+'</p>').join('');
 const planRead=p=>p.source?t('plan_src',{src:p.source,at:p.at})+(p.age_min>5?t('plan_ago',{t:hm(p.age_min)}):''):t(p.windows.some(w=>w.limit_at)?'plan_hit':'plan_nolecture');
 // the dials are of the agent being looked at; with both plans at once, the one of Codex goes below them
-function plan(all){const cx=all.codex,src=$('src').value,idle=!all.source&&all.windows.every(w=>!w.cost),own=cx&&(src=='codex'||src=='all'&&idle),p=own?cx:all,ws=[...p.windows].sort(byLen);
+function plan(all){const cx=all.codex,src=$('src').value,idle=!all.source&&all.windows.every(w=>!w.cost&&!w.limit_at),own=cx&&(src=='codex'||src=='all'&&idle),p=own?cx:all,ws=[...p.windows].sort(byLen);
  const below=!own&&src=='all'&&cx?cx.windows.filter(w=>w.pct!=null):[],who=below.length?'Claude':'';
  if(ws.length==1&&wmin(ws[0])>=1440)ws.unshift(null);
  dial($('d5'),ws[0],p,who);dial($('d7'),ws[1],p,who);
