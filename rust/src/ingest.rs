@@ -3,6 +3,7 @@
 use crate::codex;
 use crate::config::{reclassify, App};
 use crate::db::{self, SqlArg};
+use crate::limits;
 use crate::opencode;
 use crate::paths::{join, sep, Paths};
 use crate::pi;
@@ -1133,6 +1134,7 @@ fn handle(con: &Connection, app: &App, d: &Value, sub: bool) -> Result<(), HErr>
             return Err(HErr::Skip);
         };
         if model.starts_with('<') {
+            limits::keep(con, dobj, ts_val.as_str().unwrap_or(""))?;
             return Ok(());
         }
         let u = as_obj_truthy(oget(msg, "usage"))?;

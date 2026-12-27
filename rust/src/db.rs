@@ -117,7 +117,8 @@ pub fn chars_per_token(con: &Connection) -> Result<f64, String> {
 }
 
 pub fn q(con: &Connection, sql: &str, args: &[SqlArg]) -> Result<Vec<Obj>, String> {
-    let mut stmt = con.prepare(sql).map_err(err_str)?;
+    // the prices make many of these long, and some are repeated for each window or session
+    let mut stmt = con.prepare_cached(sql).map_err(err_str)?;
     let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows = stmt.query(params_from_iter(args.iter())).map_err(|e| {
         format!(
@@ -354,20 +355,29 @@ fn migrate(con: &Connection) -> Result<(), String> {
         )
         .map_err(err_str)?;
     }
-    // the limits of the plan of Codex are in sessions that were already read
-    let limits: bool = con
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name='i_plan_hist_kind'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(err_str)?;
-    if !limits {
-        con.execute_batch(
+    // the limits of the plan of Codex are in sessions that were already read, and so are the messages Claude Code refused
+    for (index, sql) in [
+        (
+            "i_plan_hist_kind",
             "CREATE INDEX i_plan_hist_kind ON plan_hist(kind, at);
              UPDATE files SET offset=0 WHERE path LIKE '%rollout-%.jsonl'",
-        )
-        .map_err(err_str)?;
+        ),
+        (
+            "i_plan_hist_full",
+            "CREATE INDEX i_plan_hist_full ON plan_hist(at) WHERE pct >= 100;
+             UPDATE files SET offset=0 WHERE path NOT LIKE '%rollout-%.jsonl'",
+        ),
+    ] {
+        let done: bool = con
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name=?",
+                [index],
+                |r| r.get(0),
+            )
+            .map_err(err_str)?;
+        if !done {
+            con.execute_batch(sql).map_err(err_str)?;
+        }
     }
     remask(con)?;
     Ok(())

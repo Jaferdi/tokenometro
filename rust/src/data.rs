@@ -4,6 +4,7 @@ use crate::obj;
 use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
 use crate::ingest::{known_agent_meta, maybe_ingest, walk_files};
+use crate::limits;
 use crate::paths::{self, tenv, Paths};
 use crate::prices::{
     cost_expr_for, cost_terms_for, guessed_indices, load_prices, price_of, py_float, qualify,
@@ -1814,7 +1815,7 @@ fn iso_off(dt: &DateTime<FixedOffset>) -> String {
 }
 
 /// The windows of Codex can have any length, so their kind says it: `codex:<minutes>`.
-fn span_for(kind: &str) -> Duration {
+pub(crate) fn span_for(kind: &str) -> Duration {
     match kind.strip_prefix("codex:").and_then(|m| m.parse().ok()) {
         Some(minutes) => Duration::minutes(minutes),
         None if kind == "five_hour" => Duration::hours(5),
@@ -1822,7 +1823,7 @@ fn span_for(kind: &str) -> Duration {
     }
 }
 
-fn agent_of_window(kind: &str) -> &'static str {
+pub(crate) fn agent_of_window(kind: &str) -> &'static str {
     if kind.starts_with("codex:") {
         "codex"
     } else {
@@ -1888,6 +1889,15 @@ fn rolling(
     out.insert(
         "tokens".to_string(),
         r.get("t").cloned().unwrap_or(val_i(0)),
+    );
+    let usual = limits::usual(con, c_expr, kind, now)?;
+    out.insert(
+        "limit_cost".to_string(),
+        usual.map_or(Value::Null, |x| val_f(x.0)),
+    );
+    out.insert(
+        "limit_n".to_string(),
+        val_i(usual.map_or(0, |x| x.1 as i64)),
     );
     let _ = (ctx, app);
     Ok(out)
@@ -2155,7 +2165,7 @@ fn codex_plan(
     Ok(Value::Object(out))
 }
 
-/// Plan usage from the latest sub-meter reading (5 h and week), and the estimated cap in $ eq.
+/// The plan of Claude: its latest reading, and the windows that Claude Code says are used up whatever that one says.
 pub fn plan_info(
     con: &Connection,
     ctx: &Ctx,
@@ -2165,6 +2175,34 @@ pub fn plan_info(
     live: &mut [Value],
 ) -> Result<Obj, String> {
     let now = Utc::now();
+    let mut out = claude_reading(con, ctx, app, c_expr, tot, live, now)?;
+    for kind in ["five_hour", "seven_day"] {
+        let Some((at, reset)) = limits::used_up(con, kind, now)? else {
+            continue;
+        };
+        let mut w = window(
+            con, ctx, app, c_expr, tot, live, kind, 100.0, at, reset, now,
+        )?;
+        let since = timeutil::to_local(at).format("%Y-%m-%dT%H:%M").to_string();
+        w.insert("limit_at".to_string(), val_s(&since));
+        if let Some(Value::Array(windows)) = out.get_mut("windows") {
+            windows.retain(|x| x["kind"] != kind);
+            windows.push(Value::Object(w));
+        }
+    }
+    Ok(out)
+}
+
+/// Plan usage from the latest sub-meter reading (5 h and week), and the estimated cap in $ eq.
+fn claude_reading(
+    con: &Connection,
+    ctx: &Ctx,
+    app: &App,
+    c_expr: &str,
+    tot: &str,
+    live: &mut [Value],
+    now: DateTime<Utc>,
+) -> Result<Obj, String> {
     let mut fs: Vec<(String, std::time::SystemTime)> = Vec::new();
     for p in paths::glob_star(&app.paths.sub_meter_glob) {
         if let Ok(md) = std::fs::metadata(&p) {
@@ -3109,6 +3147,13 @@ pub fn data_by(
     res.insert("kpi_today".to_string(), Value::Object(kpi_today));
     res.insert("pace".to_string(), Value::Object(pace_res));
     res.insert("kpi_range".to_string(), Value::Object(kpi_range.clone()));
+    // the plan is of the whole account: with one client it would blame it for what the others spent
+    let hits = if client == ALL {
+        limits::history(&con, &c_expr, &since, |x| !one_agent || x == src)?
+    } else {
+        Vec::new()
+    };
+    res.insert("plan_hits".to_string(), Value::Array(hits));
     let daily = db::q(
         &con,
         &format!(

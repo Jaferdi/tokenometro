@@ -63,6 +63,7 @@
 |---|---|
 | **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
 | **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. Si también usas Codex, los límites de su plan salen debajo; al filtrar por Codex pasan a los relojes. |
+| **Veces que se agotó el plan** | Cada ventana de tu plan de Claude o de Codex que se agotó en el periodo: cuánto llevabas gastado, cuánto faltaba para el reinicio y qué sesiones y modelos se lo llevaron. |
 | **Mejoras recomendadas** | Una lista hecha con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
 | **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
 | **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. |
@@ -188,6 +189,8 @@ El % del plan solo existe con suscripción (Pro, Max, Team…): con API no hay l
 Por sí sola, `tokenometro statusline` muestra `5h 46%  week 20%` y añade `· runs out 16:40` cuando, al ritmo que llevas desde que se abrió la ventana, llegarías al 100 % antes del reinicio (con `TOKENOMETRO_LANG=es` sale en castellano: `semana 20% · se agota jue 16:40`).
 
 Usa la lectura más reciente de las dos. Sin ninguna, el panel enseña solo lo gastado en las últimas 5 horas y 7 días.
+
+**Cuando el plan se agota** no hay que configurar nada: Claude Code deja anotado en la sesión cada mensaje que rechaza por el límite, con la ventana y cuándo se reinicia. El reloj se queda al 100 % hasta entonces, y *Evolución* enseña cada vez que ha pasado. Sin lectura del %, lo que habías gastado las últimas veces que se agotó sale junto a lo que llevas ahora, como referencia.
 
 Con dos suscripciones en el mismo equipo las lecturas no se distinguen: el % que se ve es el de la última refrescada.
 

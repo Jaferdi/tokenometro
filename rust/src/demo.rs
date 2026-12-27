@@ -24,6 +24,8 @@ const BUSY_DAYS: i64 = 30;
 /// Days ago when the agents used the least have a session for sure: the page opens on the last 7 days and only offers
 /// the agents with something in them.
 const SURE_DAY: i64 = 2;
+/// Days ago when the 5 hours of the plan ran out.
+const REFUSED_DAYS: [i64; 3] = [3, 8, 17];
 const COMPACT_AT: i64 = 300_000;
 /// The compaction limit is the recommendation the demo already applied, so there are savings to show.
 const APPLIED: &str = "ctx";
@@ -251,6 +253,8 @@ struct Options {
     pause_at: Option<i64>,
     subagent: Option<&'static str>,
     huge_read: bool,
+    /// Ends with a message refused because the plan ran out.
+    refused: bool,
 }
 
 /// Lines with their time, so what would fall in the future can be left out.
@@ -480,6 +484,23 @@ impl<'a> Session<'a> {
             }
             self.tick(30, 240);
         }
+        if o.refused {
+            let prompt = self.rnd.pick(&PROMPTS);
+            out.push(self.record(
+                "user",
+                json!({"message": {"role": "user", "content": prompt}}),
+            ));
+            self.tick(1, 3);
+            let reset = self.t + Duration::minutes(self.rnd.int(20, 110));
+            let id = self.id("msg");
+            out.push(self.record(
+                "assistant",
+                json!({"isApiErrorMessage": true, "error": "rate_limit",
+                    "quotaLimits": {"status": "rejected", "resetsAt": reset.timestamp(), "rateLimitType": "five_hour"},
+                    "message": {"id": id, "model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "content": [{"type": "text", "text": "You've hit your 5-hour limit"}]}}),
+            ));
+        }
         (out, agent)
     }
 }
@@ -571,12 +592,33 @@ pub fn generate(home: &Path, seed: u64, now: DateTime<Utc>) -> std::io::Result<u
                 pause_at: (turns > 4 && rnd.chance(20)).then(|| rnd.int(2, turns - 1)),
                 subagent: rnd.chance(35).then(|| rnd.pick(&[OPUS, SONNET, HAIKU])),
                 huge_read: !light && rnd.chance(10),
+                refused: false,
             };
             let mut s = Session::new(&mut rnd, cwd, model, kind, start, turns);
             if light {
                 s.text_cap = 200;
             }
             save(&mut s, o)?;
+        }
+    }
+    // afternoons with several sessions at once, until the last one is refused; the rest does not depend on them
+    let mut own = Rng(rnd.0 ^ SEED);
+    for ago in REFUSED_DAYS {
+        let day = now - Duration::days(ago);
+        for (cwd, turns, refused) in [
+            (PROJECTS[1].0, 30, false),
+            (PROJECTS[0].0, 40, false),
+            (PROJECTS[0].0, 50, true),
+        ] {
+            let start = day.with_hour(13).unwrap_or(day);
+            let mut s = Session::new(&mut own, cwd, OPUS, Kind::Code, start, turns);
+            save(
+                &mut s,
+                Options {
+                    refused,
+                    ..Options::default()
+                },
+            )?;
         }
     }
     // two sessions still open, so "Right now" has something to show
