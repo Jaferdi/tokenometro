@@ -194,7 +194,21 @@ fn linked_repository(root: &str) -> Option<String> {
         .trim_start_matches("gitdir:")
         .trim()
         .split_once("/.git/worktrees/")?;
-    Path::new(repo).is_absolute().then(|| repo.to_string())
+    // since git 2.48 it can be told from the worktree: ../api
+    let whole = repo.starts_with('/') || repo.as_bytes().get(1) == Some(&b':');
+    let mut at: Vec<&str> = if whole {
+        Vec::new()
+    } else {
+        root.split('/').collect()
+    };
+    for part in repo.split('/') {
+        if part == ".." {
+            at.pop();
+        } else {
+            at.push(part);
+        }
+    }
+    Some(at.join("/"))
 }
 
 fn place(app: &App, ctx: &Ctx, project: &str) -> String {

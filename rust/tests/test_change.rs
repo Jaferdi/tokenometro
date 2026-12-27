@@ -442,12 +442,30 @@ fn the_folders_of_a_repository_count_as_one_place() {
     std::fs::create_dir_all(home.join("dev/api/.git/worktrees/fix")).unwrap();
     std::fs::create_dir_all(home.join("dev/api/web")).unwrap();
     std::fs::create_dir_all(home.join("trees/fix")).unwrap();
+    std::fs::create_dir_all(home.join("trees/new")).unwrap();
     std::fs::write(
         home.join("trees/fix/.git"),
         format!("gitdir: {}\n", at("dev/api/.git/worktrees/fix")),
     )
     .unwrap();
-    let (api, web, tree) = (at("dev/api"), at("dev/api/web"), at("trees/fix"));
+    // the way of `git worktree add --relative-paths`
+    std::fs::write(
+        home.join("trees/new/.git"),
+        "gitdir: ../../dev/api/.git/worktrees/new\n",
+    )
+    .unwrap();
+    // one made in WSL and seen from Windows, and the other way round
+    for (tree, repo) in [("far", "/srv/api"), ("win", "D:/api")] {
+        std::fs::create_dir_all(home.join("trees").join(tree)).unwrap();
+        std::fs::write(
+            home.join("trees").join(tree).join(".git"),
+            format!("gitdir: {repo}/.git/worktrees/{tree}\n"),
+        )
+        .unwrap();
+    }
+    let (api, web) = (at("dev/api"), at("dev/api/web"));
+    let (tree, new) = (at("trees/fix"), at("trees/new"));
+    let (far, win) = (at("trees/far"), at("trees/win"));
     let gone = at("dev/api/.claude/worktrees/merry-otter-1a2b3c");
     let to = |project| Turn { project, ..PLAIN };
     let few = ["/work/a", "/work/b", "/work/c", "/work/d", "/work/e"].map(to);
@@ -457,8 +475,9 @@ fn the_folders_of_a_repository_count_as_one_place() {
         (
             1,
             &[
-                &[to(&api), to(&web), to(&tree), to(&gone)][..],
+                &[to(&api), to(&web), to(&tree), to(&new), to(&gone)][..],
                 &[to("/work/shop/y"), to("/work/shop/z"), to("/work/shop/z")],
+                &[to(&far), to(&far), to(&win), to(&win)],
                 &few,
             ]
             .concat(),
@@ -468,14 +487,14 @@ fn the_folders_of_a_repository_count_as_one_place() {
     assert_eq!(
         c["where"],
         json!([
-            {"folder": "~/dev/api", "was": 4.0, "now": 16.0},
+            {"folder": "~/dev/api", "was": 4.0, "now": 20.0},
+            {"folder": "/srv/api", "was": 0.0, "now": 8.0},
+            {"folder": "D:/api", "was": 0.0, "now": 8.0},
             {"folder": "The shop", "was": 4.0, "now": 12.0},
             {"folder": "/work/a", "was": 0.0, "now": 4.0},
-            {"folder": "/work/b", "was": 0.0, "now": 4.0},
-            {"folder": "/work/c", "was": 0.0, "now": 4.0},
         ])
     );
-    assert_eq!(c["others"], json!({"n": 2, "was": 0.0, "now": 8.0}));
+    assert_eq!(c["others"], json!({"n": 4, "was": 0.0, "now": 16.0}));
 }
 
 /// VS Code writes it in lower case and the terminal in upper case.
