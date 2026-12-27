@@ -772,7 +772,7 @@ async function load(auto){const d=$('days').value,c=$('client').value,my=++SEQ;l
  $('saved').innerHTML=V?(V.total>0?'<b>'+t('saved_h',{x:usd(V.total)})+'</b> <span class="mut">'+t('saved_since',{d:dm(V.since),r:usd(V.per_day)})+'</span>':V.items.length?(V.waiting?'':'<span class="mut">'+t('saved_none')+'</span>'):'<span class="mut">'+t('saved_first')+'</span>')+
   (V.waiting?' <span class="mut">'+t('saved_wait',{n:V.waiting})+'</span>':'')+
   mo('m-saved',t('saved_list'),t('saved_hint'),V.items,x=>'<li><b>'+esc(x.title)+'</b><br><span class="mut">'+(x.verdict=='better'?'≈'+usd(x.total)+' · '+t('saved_day',{r:usd(x.per_day),d:dm(x.day)}):dm(x.day)+' · '+t(`saved_v_${x.verdict}`))+'</span></li>'):'';
- const B=r.compare.before,A=r.compare.after,C=r.compare.change,told=C.was&&C.now;
+ const B=r.compare.before,A=r.compare.after,C=r.compare.change,told=C.why.some(w=>w.cost!=null);
  const rel=(b,a)=>b?(a>b?'+':'')+(100*(a-b)/b).toFixed(0)+'%':a?t('is_new'):'';
  // a share is compared in points: a percentage of a percentage reads as something else
  const points=(v,d)=>(v>0?'+':'')+num(v,d)+' pp';

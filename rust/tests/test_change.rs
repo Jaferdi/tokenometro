@@ -310,7 +310,11 @@ fn both_sides_have_the_same_whole_days() {
         json!([c["before"]["to"], c["before"]["days"], c["after"]["to"]]),
         json!([ago(1), 1, ago(0)])
     );
-    assert_eq!(num(&c["change"]["now"]), 36.0);
+    let c = &c["change"];
+    assert_eq!(num(&c["now"]), 36.0);
+    // but part of a day does not explain anything
+    assert_eq!(json!([c["cause"], c["where"]]), json!([null, []]));
+    assert_eq!(c["why"][0]["cost"], Value::Null);
 }
 
 #[test]

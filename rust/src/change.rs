@@ -4,6 +4,7 @@ use crate::data::{fmt_tok, repo_root};
 use crate::db::{self, s, SqlArg};
 use crate::obj;
 use crate::pyfmt::*;
+use crate::timeutil::today_local;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +31,8 @@ pub struct Cause {
 pub struct Change {
     pub was: f64,
     pub now: f64,
+    /// Whether the last day is over: part of a day cannot be compared with whole ones.
+    pub over: bool,
     /// The one that weighs most first.
     pub causes: Vec<Cause>,
     /// The model with most of the spend of the main conversation on each side, and its part of it.
@@ -246,6 +249,7 @@ pub fn change(
     Ok(Change {
         was: (a.main() + a.subs) / days[0],
         now: (b.main() + b.subs) / days[1],
+        over: to < today_local().to_string().as_str(),
         causes,
         models: [a.top_model(), b.top_model()],
         folders,
@@ -255,7 +259,7 @@ pub fn change(
 impl Change {
     /// With nothing spent on one side there is no change to explain, only a start or an end.
     pub fn explained(&self) -> bool {
-        self.was > 0.0 && self.now > 0.0
+        self.over && self.was > 0.0 && self.now > 0.0
     }
 
     /// The main reason, to go after "mostly because"; None when the spend is about the same.
