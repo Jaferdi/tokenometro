@@ -1,7 +1,7 @@
 //! The notices of the system: what each look at the plan tells, once, and the switch of the page. Nothing here shows one.
 mod support;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{json, Value};
 use support::*;
 use tokenometro::config::{App, Ctx, ALL};
@@ -319,7 +319,10 @@ fn a_window_that_is_back_is_no_news_while_the_other_is_used_up() {
     let env = Env::new();
     let app = App::new();
     set(&app, "1", "en");
-    let (reset, week) = (at(90), at(2 * DAY));
+    // around noon: a minute later it is still the same day
+    let hour = to_local(at(0).fixed_offset()).hour();
+    let noon = 2 * DAY + (12 - i64::from(hour)) * 60;
+    let (reset, week) = (at(90), at(noon));
     let refused = [
         refusal(5, "five_hour", reset),
         refusal(4, "seven_day", week),
@@ -330,7 +333,7 @@ fn a_window_that_is_back_is_no_news_while_the_other_is_used_up() {
     one(&look(&app, 0), wanted, week);
     assert!(look(&app, 91).is_empty());
     let wanted = "You can use Claude again | The weekly window reset at ";
-    one(&look(&app, 2 * DAY + 1), wanted, week);
+    one(&look(&app, noon + 1), wanted, week);
 }
 
 #[test]
