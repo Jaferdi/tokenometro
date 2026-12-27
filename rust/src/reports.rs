@@ -510,13 +510,24 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
             })
             .collect();
         let told = why.map_or(Value::Null, |c| c.json(app, ctx));
-        let renamed = |list: &str, keys: &[(&str, &str)]| -> Value {
-            let rows = told[list].as_array().into_iter().flatten();
-            rows.map(|r| {
-                let of = |(from, to): &(&str, &str)| (to.to_string(), round_val(r.get(*from), 4));
-                Value::Object(keys.iter().map(of).collect())
-            })
-            .collect()
+        let renamed = |r: &Value, keys: &[(&str, &str)]| -> Value {
+            let of = |(from, to): &(&str, &str)| (to.to_string(), round_val(r.get(*from), 4));
+            Value::Object(keys.iter().map(of).collect())
+        };
+        let list = |name: &str, keys: &[(&str, &str)]| -> Value {
+            let rows = told[name].as_array().into_iter().flatten();
+            rows.map(|r| renamed(r, keys)).collect()
+        };
+        let others = match &told["others"] {
+            Value::Null => Value::Null,
+            x => renamed(
+                x,
+                &[
+                    ("n", "n"),
+                    ("was", "previous_cost_usd"),
+                    ("now", "cost_usd"),
+                ],
+            ),
         };
         let payload = obj! {
             "week" => val_i(iso_week(monday).1 as i64),
@@ -526,8 +537,9 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
             "sessions" => now_.get("s").cloned().unwrap_or(Value::Null),
             "previous_cost_usd" => round_val(before.get("c"), 4),
             "previous_sessions" => before.get("s").cloned().unwrap_or(Value::Null),
-            "why" => renamed("why", &[("id", "reason"), ("was", "previous"), ("now", "now"), ("cost", "change_usd")]),
-            "folders" => renamed("where", &[("folder", "folder"), ("was", "previous_cost_usd"), ("now", "cost_usd")]),
+            "why" => list("why", &[("id", "reason"), ("was", "previous"), ("now", "now"), ("cost", "change_usd")]),
+            "folders" => list("where", &[("folder", "folder"), ("was", "previous_cost_usd"), ("now", "cost_usd")]),
+            "other_folders" => others,
             "top_sessions" => Value::Array(top_sessions),
             "branches" => Value::Array(branches_out),
             "fixed_cost" => fixed_cost_out,

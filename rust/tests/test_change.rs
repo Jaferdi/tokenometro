@@ -586,3 +586,39 @@ fn the_weekly_summary_says_why_it_changed() {
     let js: Value = serde_json::from_str(&text(first, "en", true)).unwrap();
     assert_eq!(json!([js["why"], js["folders"]]), json!([[], []]));
 }
+
+#[test]
+fn the_weekly_summary_counts_the_folders_it_does_not_name() {
+    let _g = lock();
+    let _env = Env::new();
+    let app = App::new();
+    let since_monday = today_local().weekday().num_days_from_monday() as i64;
+    let monday = today_local() - Duration::days(since_monday + 7);
+    let to = |project| Turn { project, ..PLAIN };
+    let all = ["/a", "/b", "/c", "/d", "/e", "/f", "/g"].map(to);
+    day(&app, since_monday + 14, 1, &all);
+    day(&app, since_monday + 5, 1, &[all, all].concat());
+    let text = |lang: &str, as_json| {
+        let mut ctx = Ctx::new();
+        ctx.set_lang(lang, &app);
+        ctx.set_currency("USD", &app);
+        digest(&app, &ctx, monday, as_json).unwrap()
+    };
+    let md = text("en", false);
+    assert!(
+        md.contains(
+            "\n- /e: 4.00 $ → 8.00 $ (+4.00 $)\n- Other folders (2): 8.00 $ → 16.00 $ (+8.00 $)\n\n"
+        ),
+        "{md}"
+    );
+    let md = text("es", false);
+    assert!(
+        md.contains("\n- Otras carpetas (2): 8,00 $ → 16,00 $ (+8,00 $)\n\n"),
+        "{md}"
+    );
+    let js: Value = serde_json::from_str(&text("en", true)).unwrap();
+    assert_eq!(
+        js["other_folders"],
+        json!({"n": 2, "previous_cost_usd": 8.0, "cost_usd": 16.0})
+    );
+}

@@ -326,6 +326,14 @@ impl Change {
         self.over && self.was > 0.0 && self.now > 0.0
     }
 
+    /// The folders to show, and the rest together: how many, before and after.
+    fn places(&self) -> (&[(String, f64, f64)], Option<(usize, f64, f64)>) {
+        let (top, rest) = self.folders.split_at(self.folders.len().min(FOLDERS_SHOWN));
+        let was = rest.iter().map(|x| x.1).sum();
+        let now = rest.iter().map(|x| x.2).sum();
+        (top, (!rest.is_empty()).then_some((rest.len(), was, now)))
+    }
+
     /// The main reason, to go after "mostly because", and the next one if it does not explain even half of
     /// the difference; None when the spend is about the same.
     pub fn reason(&self, app: &App, ctx: &Ctx) -> Option<String> {
@@ -371,8 +379,11 @@ impl Change {
             };
             obj! {"id" => val_s(c.id), "was" => was, "now" => now, "cost" => cost}
         });
-        let shown = if explained { &self.folders[..] } else { &[] };
-        let (top, others) = shown.split_at(shown.len().min(FOLDERS_SHOWN));
+        let (top, others) = if explained {
+            self.places()
+        } else {
+            (&[][..], None)
+        };
         obj! {
             "was" => val_f(self.was),
             "now" => val_f(self.now),
@@ -381,11 +392,9 @@ impl Change {
             "where" => Value::Array(top.iter().map(|(name, was, now)| {
                 obj! {"folder" => val_s(name), "was" => val_f(*was), "now" => val_f(*now)}
             }).collect()),
-            "others" => if others.is_empty() { Value::Null } else { obj! {
-                "n" => val_i(others.len() as i64),
-                "was" => val_f(others.iter().map(|x| x.1).sum()),
-                "now" => val_f(others.iter().map(|x| x.2).sum()),
-            } },
+            "others" => others.map_or(Value::Null, |(n, was, now)| {
+                obj! {"n" => val_i(n as i64), "was" => val_f(was), "now" => val_f(now)}
+            }),
         }
     }
 
@@ -454,8 +463,17 @@ impl Change {
         if self.folders.len() > 1 {
             lines.push(ctx.tr(app, "By folder:", "Por carpeta:").to_string());
             lines.push(String::new());
-            for (name, was, now) in self.folders.iter().take(FOLDERS_SHOWN) {
-                let (was, now, by) = (money(*was), money(*now), diff(now - was));
+            let (top, others) = self.places();
+            let others = others.map(|(n, was, now)| {
+                let name = ctx.trf(
+                    app,
+                    format!("Other folders ({n})"),
+                    format!("Otras carpetas ({n})"),
+                );
+                (name, was, now)
+            });
+            for (name, was, now) in top.iter().cloned().chain(others) {
+                let (was, now, by) = (money(was), money(now), diff(now - was));
                 lines.push(format!("- {name}: {was} → {now}{by}"));
             }
             lines.push(String::new());
