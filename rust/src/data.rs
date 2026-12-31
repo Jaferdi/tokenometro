@@ -1,6 +1,7 @@
 //! data(), pace, branches, fixed_cost, plan_info, insights, read_config, model_fit, session_detail.
 use crate::obj;
 
+use crate::change::change;
 use crate::config::{agent_name, App, Ctx, ALL, OTHERS, SOURCES};
 use crate::db::{self, f, s, SqlArg};
 use crate::ingest::{known_agent_meta, maybe_ingest, walk_files};
@@ -41,7 +42,7 @@ pub fn fmt_tok(ctx: &Ctx, app: &App, n: f64) -> String {
 // ---------------------------------------------------------------- pace
 
 /// This month so far, where it ends at the pace of the last 7 full days, and last month for comparison.
-fn first_day(con: &Connection) -> Result<Option<NaiveDate>, String> {
+pub(crate) fn first_day(con: &Connection) -> Result<Option<NaiveDate>, String> {
     let rows = db::q(con, "SELECT MIN(day) d FROM msgs WHERE day<>''", &[])?;
     Ok(rows
         .first()
@@ -451,7 +452,7 @@ pub fn branches_from_commands(cmds: &[String]) -> (Option<String>, HashSet<Strin
 }
 
 /// The folder holding `.git` above `path`, when it is still on disk; otherwise `path` itself.
-fn repo_root(path: &str) -> String {
+pub(crate) fn repo_root(path: &str) -> String {
     let p = std::path::Path::new(path);
     let root = p
         .is_dir()
@@ -2564,6 +2565,24 @@ pub fn insights(ctx: &Ctx, app: &App, r: &Obj) -> Vec<Value> {
                 obj! {"pct" => Value::Null, "lvl" => val_s("info"), "text" => val_s(&text)},
             ));
         }
+        let ch = c.get("change").and_then(|v| v.as_object());
+        if let Some((ch, cause)) = ch.and_then(|x| Some((x, x.get("cause")?.as_str()?))) {
+            let cut = str_of(c, "cut");
+            let (was, now) = (f_of(ch, "was"), f_of(ch, "now"));
+            let [diff, was_m, now_m] = [(now - was).abs(), was, now].map(|v| ctx.money(app, v, 2));
+            let (more, mas) = if now > was {
+                ("more", "más")
+            } else {
+                ("less", "menos")
+            };
+            let text = ctx.trf(app,
+                format!("Since {cut} you spend {diff} {more} per day ({was_m} → {now_m}), mostly because {cause}."),
+                format!("Desde el {cut} gastas {diff} {mas} al día ({was_m} → {now_m}), sobre todo porque {cause}."));
+            out.push((
+                None,
+                obj! {"pct" => Value::Null, "lvl" => val_s("info"), "text" => val_s(&text)},
+            ));
+        }
     }
     let tools = r
         .get("tools")
@@ -3330,12 +3349,16 @@ pub fn data_by(
         None => parse_date(&app.cut_default())
             .ok_or_else(|| format!("Invalid isoformat string: '{}'", app.cut_default()))?,
     };
-    let n_days = (today_date - cutd).num_days() + 1;
-    let before_frm = (cutd - Duration::days(n_days))
-        .format("%Y-%m-%d")
-        .to_string();
-    let before_to = (cutd - Duration::days(1)).format("%Y-%m-%d").to_string();
-    let cutd_iso = cutd.format("%Y-%m-%d").to_string();
+    // today is not over: it only counts when it is all there is since the date
+    let last = (today_date - Duration::days(1)).max(cutd);
+    let n_days = (last - cutd).num_days() + 1;
+    let [before_frm, before_to, cutd_iso, last_iso] = [
+        cutd - Duration::days(n_days),
+        cutd - Duration::days(1),
+        cutd,
+        last,
+    ]
+    .map(|d| d.format("%Y-%m-%d").to_string());
     let mut before = period(
         &con,
         &before_frm,
@@ -3347,20 +3370,8 @@ pub fn data_by(
         &ca,
     )?;
     let after = period(
-        &con, &cutd_iso, &today, &c_expr, &ov, ctx_expr, cw_cond, &ca,
+        &con, &cutd_iso, &last_iso, &c_expr, &ov, ctx_expr, cw_cond, &ca,
     )?;
-    let mut after = after;
-    if cutd < today_date {
-        let yesterday = (today_date - Duration::days(1))
-            .format("%Y-%m-%d")
-            .to_string();
-        let full = period(
-            &con, &cutd_iso, &yesterday, &c_expr, &ov, ctx_expr, cw_cond, &ca,
-        )?;
-        if let Some(v) = full.get("cost_day") {
-            after.insert("cost_day".to_string(), v.clone());
-        }
-    }
     // a "before" the records do not cover whole is averaged over the days they do cover
     let since = first_day(&con)?;
     if let Some(d) = since.filter(|d| d.format("%Y-%m-%d").to_string() > before_frm) {
@@ -3370,9 +3381,19 @@ pub fn data_by(
         before.insert("cost_day".to_string(), val_f(cost / days.max(1) as f64));
         before.insert("partial".to_string(), Value::Bool(true));
     }
+    let why = change(
+        &con,
+        app,
+        ctx,
+        &t,
+        [&before_frm, &cutd_iso, &last_iso],
+        [f_of(&before, "days").max(1.0), n_days as f64],
+        cw_cond,
+        &ca,
+    )?;
     res.insert(
         "compare".to_string(),
-        obj!{"cut" => val_s(&cutd_iso), "before" => Value::Object(before), "after" => Value::Object(after)},
+        obj!{"cut" => val_s(&cutd_iso), "before" => Value::Object(before), "after" => Value::Object(after), "change" => why.json(app, ctx)},
     );
 
     // Subagents one by one

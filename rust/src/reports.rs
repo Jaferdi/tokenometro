@@ -1,8 +1,9 @@
 //! Files written by the tracker: report (CSV/JSON), digest (Markdown/JSON), the weekly digest and improvements files.
 use crate::obj;
 
+use crate::change::{change, Change};
 use crate::config::{short_path, App, Ctx, ALL, OTHERS, SOURCES};
-use crate::data::{branches, fixed_cost, fmt_tok, recs_file_path};
+use crate::data::{branches, first_day, fixed_cost, fmt_tok, recs_file_path};
 use crate::db::{self, s, SqlArg};
 use crate::paths::join;
 use crate::prices::{cost_expr_for, cost_terms_for, currency_cfg, guessed_indices, load_prices};
@@ -347,6 +348,16 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
             s(&(monday - Duration::days(1)).format("%Y-%m-%d").to_string()),
         ],
     )?;
+    // the first week on record has no other to be compared with
+    let why = match first_day(&con)? {
+        Some(first) if first <= prev => {
+            let [prev, monday, sun] = [prev, monday, sun].map(|d| d.format("%Y-%m-%d").to_string());
+            let split = [prev.as_str(), monday.as_str(), sun.as_str()];
+            let c = change(&con, app, ctx, &t, split, [1.0, 1.0], "", &[])?;
+            Some(c).filter(Change::explained)
+        }
+        _ => None,
+    };
     let top = db::q(
         &con,
         &format!(
@@ -498,6 +509,26 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
                 }
             })
             .collect();
+        let told = why.map_or(Value::Null, |c| c.json(app, ctx));
+        let renamed = |r: &Value, keys: &[(&str, &str)]| -> Value {
+            let of = |(from, to): &(&str, &str)| (to.to_string(), round_val(r.get(*from), 4));
+            Value::Object(keys.iter().map(of).collect())
+        };
+        let list = |name: &str, keys: &[(&str, &str)]| -> Value {
+            let rows = told[name].as_array().into_iter().flatten();
+            rows.map(|r| renamed(r, keys)).collect()
+        };
+        let others = match &told["others"] {
+            Value::Null => Value::Null,
+            x => renamed(
+                x,
+                &[
+                    ("n", "n"),
+                    ("was", "previous_cost_usd"),
+                    ("now", "cost_usd"),
+                ],
+            ),
+        };
         let payload = obj! {
             "week" => val_i(iso_week(monday).1 as i64),
             "from" => val_s(&monday_iso),
@@ -506,6 +537,9 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
             "sessions" => now_.get("s").cloned().unwrap_or(Value::Null),
             "previous_cost_usd" => round_val(before.get("c"), 4),
             "previous_sessions" => before.get("s").cloned().unwrap_or(Value::Null),
+            "why" => list("why", &[("id", "reason"), ("was", "previous"), ("now", "now"), ("cost", "change_usd")]),
+            "folders" => list("where", &[("folder", "folder"), ("was", "previous_cost_usd"), ("now", "cost_usd")]),
+            "other_folders" => others,
             "top_sessions" => Value::Array(top_sessions),
             "branches" => Value::Array(branches_out),
             "fixed_cost" => fixed_cost_out,
@@ -569,6 +603,9 @@ pub fn digest(app: &App, ctx: &Ctx, monday: NaiveDate, as_json: bool) -> Result<
         ),
     ));
     l.push(String::new());
+    if let Some(why) = &why {
+        l.extend(why.markdown(app, ctx));
+    }
     if !top.is_empty() {
         l.push(
             ctx.tr(app, "## Costliest sessions", "## Sesiones más caras")
