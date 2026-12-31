@@ -1,8 +1,8 @@
 # Architecture
 
 One executable, `tokenometro`. Everything it keeps lives in one folder (`~/.local/share/tokenometro/`, or
-`%LOCALAPPDATA%\tokenometro\` on Windows), and nothing leaves the machine except the update check and the price
-refresh.
+`%LOCALAPPDATA%\tokenometro\` on Windows), except the name of its notifications in the registry of Windows, and
+nothing leaves the machine except the update check and the price refresh.
 
 ## Flow
 
@@ -11,7 +11,7 @@ refresh.
 2. `data.rs` and `recs.rs` compute what the dashboard shows. Costs are computed inside SQLite with the
    expressions of `prices.rs`.
 3. `server.rs` serves `assets/page.html` (embedded at build time) and its JSON API on 127.0.0.1.
-   `background.rs` keeps ingesting and refreshing while it runs.
+   `background.rs` keeps ingesting and refreshing while it runs, and gives the system the notifications of `notices.rs`.
 
 ## Entry points
 

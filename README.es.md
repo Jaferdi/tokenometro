@@ -26,7 +26,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>¿Cuánto estoy gastando?</b><br>El gasto de hoy en un cuentakilómetros, lo que llevas de mes y dónde acabará al ritmo actual. Si un día se dispara, te avisa y nombra la sesión que lo provocó.</td>
-    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes. También los límites de tu plan de Codex.</td>
+    <td width="50%" valign="top"><b>¿Me llegará el plan?</b><br>Dos relojes como los del coche: cuánto has gastado de la ventana de 5 horas y de la semana de tu plan de Claude, cuándo se reinicia cada una y si lo agotarás antes. También los límites de tu plan de Codex. Y, si quieres, un aviso cuando se agote y otro cuando puedas seguir.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>¿Qué debería cambiar?</b><br>Una lista hecha con <i>tus</i> datos y <i>tus</i> ajustes: qué cambiar, cuánto pesa y un prompt listo para pegar.</td>
@@ -64,6 +64,7 @@
 | **Hoy y ahora mismo** | El gasto de hoy en un cuentakilómetros y cada sesión abierta con el tamaño de su contexto, lo que lleva gastado, las compactaciones y la parte del plan que se ha llevado. |
 | **Tu plan** | Junto al gasto de hoy, un reloj para la ventana de 5 horas y otro para la semana: el % usado, cuándo se reinicia, el tope estimado en € o $ y si al ritmo actual lo agotarás antes de que se reinicie. Si también usas Codex, los límites de su plan salen debajo; al filtrar por Codex pasan a los relojes. |
 | **Veces que se agotó el plan** | Cada ventana de tu plan de Claude o de Codex que se agotó en el periodo: cuánto llevabas gastado, cuánto faltaba para el reinicio y qué sesiones y modelos se lo llevaron. |
+| **Avisos** | Apagados hasta que los actives en *Preferencias*. Con el panel cerrado, tu sistema te dice cuándo queda un 10 % de una ventana de tu plan de Claude o de Codex (con Claude hace falta [leer el plan](#uso-del-plan-5-horas-y-semana)), cuándo se agota, cuándo puedes seguir y qué ha cambiado en la semana cuando está listo su resumen. Cada cosa, una vez. Llegan mientras Tokenómetro está en marcha, y arranca con Claude Code. |
 | **Mejoras recomendadas** | Una lista hecha con *tus* datos y *tu* `settings.json`: qué cambiar, cuánto pesa, cómo comprobar que ha funcionado y un prompt listo para pegarle a Claude. |
 | **Ahorro estimado** | Cuánto has ahorrado desde que aplicaste cada recomendación desde el panel, y de qué cambio sale. |
 | **Sesiones** | Coste de cada sesión separado en entrada, salida, lecturas y escrituras de caché; el modelo más barato que habría bastado; tramos entre compactaciones, subagentes y las llamadas a herramientas más gordas. El buscador las encuentra en todo el historial por título, carpeta, rama o identificador. |
@@ -78,7 +79,7 @@
 
 </details>
 
-Arriba eliges el periodo, el cliente y, si usas más de uno, el agente. En el botón *Preferencias*, al lado, están la moneda (€ o $), el idioma (inglés o castellano) y el tema. Al cambiar el idioma cambia también la moneda (castellano en €, inglés en $); puedes elegir la otra a mano. Pulsa una sesión para ver su detalle.
+Arriba eliges el periodo, el cliente y, si usas más de uno, el agente. En el botón *Preferencias*, al lado, están la moneda (€ o $), el idioma (inglés o castellano), el tema y los avisos. Al cambiar el idioma cambia también la moneda (castellano en €, inglés en $); puedes elegir la otra a mano. Pulsa una sesión para ver su detalle.
 
 > Sin relación con Anthropic. Claude y Claude Code son marcas de Anthropic.
 
@@ -117,7 +118,7 @@ El panel solo responde al navegador que tiene su clave, porque otras cuentas del
 
 **Actualizaciones**: cuando sale una versión nueva, el panel muestra *vX.Y disponible* bajo la barra de arriba. Descarga el ejecutable nuevo y ejecuta otra vez `tokenometro install`. Para enterarte por correo, en GitHub *Watch → Custom → Releases*.
 
-Para quitarlo: `tokenometro uninstall` (quita el hook y nuestra statusLine; los datos se quedan hasta que borres la carpeta).
+Para quitarlo: `tokenometro uninstall` (quita el hook, nuestra statusLine y el nombre de los avisos en el registro de Windows; los datos se quedan hasta que borres la carpeta).
 
 ## Privacidad
 
@@ -131,6 +132,7 @@ Para quitarlo: `tokenometro uninstall` (quita el hook y nuestra statusLine; los 
 - El filtro de agente muestra los agentes con sesiones en el periodo, todos juntos o de uno en uno, cada uno con sus tarjetas de mejoras; `report --agent NOMBRE` hace lo mismo en el CSV (`claude`, `codex`, `opencode`, `kilo`, `pi` o `commandcode`).
 - Escucha en `127.0.0.1`: el panel no es accesible desde fuera de tu equipo.
 - Tus datos no salen de tu equipo: todo queda en `~/.local/share/tokenometro/usage.db` (SQLite).
+- Los avisos van a tu sistema, no a ningún servicio: con PowerShell en Windows y dentro de WSL, con `osascript` en macOS y con `notify-send` en Linux. Windows pide un nombre para mostrarlos, y el primero lo escribe en el registro (`HKCU\Software\Classes\AppUserModelId\Tokenometro`).
 - Sus peticiones a internet, las dos a GitHub y sin enviar nada tuyo (GitHub ve tu IP, como en cualquier visita):
   - una vez al día pregunta cuál es la última versión (`api.github.com/repos/Jaferdi/tokenometro/releases/latest`). Se apaga con `TOKENOMETRO_UPDATE_CHECK=0`;
   - solo si usas un modelo que `prices.json` no conoce, una vez al día descarga [la lista pública de precios de LiteLLM](https://github.com/BerriAI/litellm) y se queda con el precio de esos modelos, en vez de valorarlos a `_default`. Tu `prices.json` siempre manda y el panel avisa de qué precios salen de ahí. Se apaga con `TOKENOMETRO_PRICE_REFRESH=0`.

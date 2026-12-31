@@ -2,6 +2,7 @@
 use crate::obj;
 
 use crate::config::{compare_digest, App, Ctx, ALL, OTHERS};
+use crate::notices;
 use crate::pyfmt::*;
 use crate::recs;
 use crate::reports;
@@ -743,6 +744,7 @@ fn handle_post(app: &Arc<App>, req: &mut Request) -> Outcome {
         "/api/dismiss",
         "/api/restore",
         "/api/auto-apply",
+        "/api/notices",
     ];
     if !routes.contains(&path) {
         return error_outcome(404, None, None);
@@ -791,6 +793,10 @@ fn handle_post(app: &Arc<App>, req: &mut Request) -> Outcome {
                 .map_err(classify),
             "/api/dismiss" => recs::dismiss_rec(app, &rid).map_err(classify),
             "/api/restore" => recs::restore_rec(app, &rid).map_err(classify),
+            "/api/notices" => {
+                let lang = parsed["lang"].as_str().unwrap_or("");
+                notices::set(app, &rid, lang, &mut notices::show).map_err(|e| (400, e))
+            }
             _ => recs::set_auto_apply(app, &rid)
                 .map(|_| ())
                 .map_err(classify),

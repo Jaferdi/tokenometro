@@ -621,6 +621,7 @@ fn uninstall(dest: &str, settings: &str, port: &str) -> i32 {
         eprintln!("Could not uninstall: {e}\n(Is {settings} valid JSON?) Remove the Tokenometro hook by hand.");
         return 1;
     }
+    crate::notices::forget(dest);
     println!("Hook removed from {settings}.");
     println!("The weekly digests and improvement files stay in ~/.claude/reports (or your Claude folder).");
     match server.as_str() {
